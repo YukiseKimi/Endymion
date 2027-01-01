@@ -103,6 +103,7 @@ public actor Qwen35Engine: InferenceEngine {
     private var loadingTask: Task<ModelContainer, Error>?
     private var inMemoryPrefix: EvaluatedPrefixSnapshot?
     private var pressureEpoch: UInt64 = 0
+    private var unloadEpoch: UInt64 = 0
 
     // FIFO serialization gate preventing overlapping GPU decodes on the same ModelContext.
     private enum GenerationWaiterContinuation {
@@ -209,6 +210,7 @@ public actor Qwen35Engine: InferenceEngine {
         defer { releaseGenerationSlot() }
 
         pressureEpoch &+= 1
+        unloadEpoch &+= 1
         inMemoryPrefix = nil
 
         if let pendingLoad = loadingTask {
@@ -217,6 +219,7 @@ public actor Qwen35Engine: InferenceEngine {
             _ = try? await pendingLoad.value
         }
 
+        unloadEpoch &+= 1
         container = nil
         inMemoryPrefix = nil
         Memory.clearCache()
@@ -588,11 +591,11 @@ public actor Qwen35Engine: InferenceEngine {
             }
         }
 
-        let loadEpoch = self.pressureEpoch
+        let loadEpoch = self.unloadEpoch
         self.loadingTask = task
         do {
             let loaded = try await task.value
-            if self.pressureEpoch == loadEpoch {
+            if self.unloadEpoch == loadEpoch {
                 self.container = loaded
             }
             if self.loadingTask == task {

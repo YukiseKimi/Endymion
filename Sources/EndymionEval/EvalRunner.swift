@@ -831,7 +831,7 @@ public struct EvalRunner: Sendable {
 
         // Unload candidate model before Phase 2 blind judging so large models (e.g., 35B-A3B & 27B)
         // never occupy unified RAM simultaneously.
-        if configuration.unloadCandidateBeforeJudging {
+        if configuration.unloadCandidateBeforeJudging, generatedPedagogicalTurns != nil {
             await engine.unload()
         }
 
