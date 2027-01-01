@@ -1,0 +1,38 @@
+[project]
+name = "endymion-training"
+version = "0.1.0"
+description = "Isolated offline Python mlx-lm LoRA/DoRA training toolkit for Endymion (Qwen 3.5 on Apple Silicon)"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+authors = [
+  { name = "Endymion Contributors" },
+]
+keywords = [
+  "mlx",
+  "mlx-lm",
+  "qwen3.5",
+  "lora",
+  "dora",
+  "apple-silicon",
+  "cognitive-tutor",
+]
+classifiers = [
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: MacOS :: MacOS X",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+  "mlx-lm>=0.24.0,<0.32.0",
+  "pyyaml>=6.0.2,<7.0.0",
+]
+
+[project.urls]
+Repository = "https://github.com/YukiseKimi/Endymion"
+
+[tool.uv]
+# Script-oriented isolated training environment; do not attempt to build a wheel.
+package = false

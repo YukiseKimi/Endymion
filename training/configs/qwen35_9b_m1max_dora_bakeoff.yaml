@@ -1,0 +1,67 @@
+# Endymion — Qwen 3.5 9B 200-Step DoRA vs. LoRA Bake-Off Config (M1 Max 64 GB)
+#
+# Purpose: Run a fast 200-step controlled bake-off comparing DoRA (this file) against LoRA
+# (`qwen35_9b_m1max_8bit.yaml --iters 200 --adapter-path runs/qwen35-9b-8bit-lora-bakeoff`)
+# on identical seed, data, rank/scale, and Gated DeltaNet + attention + MLP target keys.
+# DoRA often stabilizes Qwen 3.5's mixed Gated DeltaNet recurrent + softmax attention layers;
+# pick whichever achieves lower validation loss and higher EndymionEval pedagogical fidelity
+# before committing to the full 1000-step run.
+#
+# Always verify target keys against your local checkpoint first:
+#   python3 inspect_qwen35_keys.py --model <local-qwen35-9b-dir> --config configs/qwen35_9b_m1max_dora_bakeoff.yaml
+#
+# Run under caffeinate:
+#   caffeinate -dimsu uv run mlx_lm.lora --config configs/qwen35_9b_m1max_dora_bakeoff.yaml
+
+model: "mlx-community/Qwen3.5-9B-8bit"
+train: true
+fine_tune_type: "dora"
+optimizer: "adamw"
+
+data: "data/prepared"
+seed: 42
+
+num_layers: -1
+batch_size: 1
+grad_accumulation_steps: 4
+grad_checkpoint: true
+mask_prompt: true
+max_seq_length: 4096
+
+iters: 200
+val_batches: 25
+steps_per_report: 10
+steps_per_eval: 50
+save_every: 100
+
+learning_rate: 5.0e-5
+lr_schedule:
+  name: "cosine_decay"
+  warmup: 10                  # 5% of 200 bake-off steps
+  warmup_init: 1.0e-7
+  arguments: [5.0e-5, 190, 5.0e-6]
+
+adapter_path: "runs/qwen35-9b-8bit-dora-bakeoff"
+
+lora_parameters:
+  rank: 16
+  # IMPORTANT: Explicitly set scale: 16.0 (avoid mlx-lm's unstable default scale: 20.0 on Qwen 3.5).
+  scale: 16.0
+  dropout: 0.05
+  # Verified against mlx-swift-lm/Qwen35.swift — re-verify on your local checkpoint with inspect_qwen35_keys.py!
+  keys:
+    # Gated DeltaNet linear-attention projections (3 out of 4 layers)
+    - "linear_attn.in_proj_qkv"
+    - "linear_attn.in_proj_z"
+    - "linear_attn.in_proj_a"
+    - "linear_attn.in_proj_b"
+    - "linear_attn.out_proj"
+    # Full softmax attention projections (1 out of 4 layers)
+    - "self_attn.q_proj"
+    - "self_attn.k_proj"
+    - "self_attn.v_proj"
+    - "self_attn.o_proj"
+    # Dense MLP projections (all layers)
+    - "mlp.gate_proj"
+    - "mlp.up_proj"
+    - "mlp.down_proj"
