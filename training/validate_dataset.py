@@ -4,21 +4,34 @@
 Enforces Endymion's Milestone 6 pre-training quality gates:
   1. Schema & role alternation (`system`/`user`/`assistant`/`tool`, valid `tool_calls`).
   2. Apache 2.0 provenance & closed-API contamination guard (unconditionally blocks
-     closed-API sources; `--strict-provenance` requires explicit permissive license + source).
+     closed-API sources and invalid licenses; `--strict-provenance` requires explicit
+     permissive license + source; only explicit `--gold-input` files receive trusted
+     Gold status and train-only Gold upsampling).
   3. Pedagogical quality gates aligned with Swift `TurnComplianceAuditor`:
-       - Cognitive-load word ceiling (ignoring `<think>` blocks and fenced code blocks).
-       - Hint Ladder rungs 1–3 spoiler guard (allowing worked solutions on rung 4).
+       - Cognitive-load word ceiling (ignoring `<think>` blocks and fenced code blocks)
+         and empty visible prose guard (rejecting `<think>`-only assistant turns).
+       - Hint Ladder rungs 1–3 spoiler guard with `1..4` rung clamping (allowing worked
+         solutions + mandatory transfer checks on rung 4).
        - Dual-coding artifact / `emit_visual_artifact` usage check on core explanation phases.
-  4. Exact and near-duplicate leakage detection across `train` / `valid` / `test` splits.
-  5. Optional `--verify-code` sandboxed compiler/runner verification (Python, C, Swift)
-     with process-group timeout and macOS Seatbelt network/write isolation.
-  6. Optional `--prepare-splits` producing clean, length-bucketed `train.jsonl`,
-     `valid.jsonl`, `test.jsonl` with 2x Gold-session upsampling (train-only).
+  4. Exact and near-duplicate leakage detection across all split pairs:
+     `(train, valid)`, `(train, test)`, and `(valid, test)`.
+  5. Optional `--verify-code` macOS Seatbelt-sandboxed compiler/runner verification
+     (Python, C, Swift) matching Swift `CodeSnippetVerifier` isolation: denies network,
+     denies external writes, denies real `$HOME` reads before allowing temp workspace,
+     wraps `clang`/`swiftc` compiles in Seatbelt, caps stdout/stderr, reaps entire
+     process groups in `finally`, and fails closed if `sandbox-exec` is absent.
+  6. Optional `--prepare-splits` producing Qwen 3.5 / `mlx_lm.lora`-ready `train.jsonl`,
+     `valid.jsonl`, `test.jsonl`: decodes `tool_calls[].function.arguments` to `dict`
+     for Qwen 3.5's `chat_template.jinja`, attaches canonical `tools` schemas, expands
+     multi-turn dialogues into cumulative per-assistant-turn prefixes within each split
+     so `mask_prompt: true` supervises every turn and tool call, applies train-only 2x
+     Gold upsampling, and length-buckets sequences.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -27,12 +40,15 @@ from pathlib import Path
 import platform
 import random
 import re
+import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+import time
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 # Canonical 8 Endymion tools from Sources/EndymionTools/ToolSchemas.swift
 CANONICAL_ENDYMION_TOOLS = frozenset({
@@ -45,6 +61,175 @@ CANONICAL_ENDYMION_TOOLS = frozenset({
     "verify_code_snippet",
     "fetch_latest_docs",
 })
+
+# Canonical OpenAI/Qwen JSON tool schemas matching Sources/EndymionTools/ToolSchemas.swift.
+# Shared with generate_synthetic.py and attached to prepared mlx-lm records containing tool_calls
+# so training matches Swift inference's `# Tools` prompt header.
+ENDYMION_TOOL_SCHEMAS: Tuple[Dict[str, Any], ...] = (
+    {
+        "type": "function",
+        "function": {
+            "name": "read_learner_profile",
+            "description": "Fetch the learner's anchor domains, pacing, depth target, cognitive budget, and effective analogies.",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_learner_preference",
+            "description": "Update a preference axis on LearnerProfile when explicitly requested or strongly evidenced.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "field": {
+                        "type": "string",
+                        "enum": [
+                            "anchor_domains",
+                            "abstraction_direction",
+                            "pacing_mode",
+                            "depth_target",
+                            "cognitive_budget",
+                            "effective_analogies",
+                        ],
+                    },
+                    "value": {"type": "string"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["field", "value", "reason"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_concept_state",
+            "description": "Look up mastery, prerequisites, unresolved misconceptions, and due FSRS review cards.",
+            "parameters": {
+                "type": "object",
+                "properties": {"concept_query": {"type": "string"}},
+                "required": ["concept_query"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "record_learning_event",
+            "description": "Atomically update concept mastery, FSRS stability/difficulty, and misconception logs.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "concept_id": {"type": "string"},
+                    "phase": {
+                        "type": "string",
+                        "enum": [
+                            "warm_up_review",
+                            "diagnose_prior",
+                            "intuition_and_anchor",
+                            "concrete_trace",
+                            "active_check",
+                            "hint_ladder",
+                            "repair_misconception",
+                            "formalize_and_name",
+                            "transfer_challenge",
+                            "consolidate",
+                        ],
+                    },
+                    "outcome": {
+                        "type": "string",
+                        "enum": ["correct", "partial", "incorrect", "misconception", "skipped"],
+                    },
+                    "learner_confidence": {"type": "integer", "minimum": 1, "maximum": 3},
+                    "misconception": {"type": "string"},
+                    "analogy_that_clicked": {"type": "string"},
+                },
+                "required": ["concept_id", "phase", "outcome"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_study_sources",
+            "description": "Run hybrid FTS5 + Accelerate Int8 RRF search over local indexed PDFs, notes, and cached docs.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "domain": {"type": "string"},
+                    "tool_version": {"type": "string"},
+                    "top_k": {"type": "integer", "minimum": 1, "maximum": 10},
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "emit_visual_artifact",
+            "description": "Emit a structured dual-coding visual artifact rendered in Endymion's side canvas.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": [
+                            "mermaid",
+                            "memory_layout",
+                            "trace_table",
+                            "code_diff",
+                            "comparison_table",
+                        ],
+                    },
+                    "title": {"type": "string"},
+                    "body": {"type": "string"},
+                },
+                "required": ["kind", "title", "body"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "verify_code_snippet",
+            "description": "Compile and run a Swift, C, or Python snippet in an isolated Seatbelt sandbox.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "language": {"type": "string", "enum": ["swift", "c", "python"]},
+                    "code": {"type": "string"},
+                    "expected_output": {"type": "string"},
+                },
+                "required": ["language", "code"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_latest_docs",
+            "description": "Opt-in tool (disabled in Offline Mode) to fetch and locally cache versioned official docs.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url_or_query": {"type": "string"},
+                    "tool_name": {"type": "string"},
+                    "tool_version": {"type": "string"},
+                },
+                "required": ["url_or_query", "tool_name", "tool_version"],
+                "additionalProperties": False,
+            },
+        },
+    },
+)
 
 VALID_ROLES = frozenset({"system", "user", "assistant", "tool"})
 
@@ -120,7 +305,7 @@ INLINE_PHASE_RE = re.compile(
     re.IGNORECASE,
 )
 INLINE_HINT_RUNG_RE = re.compile(
-    r"(?:\bhint[_\s-]*rung\s*[:=]\s*|\brung\s*[:=#]?\s*)([1-4])\b",
+    r"(?:\bhint[_\s-]*rung\s*[:=]\s*|\brung\s*[:=#]?\s*)(-?\d+)\b",
     re.IGNORECASE,
 )
 
@@ -154,6 +339,9 @@ LENGTH_BUCKETS: Tuple[Tuple[str, int, int], ...] = (
     ("4096+", 4096, 10**9),
 )
 
+DEFAULT_MAX_OUTPUT_BYTES = 32 * 1024
+DEFAULT_SANDBOX_EXEC_PATH = "/usr/bin/sandbox-exec"
+
 
 @dataclass
 class ValidationIssue:
@@ -179,6 +367,7 @@ class LoadedRecord:
     source_file: str
     line_number: int
     raw: Dict[str, Any]
+    # True ONLY when loaded via explicit `--gold-input` (never self-declared from untrusted `--input`).
     is_gold: bool = False
 
 
@@ -229,6 +418,8 @@ class CodeExecutionResult:
     stderr: str
     expected_output_matched: Optional[bool]
     error_detail: Optional[str] = None
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -380,8 +571,7 @@ def count_prose_words(text: str) -> int:
     """Count visible prose words ignoring `<think>` blocks and fenced code blocks."""
     visible = strip_thinking_blocks(text)
     prose_only = strip_fenced_code_blocks(visible)
-    tokens = prose_only.split()
-    return len(tokens)
+    return len(prose_only.split())
 
 
 def contains_check_in_question(text: str) -> bool:
@@ -449,7 +639,6 @@ def has_dual_coding_artifact(
     preceding_messages: Sequence[Dict[str, Any]],
 ) -> bool:
     """Return True if the turn uses `emit_visual_artifact` or embeds a structured visual block."""
-    # Check tool calls on this assistant turn or the immediately preceding tool round
     candidate_msgs: List[Dict[str, Any]] = [assistant_msg]
     for msg in reversed(preceding_messages):
         role = msg.get("role")
@@ -481,7 +670,7 @@ def has_dual_coding_artifact(
 
 
 # ---------------------------------------------------------------------------
-# Provenance & Gold detection
+# Provenance & Trusted Gold enforcement
 # ---------------------------------------------------------------------------
 
 def _collect_provenance_strings(record: Dict[str, Any]) -> Dict[str, str]:
@@ -515,31 +704,21 @@ def _collect_provenance_strings(record: Dict[str, Any]) -> Dict[str, str]:
     return collected
 
 
-def is_gold_record(record: Dict[str, Any], force_gold: bool = False) -> bool:
-    if force_gold:
-        return True
-    for container in (record, record.get("metadata"), record.get("provenance")):
-        if not isinstance(container, dict):
-            continue
-        if container.get("is_gold") is True or container.get("is_gold_example") is True:
-            return True
-        source = str(container.get("source", "")).lower()
-        slice_name = str(container.get("slice", "")).lower()
-        if "gold" in source or slice_name == "gold_session":
-            return True
-    return False
-
-
 def check_provenance(
     record: Dict[str, Any],
     *,
     strict_provenance: bool,
     trusted_gold: bool = False,
 ) -> List[Tuple[str, str]]:
-    """Return list of `(issue_code, message)` for provenance/license violations."""
+    """Return list of `(issue_code, message)` for provenance/license violations.
+
+    `trusted_gold` MUST ONLY be True for records explicitly passed via `--gold-input`.
+    Untrusted `--input` records can NEVER self-declare Gold status to bypass provenance.
+    """
     issues: List[Tuple[str, str]] = []
     prov = _collect_provenance_strings(record)
 
+    # 1. Always reject closed-API / non-permissive contamination on every record (including gold).
     for key_path, value in prov.items():
         for tag, pattern in BANNED_PROVENANCE_PATTERNS:
             if pattern.search(value):
@@ -548,30 +727,34 @@ def check_provenance(
                     f"Disallowed closed-API or non-Apache-2.0 provenance ({tag}) in {key_path}='{value}'",
                 ))
 
+    license_val = (
+        prov.get("top.license")
+        or prov.get("metadata.license")
+        or prov.get("provenance.license")
+        or prov.get("top.license_tag")
+        or prov.get("metadata.license_tag")
+    )
+    source_val = (
+        prov.get("top.source")
+        or prov.get("metadata.source")
+        or prov.get("provenance.source")
+        or prov.get("metadata.dataset_source")
+        or prov.get("top.origin")
+    )
+
+    # 2. Whenever a `license` field is present on ANY record (even trusted gold), validate it.
+    if license_val is not None and license_val.strip().lower() not in ALLOWED_LICENSES:
+        issues.append((
+            "invalid_license",
+            f"License '{license_val}' is not in the Apache-2.0-compatible allowlist.",
+        ))
+
+    # 3. Under --strict-provenance, require explicit license + source on non-trusted-gold records.
     if strict_provenance and not trusted_gold:
-        license_val = (
-            prov.get("top.license")
-            or prov.get("metadata.license")
-            or prov.get("provenance.license")
-            or prov.get("top.license_tag")
-            or prov.get("metadata.license_tag")
-        )
-        source_val = (
-            prov.get("top.source")
-            or prov.get("metadata.source")
-            or prov.get("provenance.source")
-            or prov.get("metadata.dataset_source")
-            or prov.get("top.origin")
-        )
         if not license_val:
             issues.append((
                 "missing_license",
                 "Missing required Apache-2.0-compatible `license` field under --strict-provenance.",
-            ))
-        elif license_val.strip().lower() not in ALLOWED_LICENSES:
-            issues.append((
-                "invalid_license",
-                f"License '{license_val}' is not in the Apache-2.0-compatible allowlist.",
             ))
         if not source_val:
             issues.append((
@@ -583,19 +766,119 @@ def check_provenance(
 
 
 # ---------------------------------------------------------------------------
-# Sandboxed code execution (`--verify-code`)
+# Hardened Seatbelt sandboxed code execution (`--verify-code`)
+# Matches Sources/EndymionTools/CodeSnippetVerifier.swift security posture.
 # ---------------------------------------------------------------------------
 
-def _seatbelt_profile(workspace_dir: str) -> str:
-    escaped = workspace_dir.replace("\\", "\\\\").replace('"', '\\"')
+@dataclass
+class _ToolchainPaths:
+    swiftc_path: str
+    clang_path: str
+    python3_path: str
+    sdk_root: Optional[str]
+
+
+_CACHED_TOOLCHAIN: Optional[_ToolchainPaths] = None
+
+
+def _xcrun_query(args: Sequence[str]) -> Optional[str]:
+    xcrun = "/usr/bin/xcrun"
+    if not (os.path.isfile(xcrun) and os.access(xcrun, os.X_OK)):
+        return None
+    try:
+        proc = subprocess.run(
+            [xcrun] + list(args),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    out = proc.stdout.strip()
+    return out or None
+
+
+def _resolve_host_toolchain() -> _ToolchainPaths:
+    """Resolve real Xcode/system binaries via xcrun so Seatbelt skips xcrun shims and $HOME venvs."""
+    global _CACHED_TOOLCHAIN
+    if _CACHED_TOOLCHAIN is not None:
+        return _CACHED_TOOLCHAIN
+
+    swiftc = _xcrun_query(["--find", "swiftc"]) or "/usr/bin/swiftc"
+    clang = _xcrun_query(["--find", "clang"]) or "/usr/bin/clang"
+    # Explicitly prefer macOS system / Xcode python3 rather than sys.executable (which may live under $HOME/.venv).
+    python3 = "/usr/bin/python3"
+    if not (os.path.isfile(python3) and os.access(python3, os.X_OK)):
+        python3 = _xcrun_query(["--find", "python3"]) or shutil.which("python3") or "/usr/bin/python3"
+    else:
+        resolved_xcrun_py = _xcrun_query(["--find", "python3"])
+        if resolved_xcrun_py and os.path.isfile(resolved_xcrun_py) and os.access(resolved_xcrun_py, os.X_OK):
+            # Only use xcrun python3 if it lives outside real $HOME (e.g. inside Xcode.app).
+            real_home = os.path.realpath(os.path.expanduser("~"))
+            real_py = os.path.realpath(resolved_xcrun_py)
+            if not (real_py == real_home or real_py.startswith(real_home + os.sep)):
+                python3 = real_py
+
+    sdk_root = _xcrun_query(["--show-sdk-path"])
+    _CACHED_TOOLCHAIN = _ToolchainPaths(
+        swiftc_path=swiftc,
+        clang_path=clang,
+        python3_path=python3,
+        sdk_root=sdk_root,
+    )
+    return _CACHED_TOOLCHAIN
+
+
+def _escape_seatbelt(path: str) -> str:
+    return path.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _seatbelt_profile(workspace_dir: str, real_home_dir: str) -> str:
+    """Build Seatbelt profile denying network, external writes, and real `$HOME` reads."""
+    escaped_work = _escape_seatbelt(workspace_dir)
+    escaped_home = _escape_seatbelt(real_home_dir)
     return (
         "(version 1)\n"
         "(allow default)\n"
         "(deny network*)\n"
         "(deny file-write*)\n"
-        f'(allow file-write* (subpath "{escaped}"))\n'
-        '(allow file-write* (literal "/dev/null"))\n'
+        f'(allow file-write* (subpath "{escaped_work}"))\n'
+        "(allow file-write-data\n"
+        '    (literal "/dev/null")\n'
+        '    (literal "/dev/zero")\n'
+        '    (literal "/dev/dtracehelper"))\n'
+        f'(deny file-read* (subpath "{escaped_home}"))\n'
+        f'(allow file-read* (subpath "{escaped_work}"))\n'
     )
+
+
+def _restore_writable_tree(root: Path) -> None:
+    """Restore owner rwx/rw permissions recursively (ignoring symlinks) before temp dir removal."""
+    try:
+        st = os.lstat(root)
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        return
+    if stat.S_ISDIR(st.st_mode):
+        try:
+            os.chmod(root, 0o700)
+        except OSError:
+            pass
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            return
+        for child in entries:
+            _restore_writable_tree(child)
+    else:
+        try:
+            os.chmod(root, 0o600)
+        except OSError:
+            pass
 
 
 def _run_subprocess_with_pg_timeout(
@@ -604,26 +887,149 @@ def _run_subprocess_with_pg_timeout(
     cwd: Path,
     timeout_seconds: float,
     env: Dict[str, str],
-) -> Tuple[int, str, str, bool]:
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+) -> Tuple[int, str, str, bool, bool, bool]:
+    """Run `cmd` in its own process group with bounded output capture and guaranteed group reaping.
+
+    Returns `(exit_code, stdout, stderr, timed_out, stdout_truncated, stderr_truncated)`.
+    """
     proc = subprocess.Popen(
         cmd,
         cwd=str(cwd),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
         env=env,
         start_new_session=True,
     )
+    assert proc.stdout is not None and proc.stderr is not None
+
+    stdout_chunks: List[bytes] = []
+    stderr_chunks: List[bytes] = []
+    stdout_bytes = 0
+    stderr_bytes = 0
+    stdout_truncated = False
+    stderr_truncated = False
+    timed_out = False
+
+    selector = selectors.DefaultSelector()
     try:
-        stdout, stderr = proc.communicate(timeout=timeout_seconds)
-        return proc.returncode, stdout, stderr, False
-    except subprocess.TimeoutExpired:
+        os.set_blocking(proc.stdout.fileno(), False)
+        os.set_blocking(proc.stderr.fileno(), False)
+        selector.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+        selector.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+
+        deadline = time.monotonic() + max(0.05, float(timeout_seconds))
+
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            events = selector.select(timeout=min(remaining, 0.05))
+            if not events:
+                if proc.poll() is not None:
+                    # Process exited; perform one final non-blocking drain before exiting loop.
+                    for key in list(selector.get_map().values()):
+                        fd = key.fileobj.fileno()
+                        while True:
+                            try:
+                                chunk = os.read(fd, 4096)
+                            except BlockingIOError:
+                                break
+                            except OSError:
+                                chunk = b""
+                            if not chunk:
+                                selector.unregister(key.fileobj)
+                                break
+                            if key.data == "stdout":
+                                if stdout_bytes < max_output_bytes:
+                                    take = chunk[: max_output_bytes - stdout_bytes]
+                                    stdout_chunks.append(take)
+                                    stdout_bytes += len(take)
+                                    if len(take) < len(chunk):
+                                        stdout_truncated = True
+                                else:
+                                    stdout_truncated = True
+                            else:
+                                if stderr_bytes < max_output_bytes:
+                                    take = chunk[: max_output_bytes - stderr_bytes]
+                                    stderr_chunks.append(take)
+                                    stderr_bytes += len(take)
+                                    if len(take) < len(chunk):
+                                        stderr_truncated = True
+                                else:
+                                    stderr_truncated = True
+                    break
+                continue
+
+            for key, _ in events:
+                fd = key.fileobj.fileno()
+                try:
+                    chunk = os.read(fd, 4096)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                if key.data == "stdout":
+                    if stdout_bytes < max_output_bytes:
+                        take = chunk[: max_output_bytes - stdout_bytes]
+                        stdout_chunks.append(take)
+                        stdout_bytes += len(take)
+                        if len(take) < len(chunk):
+                            stdout_truncated = True
+                    else:
+                        stdout_truncated = True
+                else:
+                    if stderr_bytes < max_output_bytes:
+                        take = chunk[: max_output_bytes - stderr_bytes]
+                        stderr_chunks.append(take)
+                        stderr_bytes += len(take)
+                        if len(take) < len(chunk):
+                            stderr_truncated = True
+                    else:
+                        stderr_truncated = True
+
+        if not timed_out and proc.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+            else:
+                try:
+                    proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+
+        exit_code = -9 if timed_out else (proc.returncode if proc.returncode is not None else -1)
+    finally:
+        # Unconditionally kill the entire process group (pgid == proc.pid because start_new_session=True)
+        # so orphaned grandchildren are ALWAYS reaped even if proc.pid already exited.
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            selector.close()
         except OSError:
-            proc.kill()
-        stdout, stderr = proc.communicate()
-        return -9, stdout, stderr, True
+            pass
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        try:
+            proc.stderr.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+    stdout_str = b"".join(stdout_chunks).decode("utf-8", errors="replace")
+    stderr_str = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+    return exit_code, stdout_str, stderr_str, timed_out, stdout_truncated, stderr_truncated
 
 
 def verify_code_snippet_sandboxed(
@@ -633,8 +1039,11 @@ def verify_code_snippet_sandboxed(
     *,
     compile_timeout: float = 15.0,
     run_timeout: float = 3.0,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+    allow_unsandboxed: bool = False,
+    sandbox_exec_path: str = DEFAULT_SANDBOX_EXEC_PATH,
 ) -> CodeExecutionResult:
-    """Compile (if C/Swift) and run a snippet inside an isolated temp sandbox with timeout."""
+    """Compile (if C/Swift) and run a snippet inside a Seatbelt-isolated workspace with timeout."""
     lang = language.strip().lower()
     if lang in ("py", "python3"):
         lang = "python"
@@ -651,38 +1060,72 @@ def verify_code_snippet_sandboxed(
             error_detail=f"Unsupported language '{language}'",
         )
 
-    use_seatbelt = platform.system() == "Darwin" and Path("/usr/bin/sandbox-exec").is_file()
+    has_seatbelt = (
+        platform.system() == "Darwin"
+        and os.path.isfile(sandbox_exec_path)
+        and os.access(sandbox_exec_path, os.X_OK)
+    )
+    if not has_seatbelt and not allow_unsandboxed:
+        return CodeExecutionResult(
+            language=lang,
+            succeeded=False,
+            timed_out=False,
+            compile_exit_code=None,
+            run_exit_code=None,
+            stdout="",
+            stderr="",
+            expected_output_matched=False if expected_output is not None else None,
+            error_detail=(
+                f"Required macOS Seatbelt binary '{sandbox_exec_path}' is unavailable; refusing to execute "
+                "untrusted code unsandboxed (pass --allow-unsandboxed-code-verify only in an isolated container)."
+            ),
+        )
 
-    with tempfile.TemporaryDirectory(prefix="endymion-verify-") as raw_tmp:
-        tmp_dir = Path(raw_tmp).resolve()
+    toolchain = _resolve_host_toolchain()
+    real_home = os.path.realpath(os.path.expanduser("~"))
+    raw_tmp = tempfile.mkdtemp(prefix="endymion-verify-")
+    tmp_dir = Path(os.path.realpath(raw_tmp))
+    try:
         os.chmod(tmp_dir, 0o700)
-        safe_env = {
+        profile = _seatbelt_profile(str(tmp_dir), real_home)
+
+        base_env: Dict[str, str] = {
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             "HOME": str(tmp_dir),
             "TMPDIR": str(tmp_dir),
-            "LANG": "C.UTF-8",
+            "LANG": "en_US.UTF-8",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
-        profile_path = tmp_dir / "sandbox.sb"
-        if use_seatbelt:
-            profile_path.write_text(_seatbelt_profile(str(tmp_dir)), encoding="utf-8")
+        compile_env = dict(base_env)
+        if toolchain.sdk_root:
+            compile_env["SDKROOT"] = toolchain.sdk_root
 
-        def wrap_run(cmd: List[str]) -> List[str]:
-            if use_seatbelt:
-                return ["/usr/bin/sandbox-exec", "-f", str(profile_path)] + cmd
+        def wrap_sandbox(cmd: List[str]) -> List[str]:
+            if has_seatbelt:
+                return [sandbox_exec_path, "-p", profile] + cmd
             return cmd
 
         compile_exit: Optional[int] = None
         run_cmd: List[str]
 
         if lang == "python":
-            src = tmp_dir / "snippet.py"
+            if not (os.path.isfile(toolchain.python3_path) and os.access(toolchain.python3_path, os.X_OK)):
+                return CodeExecutionResult(
+                    language="python",
+                    succeeded=False,
+                    timed_out=False,
+                    compile_exit_code=None,
+                    run_exit_code=None,
+                    stdout="",
+                    stderr="",
+                    expected_output_matched=False if expected_output is not None else None,
+                    error_detail=f"python3 executable not found at '{toolchain.python3_path}'",
+                )
+            src = tmp_dir / "main.py"
             src.write_text(code, encoding="utf-8")
-            py_bin = sys.executable if Path(sys.executable).is_file() else "/usr/bin/python3"
-            run_cmd = wrap_run([py_bin, "-I", "-B", str(src)])
+            run_cmd = wrap_sandbox([toolchain.python3_path, "-I", "-B", str(src)])
         elif lang == "c":
-            clang = shutil.which("clang") or "/usr/bin/clang"
-            if not Path(clang).is_file():
+            if not (os.path.isfile(toolchain.clang_path) and os.access(toolchain.clang_path, os.X_OK)):
                 return CodeExecutionResult(
                     language="c",
                     succeeded=False,
@@ -691,17 +1134,18 @@ def verify_code_snippet_sandboxed(
                     run_exit_code=None,
                     stdout="",
                     stderr="",
-                    expected_output_matched=None,
-                    error_detail="clang executable not found",
+                    expected_output_matched=False if expected_output is not None else None,
+                    error_detail=f"clang executable not found at '{toolchain.clang_path}'",
                 )
-            src = tmp_dir / "snippet.c"
-            binary = tmp_dir / "snippet_bin"
+            src = tmp_dir / "main.c"
+            binary = tmp_dir / "snippet"
             src.write_text(code, encoding="utf-8")
-            rc, c_out, c_err, timed_out = _run_subprocess_with_pg_timeout(
-                [clang, "-std=c11", "-O0", "-Wall", str(src), "-o", str(binary)],
+            rc, c_out, c_err, timed_out, c_out_trunc, c_err_trunc = _run_subprocess_with_pg_timeout(
+                wrap_sandbox([toolchain.clang_path, "-std=c17", "-O0", "-Wall", str(src), "-o", str(binary)]),
                 cwd=tmp_dir,
                 timeout_seconds=compile_timeout,
-                env=safe_env,
+                env=compile_env,
+                max_output_bytes=max_output_bytes,
             )
             compile_exit = rc
             if timed_out or rc != 0:
@@ -713,13 +1157,14 @@ def verify_code_snippet_sandboxed(
                     run_exit_code=None,
                     stdout=c_out,
                     stderr=c_err,
-                    expected_output_matched=None,
+                    expected_output_matched=False if expected_output is not None else None,
                     error_detail="C compilation failed" if not timed_out else "C compilation timed out",
+                    stdout_truncated=c_out_trunc,
+                    stderr_truncated=c_err_trunc,
                 )
-            run_cmd = wrap_run([str(binary)])
+            run_cmd = wrap_sandbox([str(binary)])
         else:  # swift
-            swiftc = shutil.which("swiftc") or "/usr/bin/swiftc"
-            if not Path(swiftc).is_file():
+            if not (os.path.isfile(toolchain.swiftc_path) and os.access(toolchain.swiftc_path, os.X_OK)):
                 return CodeExecutionResult(
                     language="swift",
                     succeeded=False,
@@ -728,17 +1173,27 @@ def verify_code_snippet_sandboxed(
                     run_exit_code=None,
                     stdout="",
                     stderr="",
-                    expected_output_matched=None,
-                    error_detail="swiftc executable not found",
+                    expected_output_matched=False if expected_output is not None else None,
+                    error_detail=f"swiftc executable not found at '{toolchain.swiftc_path}'",
                 )
-            src = tmp_dir / "snippet.swift"
-            binary = tmp_dir / "snippet_bin"
+            src = tmp_dir / "main.swift"
+            binary = tmp_dir / "snippet"
+            module_cache = tmp_dir / "module-cache"
             src.write_text(code, encoding="utf-8")
-            rc, c_out, c_err, timed_out = _run_subprocess_with_pg_timeout(
-                [swiftc, "-Onone", str(src), "-o", str(binary)],
+            rc, c_out, c_err, timed_out, c_out_trunc, c_err_trunc = _run_subprocess_with_pg_timeout(
+                wrap_sandbox([
+                    toolchain.swiftc_path,
+                    "-Onone",
+                    "-module-cache-path",
+                    str(module_cache),
+                    str(src),
+                    "-o",
+                    str(binary),
+                ]),
                 cwd=tmp_dir,
                 timeout_seconds=compile_timeout,
-                env=safe_env,
+                env=compile_env,
+                max_output_bytes=max_output_bytes,
             )
             compile_exit = rc
             if timed_out or rc != 0:
@@ -750,22 +1205,32 @@ def verify_code_snippet_sandboxed(
                     run_exit_code=None,
                     stdout=c_out,
                     stderr=c_err,
-                    expected_output_matched=None,
+                    expected_output_matched=False if expected_output is not None else None,
                     error_detail="Swift compilation failed" if not timed_out else "Swift compilation timed out",
+                    stdout_truncated=c_out_trunc,
+                    stderr_truncated=c_err_trunc,
                 )
-            run_cmd = wrap_run([str(binary)])
+            run_cmd = wrap_sandbox([str(binary)])
 
-        run_rc, r_out, r_err, timed_out = _run_subprocess_with_pg_timeout(
+        run_rc, r_out, r_err, timed_out, r_out_trunc, r_err_trunc = _run_subprocess_with_pg_timeout(
             run_cmd,
             cwd=tmp_dir,
             timeout_seconds=run_timeout,
-            env=safe_env,
+            env=base_env,
+            max_output_bytes=max_output_bytes,
         )
+        ran_cleanly = (not timed_out) and (run_rc == 0)
         expected_ok: Optional[bool] = None
         if expected_output is not None:
-            expected_ok = r_out.strip() == expected_output.strip()
+            if not ran_cleanly or r_out_trunc:
+                expected_ok = False
+            else:
+                expected_ok = (
+                    r_out.replace("\r\n", "\n").strip()
+                    == expected_output.replace("\r\n", "\n").strip()
+                )
 
-        succeeded = (not timed_out) and (run_rc == 0) and (expected_ok is not False)
+        succeeded = ran_cleanly and (expected_ok is not False)
         return CodeExecutionResult(
             language=lang,
             succeeded=succeeded,
@@ -779,55 +1244,118 @@ def verify_code_snippet_sandboxed(
                 "Execution timed out"
                 if timed_out
                 else (
-                    f"Expected output mismatch: expected {expected_output!r}, got {r_out.strip()!r}"
-                    if expected_ok is False
-                    else (f"Process exited with status {run_rc}" if run_rc != 0 else None)
+                    "Output truncated before matching expected_output"
+                    if (expected_ok is False and r_out_trunc)
+                    else (
+                        f"Expected output mismatch: expected {expected_output!r}, got {r_out.strip()!r}"
+                        if expected_ok is False
+                        else (f"Process exited with status {run_rc}" if run_rc != 0 else None)
+                    )
                 )
             ),
+            stdout_truncated=r_out_trunc,
+            stderr_truncated=r_err_trunc,
         )
+    finally:
+        _restore_writable_tree(tmp_dir)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def _extract_runnable_snippets_from_message(
-    msg: Dict[str, Any],
-) -> List[Tuple[str, str, Optional[str], str]]:
-    """Return `(language, code, expected_output, origin)` tuples to verify for an assistant message."""
+def _extract_fenced_runnable_snippets(msg: Dict[str, Any]) -> List[Tuple[str, str, Optional[str], str]]:
+    """Extract runnable fenced Python/C/Swift blocks from an assistant message's prose."""
     snippets: List[Tuple[str, str, Optional[str], str]] = []
+    content = msg.get("content")
+    if not isinstance(content, str) or not content:
+        return snippets
 
-    for call in msg.get("tool_calls") or []:
-        name, args, err = _extract_tool_call_info(call)
-        if err is None and name == "verify_code_snippet" and isinstance(args, dict):
+    visible = strip_thinking_blocks(content)
+    for info, body in extract_fenced_code_blocks(visible):
+        if not body.strip():
+            continue
+        tokens = [tok.lower() for tok in info.split()]
+        if not tokens:
+            continue
+        if any(tok in NON_RUNNABLE_FENCE_TAGS for tok in tokens[1:]):
+            continue
+        lang = tokens[0]
+        if lang in ("python", "py", "python3"):
+            snippets.append(("python", body, None, "fenced python block"))
+        elif lang == "c":
+            if "main(" in body or "main (" in body:
+                snippets.append(("c", body, None, "fenced C block"))
+        elif lang == "swift":
+            snippets.append(("swift", body, None, "fenced Swift block"))
+    return snippets
+
+
+def _collect_verify_tool_calls_with_outcomes(
+    messages: Sequence[Dict[str, Any]],
+) -> List[Tuple[int, str, str, Optional[str], Optional[bool]]]:
+    """Pair each `verify_code_snippet` tool call with its recorded `role: "tool"` outcome.
+
+    Returns `(turn_idx, language, code, expected_output, recorded_succeeded)` tuples.
+    """
+    paired: List[Tuple[int, str, str, Optional[str], Optional[bool]]] = []
+
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        tool_calls = msg.get("tool_calls")
+        if not isinstance(tool_calls, list) or not tool_calls:
+            continue
+
+        # Gather contiguous following `role: "tool"` responses for this assistant turn
+        following_tools: List[Dict[str, Any]] = []
+        scan = idx + 1
+        while scan < len(messages) and isinstance(messages[scan], dict) and messages[scan].get("role") == "tool":
+            following_tools.append(messages[scan])
+            scan += 1
+
+        by_call_id: Dict[str, Dict[str, Any]] = {}
+        for tmsg in following_tools:
+            tid = tmsg.get("tool_call_id")
+            if isinstance(tid, str) and tid:
+                by_call_id[tid] = tmsg
+
+        # Match verify_code_snippet calls either by tool_call_id or positional tool response order
+        for pos, call in enumerate(tool_calls):
+            name, args, err = _extract_tool_call_info(call)
+            if err is not None or name != "verify_code_snippet" or not isinstance(args, dict):
+                continue
             lang = args.get("language")
             code = args.get("code")
             expected = args.get("expected_output")
-            if isinstance(lang, str) and isinstance(code, str) and code.strip():
-                snippets.append((
-                    lang,
-                    code,
-                    str(expected) if expected is not None else None,
-                    "verify_code_snippet tool call",
-                ))
+            if not (isinstance(lang, str) and isinstance(code, str) and code.strip()):
+                continue
 
-    content = msg.get("content")
-    if isinstance(content, str) and content:
-        visible = strip_thinking_blocks(content)
-        for info, body in extract_fenced_code_blocks(visible):
-            if not body.strip():
-                continue
-            tokens = [tok.lower() for tok in info.split()]
-            if not tokens:
-                continue
-            if any(tok in NON_RUNNABLE_FENCE_TAGS for tok in tokens[1:]):
-                continue
-            lang = tokens[0]
-            if lang in ("python", "py", "python3"):
-                snippets.append(("python", body, None, "fenced python block"))
-            elif lang == "c":
-                if "main(" in body or "main (" in body:
-                    snippets.append(("c", body, None, "fenced C block"))
-            elif lang == "swift":
-                snippets.append(("swift", body, None, "fenced Swift block"))
+            matched_tool_msg: Optional[Dict[str, Any]] = None
+            call_id = call.get("id") if isinstance(call, dict) else None
+            if isinstance(call_id, str) and call_id in by_call_id:
+                matched_tool_msg = by_call_id[call_id]
+            elif pos < len(following_tools):
+                cand = following_tools[pos]
+                cand_name = cand.get("name")
+                if cand_name in (None, "verify_code_snippet"):
+                    matched_tool_msg = cand
 
-    return snippets
+            recorded_succeeded: Optional[bool] = None
+            if matched_tool_msg is not None and isinstance(matched_tool_msg.get("content"), str):
+                try:
+                    payload = json.loads(matched_tool_msg["content"])
+                    if isinstance(payload, dict) and isinstance(payload.get("succeeded"), bool):
+                        recorded_succeeded = payload["succeeded"]
+                except json.JSONDecodeError:
+                    pass
+
+            paired.append((
+                idx,
+                lang,
+                code,
+                str(expected) if expected is not None else None,
+                recorded_succeeded,
+            ))
+
+    return paired
 
 
 # ---------------------------------------------------------------------------
@@ -848,17 +1376,15 @@ def _infer_turn_pedagogy(
     turn_max_words: Optional[int] = None
     requires_visual = False
 
-    # 1. Explicit per-message annotations
     if isinstance(msg.get("phase"), str):
         phase = msg["phase"].strip().lower()
-    if isinstance(msg.get("hint_rung"), int):
+    if isinstance(msg.get("hint_rung"), int) and not isinstance(msg.get("hint_rung"), bool):
         hint_rung = msg["hint_rung"]
-    if isinstance(msg.get("max_words"), int):
+    if isinstance(msg.get("max_words"), int) and not isinstance(msg.get("max_words"), bool):
         turn_max_words = msg["max_words"]
     if msg.get("requires_visual_artifact") is True:
         requires_visual = True
 
-    # 2. Record-level metadata.turn_phases list or map
     turn_phases = meta.get("turn_phases")
     if isinstance(turn_phases, dict) and str(turn_idx) in turn_phases:
         entry = turn_phases[str(turn_idx)]
@@ -867,17 +1393,16 @@ def _infer_turn_pedagogy(
         elif isinstance(entry, dict):
             if phase is None and isinstance(entry.get("phase"), str):
                 phase = entry["phase"].strip().lower()
-            if hint_rung is None and isinstance(entry.get("hint_rung"), int):
+            if hint_rung is None and isinstance(entry.get("hint_rung"), int) and not isinstance(entry.get("hint_rung"), bool):
                 hint_rung = entry["hint_rung"]
             if entry.get("requires_visual_artifact") is True:
                 requires_visual = True
 
     if phase is None and isinstance(meta.get("phase"), str):
         phase = meta["phase"].strip().lower()
-    if hint_rung is None and isinstance(meta.get("hint_rung"), int):
+    if hint_rung is None and isinstance(meta.get("hint_rung"), int) and not isinstance(meta.get("hint_rung"), bool):
         hint_rung = meta["hint_rung"]
 
-    # 3. Inline directives in the immediately preceding user message (matches PromptCompiler turn-end state block)
     for back in range(turn_idx - 1, -1, -1):
         prev_role = messages[back].get("role")
         if prev_role == "user":
@@ -909,7 +1434,9 @@ def validate_record(
     strict_tools: bool = False,
     verify_code: bool = False,
     code_timeout: float = 3.0,
+    allow_unsandboxed_code: bool = False,
     require_dual_coding: bool = False,
+    allow_prefix_tool_targets: bool = False,
 ) -> Tuple[List[ValidationIssue], int, int, int, int]:
     """Validate one loaded JSONL record.
 
@@ -927,7 +1454,6 @@ def validate_record(
         add_issue("invalid_json_object", "JSONL line must decode to a JSON object.")
         return issues, 0, 0, 0, 0
 
-    # Provenance & Apache 2.0 hygiene check
     for prov_code, prov_msg in check_provenance(
         record,
         strict_provenance=strict_provenance,
@@ -1028,66 +1554,71 @@ def validate_record(
                     "Consecutive 'assistant' messages violate chat role alternation.",
                     idx,
                 )
-            # An assistant message with tool_calls and empty content is an unresolved tool invocation
-            # awaiting a `tool` response. An assistant message with BOTH prose content and tool_calls
-            # (as exported by EndymionMemory's `exportGoldSessionsJSONL()`) represents a completed turn
-            # that may either be followed by a `tool` trace or directly by the next `user` turn.
             awaiting_tool_response = has_valid_tool_calls and not content.strip()
             prev_assistant_had_tools = has_valid_tool_calls
 
             # Pedagogical checks apply to learner-facing assistant prose turns
             if content.strip():
                 assistant_turns_checked += 1
-                phase, hint_rung, turn_max_words, requires_visual = _infer_turn_pedagogy(
-                    record, messages, idx
-                )
-                effective_cap = min(max_words, turn_max_words) if turn_max_words else max_words
-                prose_words = count_prose_words(content)
-                if prose_words > effective_cap:
+                visible_after_think = strip_thinking_blocks(content)
+                if not visible_after_think and not has_valid_tool_calls:
                     add_issue(
-                        "word_ceiling_exceeded",
-                        f"Assistant prose is {prose_words} words (excluding <think> and code fences), exceeding ceiling {effective_cap}.",
+                        "empty_visible_prose",
+                        "Assistant turn has 0 visible words after stripping `<think>` blocks.",
                         idx,
                     )
-
-                # Hint Ladder Rungs 1–3 spoiler guard
-                is_hint_turn = (phase in ("hint_ladder", "hintladder")) or (hint_rung is not None)
-                if is_hint_turn:
-                    rung_val = hint_rung if hint_rung is not None else 1
-                    if rung_val in (1, 2, 3):
-                        matched = detect_hint_spoiler(content)
-                        if matched is not None:
-                            add_issue(
-                                "hint_ladder_spoiler",
-                                f"Hint Ladder rung {rung_val} reveals answer (matched phrase '{matched}').",
-                                idx,
-                            )
-                    elif rung_val == 4 and not contains_check_in_question(content):
+                else:
+                    phase, hint_rung, turn_max_words, requires_visual = _infer_turn_pedagogy(
+                        record, messages, idx
+                    )
+                    effective_cap = min(max_words, turn_max_words) if turn_max_words else max_words
+                    prose_words = count_prose_words(content)
+                    if prose_words > effective_cap:
                         add_issue(
-                            "rung4_missing_transfer_check",
-                            "Hint Ladder rung 4 worked solution must end with a follow-up transfer check question.",
+                            "word_ceiling_exceeded",
+                            f"Assistant prose is {prose_words} words (excluding <think> and code fences), exceeding ceiling {effective_cap}.",
                             idx,
                         )
 
-                turn_has_visual = has_dual_coding_artifact(msg, messages[:idx])
-                if turn_has_visual:
-                    dual_coding_turns += 1
-                elif requires_visual:
-                    add_issue(
-                        "missing_dual_coding_artifact",
-                        f"Core explanation phase '{phase}' requires `emit_visual_artifact` or a structured visual/trace block.",
-                        idx,
-                    )
+                    # Hint Ladder Rungs 1–3 spoiler guard (clamp rung to 1..4 matching Swift TurnComplianceAuditor)
+                    is_hint_turn = (phase in ("hint_ladder", "hintladder")) or (hint_rung is not None)
+                    if is_hint_turn:
+                        raw_rung = hint_rung if hint_rung is not None else 1
+                        clamped_rung = min(max(raw_rung, 1), 4)
+                        if clamped_rung in (1, 2, 3):
+                            matched = detect_hint_spoiler(content)
+                            if matched is not None:
+                                add_issue(
+                                    "hint_ladder_spoiler",
+                                    f"Hint Ladder rung {clamped_rung} reveals answer (matched phrase '{matched}').",
+                                    idx,
+                                )
+                        elif clamped_rung == 4 and not contains_check_in_question(content):
+                            add_issue(
+                                "rung4_missing_transfer_check",
+                                "Hint Ladder rung 4 worked solution must end with a follow-up transfer check question.",
+                                idx,
+                            )
 
-            # Optional sandboxed code verification
-            if verify_code:
-                snippets = _extract_runnable_snippets_from_message(msg)
-                for lang, code, expected, origin in snippets:
+                    turn_has_visual = has_dual_coding_artifact(msg, messages[:idx])
+                    if turn_has_visual:
+                        dual_coding_turns += 1
+                    elif requires_visual:
+                        add_issue(
+                            "missing_dual_coding_artifact",
+                            f"Core explanation phase '{phase}' requires `emit_visual_artifact` or a structured visual/trace block.",
+                            idx,
+                        )
+
+            # Verify runnable fenced code blocks in prose
+            if verify_code and content.strip():
+                for lang, code, expected, origin in _extract_fenced_runnable_snippets(msg):
                     res = verify_code_snippet_sandboxed(
                         lang,
                         code,
                         expected_output=expected,
                         run_timeout=code_timeout,
+                        allow_unsandboxed=allow_unsandboxed_code,
                     )
                     code_verified += 1
                     if not res.succeeded:
@@ -1100,6 +1631,42 @@ def validate_record(
                         )
 
         prev_role = role
+
+    # Verify `verify_code_snippet` tool calls paired with their recorded `role: "tool"` outcomes.
+    # Earlier failing attempts explicitly recorded as `succeeded: false` are allowed when followed
+    # by a later recovery attempt; the final attempt (and any attempt recorded `succeeded: true`)
+    # MUST pass live sandbox verification.
+    if verify_code:
+        paired_calls = _collect_verify_tool_calls_with_outcomes(messages)
+        for pos, (turn_idx, lang, code, expected, recorded_succeeded) in enumerate(paired_calls):
+            is_last_call = (pos == len(paired_calls) - 1)
+            res = verify_code_snippet_sandboxed(
+                lang,
+                code,
+                expected_output=expected,
+                run_timeout=code_timeout,
+                allow_unsandboxed=allow_unsandboxed_code,
+            )
+            code_verified += 1
+            if recorded_succeeded is False and not is_last_call:
+                # Expected failing attempt inside a `code_verifier_recovery` trajectory.
+                if res.succeeded:
+                    code_failed += 1
+                    add_issue(
+                        "code_verification_mismatch",
+                        f"Earlier recovery attempt for {lang} recorded succeeded=false but actually passed live verification.",
+                        turn_idx,
+                    )
+                continue
+
+            if not res.succeeded:
+                code_failed += 1
+                detail = res.error_detail or res.stderr.strip() or "execution failed"
+                add_issue(
+                    "code_verification_failed",
+                    f"Code verification failed for {lang} (verify_code_snippet tool call): {detail}",
+                    turn_idx,
+                )
 
     if not has_user:
         add_issue("missing_user_turn", "Conversation must contain at least one 'user' turn.")
@@ -1114,7 +1681,7 @@ def validate_record(
                     "dangling_conversation",
                     f"Conversation ends on role '{last_role}' instead of a completed 'assistant' turn.",
                 )
-            elif awaiting_tool_response:
+            elif awaiting_tool_response and not allow_prefix_tool_targets:
                 add_issue(
                     "dangling_tool_call",
                     "Conversation ends with an unanswered assistant tool_calls request.",
@@ -1130,7 +1697,7 @@ def validate_record(
 
 
 # ---------------------------------------------------------------------------
-# Leakage detection (exact + near-duplicate shingle Jaccard)
+# Leakage detection across ALL split pairs: (train, valid), (train, test), (valid, test)
 # ---------------------------------------------------------------------------
 
 def _normalize_for_fingerprint(text: str) -> str:
@@ -1175,98 +1742,123 @@ def _jaccard(a: Set[str], b: Set[str]) -> float:
     return inter / float(len(a | b))
 
 
+def _record_leakage_features(rec: LoadedRecord) -> Tuple[str, Optional[str], Set[str], Set[str]]:
+    full_norm = _conversation_text(rec.raw)
+    user_norm = _conversation_text(rec.raw, roles={"user"})
+    full_fp = hashlib.sha256(full_norm.encode("utf-8")).hexdigest()
+    user_fp = hashlib.sha256(user_norm.encode("utf-8")).hexdigest() if user_norm else None
+    return full_fp, user_fp, _word_shingles(full_norm), _word_shingles(user_norm)
+
+
+def _compare_split_pair(
+    left_name: str,
+    left_records: Sequence[LoadedRecord],
+    right_name: str,
+    right_records: Sequence[LoadedRecord],
+    *,
+    near_dup_threshold: float,
+) -> Tuple[List[ValidationIssue], int, int]:
+    issues: List[ValidationIssue] = []
+    exact_pairs = 0
+    near_pairs = 0
+
+    if not left_records or not right_records:
+        return issues, 0, 0
+
+    left_exact: Dict[str, LoadedRecord] = {}
+    left_user_exact: Dict[str, LoadedRecord] = {}
+    left_shingles: List[Tuple[LoadedRecord, Set[str], Set[str]]] = []
+
+    for rec in left_records:
+        fp, ufp, full_sh, user_sh = _record_leakage_features(rec)
+        left_exact.setdefault(fp, rec)
+        if ufp is not None:
+            left_user_exact.setdefault(ufp, rec)
+        left_shingles.append((rec, full_sh, user_sh))
+
+    for r_rec in right_records:
+        fp, ufp, r_full_sh, r_user_sh = _record_leakage_features(r_rec)
+
+        if fp in left_exact:
+            exact_pairs += 1
+            matched = left_exact[fp]
+            issues.append(ValidationIssue(
+                split=right_name,
+                line_number=r_rec.line_number,
+                code="exact_split_leakage",
+                message=(
+                    f"Exact duplicate conversation leaks between {right_name}:{r_rec.line_number} "
+                    f"and {left_name}:{matched.line_number}."
+                ),
+            ))
+            continue
+
+        if ufp is not None and ufp in left_user_exact:
+            exact_pairs += 1
+            matched = left_user_exact[ufp]
+            issues.append(ValidationIssue(
+                split=right_name,
+                line_number=r_rec.line_number,
+                code="prompt_split_leakage",
+                message=(
+                    f"Identical learner prompt trajectory leaks between {right_name}:{r_rec.line_number} "
+                    f"and {left_name}:{matched.line_number}."
+                ),
+            ))
+            continue
+
+        best_sim = 0.0
+        best_left: Optional[LoadedRecord] = None
+        for l_rec, l_full_sh, l_user_sh in left_shingles:
+            sim = max(_jaccard(r_full_sh, l_full_sh), _jaccard(r_user_sh, l_user_sh))
+            if sim > best_sim:
+                best_sim = sim
+                best_left = l_rec
+        if best_left is not None and best_sim >= near_dup_threshold:
+            near_pairs += 1
+            issues.append(ValidationIssue(
+                split=right_name,
+                line_number=r_rec.line_number,
+                code="near_duplicate_split_leakage",
+                message=(
+                    f"Near-duplicate leakage (Jaccard={best_sim:.2f} >= {near_dup_threshold:.2f}) "
+                    f"between {right_name}:{r_rec.line_number} and {left_name}:{best_left.line_number}."
+                ),
+            ))
+
+    return issues, exact_pairs, near_pairs
+
+
 def detect_cross_split_leakage(
     records_by_split: Dict[str, List[LoadedRecord]],
     *,
     near_dup_threshold: float = 0.80,
 ) -> Tuple[List[ValidationIssue], int, int]:
-    """Detect exact and near-duplicate leakage between `train` and `valid`/`test` splits."""
-    issues: List[ValidationIssue] = []
-    exact_pairs = 0
-    near_pairs = 0
+    """Detect exact and near-duplicate leakage across `(train, valid)`, `(train, test)`, and `(valid, test)`."""
+    all_issues: List[ValidationIssue] = []
+    exact_total = 0
+    near_total = 0
 
-    train_records = records_by_split.get("train", [])
-    eval_splits = [name for name in ("valid", "test") if records_by_split.get(name)]
-    if not train_records or not eval_splits:
-        return issues, 0, 0
+    for left_name, right_name in (("train", "valid"), ("train", "test"), ("valid", "test")):
+        left_recs = records_by_split.get(left_name, [])
+        right_recs = records_by_split.get(right_name, [])
+        pair_issues, exact_n, near_n = _compare_split_pair(
+            left_name,
+            left_recs,
+            right_name,
+            right_recs,
+            near_dup_threshold=near_dup_threshold,
+        )
+        all_issues.extend(pair_issues)
+        exact_total += exact_n
+        near_total += near_n
 
-    # Precompute train fingerprints & shingles
-    train_exact: Dict[str, LoadedRecord] = {}
-    train_user_exact: Dict[str, LoadedRecord] = {}
-    train_shingles: List[Tuple[LoadedRecord, Set[str], Set[str]]] = []
-
-    for rec in train_records:
-        full_norm = _conversation_text(rec.raw)
-        user_norm = _conversation_text(rec.raw, roles={"user"})
-        fp = hashlib.sha256(full_norm.encode("utf-8")).hexdigest()
-        train_exact.setdefault(fp, rec)
-        if user_norm:
-            ufp = hashlib.sha256(user_norm.encode("utf-8")).hexdigest()
-            train_user_exact.setdefault(ufp, rec)
-        train_shingles.append((rec, _word_shingles(full_norm), _word_shingles(user_norm)))
-
-    for split_name in eval_splits:
-        for eval_rec in records_by_split[split_name]:
-            full_norm = _conversation_text(eval_rec.raw)
-            user_norm = _conversation_text(eval_rec.raw, roles={"user"})
-            fp = hashlib.sha256(full_norm.encode("utf-8")).hexdigest()
-
-            if fp in train_exact:
-                exact_pairs += 1
-                matched = train_exact[fp]
-                issues.append(ValidationIssue(
-                    split=split_name,
-                    line_number=eval_rec.line_number,
-                    code="exact_split_leakage",
-                    message=(
-                        f"Exact duplicate conversation leaks between {split_name}:{eval_rec.line_number} "
-                        f"and train:{matched.line_number}."
-                    ),
-                ))
-                continue
-
-            if user_norm:
-                ufp = hashlib.sha256(user_norm.encode("utf-8")).hexdigest()
-                if ufp in train_user_exact:
-                    exact_pairs += 1
-                    matched = train_user_exact[ufp]
-                    issues.append(ValidationIssue(
-                        split=split_name,
-                        line_number=eval_rec.line_number,
-                        code="prompt_split_leakage",
-                        message=(
-                            f"Identical learner prompt trajectory leaks between {split_name}:{eval_rec.line_number} "
-                            f"and train:{matched.line_number}."
-                        ),
-                    ))
-                    continue
-
-            eval_full_sh = _word_shingles(full_norm)
-            eval_user_sh = _word_shingles(user_norm)
-            best_sim = 0.0
-            best_train: Optional[LoadedRecord] = None
-            for tr_rec, tr_full_sh, tr_user_sh in train_shingles:
-                sim = max(_jaccard(eval_full_sh, tr_full_sh), _jaccard(eval_user_sh, tr_user_sh))
-                if sim > best_sim:
-                    best_sim = sim
-                    best_train = tr_rec
-            if best_train is not None and best_sim >= near_dup_threshold:
-                near_pairs += 1
-                issues.append(ValidationIssue(
-                    split=split_name,
-                    line_number=eval_rec.line_number,
-                    code="near_duplicate_split_leakage",
-                    message=(
-                        f"Near-duplicate leakage (Jaccard={best_sim:.2f} >= {near_dup_threshold:.2f}) "
-                        f"between {split_name}:{eval_rec.line_number} and train:{best_train.line_number}."
-                    ),
-                ))
-
-    return issues, exact_pairs, near_pairs
+    return all_issues, exact_total, near_total
 
 
 # ---------------------------------------------------------------------------
-# Split preparation: 2x Gold upsampling & length-bucketing
+# Split preparation: Qwen 3.5 format normalization, cumulative prefixes,
+# train-only 2x Gold upsampling & length-bucketing
 # ---------------------------------------------------------------------------
 
 def estimate_token_length(record: Dict[str, Any]) -> int:
@@ -1280,6 +1872,8 @@ def estimate_token_length(record: Dict[str, Any]) -> int:
         total_chars += len(str(content)) + 16
         if msg.get("tool_calls"):
             total_chars += len(json.dumps(msg["tool_calls"], sort_keys=True)) + 24
+    if record.get("tools"):
+        total_chars += len(json.dumps(record["tools"], sort_keys=True))
     return max(1, int(total_chars / 3.5))
 
 
@@ -1290,25 +1884,92 @@ def bucket_name_for_tokens(token_count: int) -> str:
     return LENGTH_BUCKETS[-1][0]
 
 
+def _normalize_tool_call_for_qwen35(raw_call: Dict[str, Any]) -> Dict[str, Any]:
+    """Ensure `tool_calls[].function.arguments` is a decoded `dict` for Qwen 3.5's chat_template.jinja."""
+    name, parsed_args, err = _extract_tool_call_info(raw_call)
+    if err is not None or name is None or parsed_args is None:
+        return copy.deepcopy(raw_call)
+
+    normalized_fn: Dict[str, Any] = {
+        "name": name,
+        "arguments": parsed_args,
+    }
+    out: Dict[str, Any] = {
+        "type": "function",
+        "function": normalized_fn,
+    }
+    if isinstance(raw_call.get("id"), str) and raw_call["id"]:
+        out["id"] = raw_call["id"]
+    return out
+
+
 def strip_for_mlx_lm(record: Dict[str, Any]) -> Dict[str, Any]:
-    """Emit a pure OpenAI/Qwen chat object ready for `mlx_lm.lora` (no metadata leakage)."""
+    """Emit a pure OpenAI/Qwen 3.5 chat object ready for `mlx_lm.lora` (no metadata leakage).
+
+    - Decodes `tool_calls[].function.arguments` JSON strings into `dict` objects
+      (required by Qwen 3.5's `chat_template.jinja`, which iterates `tool_call.arguments|items`).
+    - Preserves `tools` or attaches canonical `ENDYMION_TOOL_SCHEMAS` whenever the record
+      contains `tool_calls` so training matches Swift inference's `# Tools` prompt header.
+    """
     clean_messages: List[Dict[str, Any]] = []
+    has_any_tool_calls = False
     for msg in record.get("messages") or []:
         clean_msg: Dict[str, Any] = {
             "role": msg["role"],
             "content": msg.get("content", ""),
         }
         if msg.get("tool_calls"):
-            clean_msg["tool_calls"] = msg["tool_calls"]
+            has_any_tool_calls = True
+            clean_msg["tool_calls"] = [
+                _normalize_tool_call_for_qwen35(call) if isinstance(call, dict) else call
+                for call in msg["tool_calls"]
+            ]
         if msg.get("name") and msg["role"] == "tool":
             clean_msg["name"] = msg["name"]
         if msg.get("tool_call_id") and msg["role"] == "tool":
             clean_msg["tool_call_id"] = msg["tool_call_id"]
         clean_messages.append(clean_msg)
+
     out: Dict[str, Any] = {"messages": clean_messages}
     if isinstance(record.get("tools"), list) and record["tools"]:
-        out["tools"] = record["tools"]
+        out["tools"] = copy.deepcopy(record["tools"])
+    elif has_any_tool_calls:
+        out["tools"] = copy.deepcopy(list(ENDYMION_TOOL_SCHEMAS))
     return out
+
+
+def expand_cumulative_assistant_prefixes(rec: LoadedRecord) -> List[LoadedRecord]:
+    """Expand a multi-turn conversation into cumulative prefixes ending at EACH assistant turn.
+
+    Because `mlx_lm`'s `ChatDataset` with `mask_prompt: true` only computes loss on the final
+    assistant turn of each JSONL line, expanding multi-turn tutoring dialogues into cumulative
+    prefixes guarantees every intermediate assistant explanation AND every `tool_calls` emission
+    is supervised during LoRA/DoRA training.
+    """
+    messages = rec.raw.get("messages") or []
+    assistant_indices = [
+        idx
+        for idx, msg in enumerate(messages)
+        if isinstance(msg, dict) and msg.get("role") == "assistant"
+    ]
+    if len(assistant_indices) <= 1:
+        return [rec]
+
+    expanded: List[LoadedRecord] = []
+    for end_idx in assistant_indices:
+        prefix_raw: Dict[str, Any] = {
+            "messages": copy.deepcopy(messages[: end_idx + 1]),
+        }
+        if isinstance(rec.raw.get("tools"), list) and rec.raw["tools"]:
+            prefix_raw["tools"] = copy.deepcopy(rec.raw["tools"])
+        expanded.append(LoadedRecord(
+            split=rec.split,
+            source_file=rec.source_file,
+            line_number=rec.line_number,
+            raw=prefix_raw,
+            is_gold=rec.is_gold,
+        ))
+    return expanded
 
 
 def length_bucket_records(
@@ -1332,7 +1993,6 @@ def length_bucket_records(
         histogram[name] = len(items)
         if not items:
             continue
-        # Sort by token length within small jitter windows so adjacent micro-batches have minimal padding.
         rng.shuffle(items)
         items.sort(key=lambda pair: pair[0])
         ordered.extend(pair[1] for pair in items)
@@ -1349,38 +2009,28 @@ def prepare_splits(
     gold_weight: int = 2,
     seed: int = 42,
     near_dup_threshold: float = 0.80,
+    expand_prefixes: bool = True,
 ) -> Dict[str, Any]:
-    """Deduplicate, cluster near-duplicates, split with zero leakage, 2x upsample Gold in train, and length-bucket."""
+    """Deduplicate, cluster per-record near-duplicates, split, expand prefixes, upsample Gold in train, and bucket."""
     if gold_weight < 1:
         raise ValueError("gold_weight must be >= 1")
     if valid_ratio < 0 or test_ratio < 0 or (valid_ratio + test_ratio) >= 0.9:
         raise ValueError("Invalid split ratios: valid_ratio + test_ratio must be in [0, 0.9).")
 
-    # 1. Deduplicate by exact conversation fingerprint AND group by exact learner-prompt signature
-    seen_fp: Set[str] = set()
-    prompt_groups: Dict[str, List[LoadedRecord]] = {}
+    # 1. Deduplicate exact conversations (preferring trusted Gold record if an identical copy exists).
+    dedup_by_fp: Dict[str, LoadedRecord] = {}
     for rec in valid_records:
         fp = conversation_fingerprint(rec.raw)
-        if fp in seen_fp:
-            continue
-        seen_fp.add(fp)
-        user_norm = _conversation_text(rec.raw, roles={"user"})
-        group_key = hashlib.sha256(user_norm.encode("utf-8")).hexdigest() if user_norm else fp
-        prompt_groups.setdefault(group_key, []).append(rec)
+        existing = dedup_by_fp.get(fp)
+        if existing is None or (rec.is_gold and not existing.is_gold):
+            dedup_by_fp[fp] = rec
+    unique_records = list(dedup_by_fp.values())
 
-    # 2. Merge near-duplicate groups (Jaccard >= near_dup_threshold) via union-find so
-    #    near-duplicate conversations NEVER get split across train vs. valid/test.
-    group_list: List[List[LoadedRecord]] = list(prompt_groups.values())
-    group_shingles: List[Tuple[Set[str], Set[str]]] = []
-    for grp in group_list:
-        full_sh: Set[str] = set()
-        user_sh: Set[str] = set()
-        for r in grp:
-            full_sh |= _word_shingles(_conversation_text(r.raw))
-            user_sh |= _word_shingles(_conversation_text(r.raw, roles={"user"}))
-        group_shingles.append((full_sh, user_sh))
-
-    parent = list(range(len(group_list)))
+    # 2. Build union-find clusters on PER-RECORD features (exact user prompt OR full/user Jaccard >= threshold)
+    #    so split preparation strictly agrees with `detect_cross_split_leakage`.
+    n = len(unique_records)
+    features = [_record_leakage_features(rec) for rec in unique_records]
+    parent = list(range(n))
 
     def find(x: int) -> int:
         while parent[x] != x:
@@ -1393,68 +2043,117 @@ def prepare_splits(
         if ra != rb:
             parent[rb] = ra
 
-    for i in range(len(group_list)):
-        fi, ui = group_shingles[i]
-        for j in range(i + 1, len(group_list)):
-            fj, uj = group_shingles[j]
+    # Index identical user prompts in O(N)
+    user_fp_first: Dict[str, int] = {}
+    for idx, (_, ufp, _, _) in enumerate(features):
+        if ufp is not None:
+            if ufp in user_fp_first:
+                union(user_fp_first[ufp], idx)
+            else:
+                user_fp_first[ufp] = idx
+
+    # Pairwise per-record near-duplicate union-find
+    for i in range(n):
+        _, _, fi, ui = features[i]
+        for j in range(i + 1, n):
+            if find(i) == find(j):
+                continue
+            _, _, fj, uj = features[j]
             if max(_jaccard(fi, fj), _jaccard(ui, uj)) >= near_dup_threshold:
                 union(i, j)
 
-    merged_map: Dict[int, List[LoadedRecord]] = {}
-    for idx, grp in enumerate(group_list):
-        merged_map.setdefault(find(idx), []).extend(grp)
+    clusters_map: Dict[int, List[LoadedRecord]] = {}
+    for idx, rec in enumerate(unique_records):
+        clusters_map.setdefault(find(idx), []).append(rec)
 
     rng = random.Random(seed)
-    gold_groups: List[List[LoadedRecord]] = []
-    other_groups: List[List[LoadedRecord]] = []
-    for group in merged_map.values():
-        if any(r.is_gold for r in group):
-            gold_groups.append(group)
+    gold_clusters: List[List[LoadedRecord]] = []
+    other_clusters: List[List[LoadedRecord]] = []
+    for cluster in clusters_map.values():
+        if any(r.is_gold for r in cluster):
+            gold_clusters.append(cluster)
         else:
-            other_groups.append(group)
+            other_clusters.append(cluster)
 
-    rng.shuffle(gold_groups)
-    rng.shuffle(other_groups)
+    rng.shuffle(gold_clusters)
+    rng.shuffle(other_clusters)
 
-    def split_groups(groups: List[List[LoadedRecord]]) -> Tuple[List[LoadedRecord], List[LoadedRecord], List[LoadedRecord]]:
-        n = len(groups)
-        if n == 0:
+    def split_clusters(
+        clusters: List[List[LoadedRecord]],
+    ) -> Tuple[List[LoadedRecord], List[LoadedRecord], List[LoadedRecord]]:
+        count = len(clusters)
+        if count == 0:
             return [], [], []
-        n_test = int(round(n * test_ratio)) if test_ratio > 0 and n >= 3 else 0
-        n_valid = int(round(n * valid_ratio)) if valid_ratio > 0 and n >= 2 else 0
-        if valid_ratio > 0 and n >= 4 and n_valid == 0:
+        n_test = int(round(count * test_ratio)) if test_ratio > 0 and count >= 3 else 0
+        n_valid = int(round(count * valid_ratio)) if valid_ratio > 0 and count >= 2 else 0
+        if valid_ratio > 0 and count >= 4 and n_valid == 0:
             n_valid = 1
-        if test_ratio > 0 and n >= 6 and n_test == 0:
+        if test_ratio > 0 and count >= 6 and n_test == 0:
             n_test = 1
-        while n_valid + n_test >= n and n > 1:
+        while n_valid + n_test >= count and count > 1:
             if n_test > 0:
                 n_test -= 1
             elif n_valid > 0:
                 n_valid -= 1
-        test_g = groups[:n_test]
-        valid_g = groups[n_test : n_test + n_valid]
-        train_g = groups[n_test + n_valid :]
+        test_c = clusters[:n_test]
+        valid_c = clusters[n_test : n_test + n_valid]
+        train_c = clusters[n_test + n_valid :]
         return (
-            [r for g in train_g for r in g],
-            [r for g in valid_g for r in g],
-            [r for g in test_g for r in g],
+            [r for c in train_c for r in c],
+            [r for c in valid_c for r in c],
+            [r for c in test_c for r in c],
         )
 
-    tr_other, va_other, te_other = split_groups(other_groups)
-    tr_gold, va_gold, te_gold = split_groups(gold_groups)
+    tr_other, va_other, te_other = split_clusters(other_clusters)
+    tr_gold_cluster_recs, va_gold_cluster_recs, te_gold_cluster_recs = split_clusters(gold_clusters)
 
-    # Upsample Gold sessions ONLY in train (never in valid or test!)
-    train_raw: List[LoadedRecord] = list(tr_other)
-    for rec in tr_gold:
-        for _ in range(gold_weight):
-            train_raw.append(rec)
+    # Combine splits cleanly at the dialogue level FIRST (all prefixes of a dialogue stay inside its split!)
+    train_dialogues: List[LoadedRecord] = list(tr_other) + list(tr_gold_cluster_recs)
+    valid_dialogues: List[LoadedRecord] = list(va_other) + list(va_gold_cluster_recs)
+    test_dialogues: List[LoadedRecord] = list(te_other) + list(te_gold_cluster_recs)
 
-    valid_raw: List[LoadedRecord] = list(va_other) + list(va_gold)
-    test_raw: List[LoadedRecord] = list(te_other) + list(te_gold)
+    def expand_list(dialogues: Sequence[LoadedRecord]) -> List[LoadedRecord]:
+        if not expand_prefixes:
+            return list(dialogues)
+        out: List[LoadedRecord] = []
+        for dlg in dialogues:
+            out.extend(expand_cumulative_assistant_prefixes(dlg))
+        return out
 
-    train_bucketed, train_histogram = length_bucket_records(train_raw, seed=seed)
-    valid_bucketed, valid_histogram = length_bucket_records(valid_raw, seed=seed + 1)
-    test_bucketed, test_histogram = length_bucket_records(test_raw, seed=seed + 2)
+    train_expanded_base = expand_list(train_dialogues)
+    valid_expanded = expand_list(valid_dialogues)
+    test_expanded = expand_list(test_dialogues)
+
+    # Upsample `gold_weight`x ONLY in train AND ONLY for records where `rec.is_gold is True`!
+    train_final: List[LoadedRecord] = []
+    train_unique_gold_records = 0
+    train_upsampled_gold_records = 0
+    for rec in train_expanded_base:
+        if rec.is_gold:
+            train_unique_gold_records += 1
+            train_upsampled_gold_records += gold_weight
+            for _ in range(gold_weight):
+                train_final.append(rec)
+        else:
+            train_final.append(rec)
+
+    # Normalize records to their final Qwen 3.5 / mlx-lm payload (decoded tool dict args + tools header)
+    # BEFORE length-bucketing so bucket histograms and sequence ordering reflect exact written lengths.
+    def normalize_split(records: Sequence[LoadedRecord]) -> List[LoadedRecord]:
+        return [
+            LoadedRecord(
+                split=r.split,
+                source_file=r.source_file,
+                line_number=r.line_number,
+                raw=strip_for_mlx_lm(r.raw),
+                is_gold=r.is_gold,
+            )
+            for r in records
+        ]
+
+    train_bucketed, train_histogram = length_bucket_records(normalize_split(train_final), seed=seed)
+    valid_bucketed, valid_histogram = length_bucket_records(normalize_split(valid_expanded), seed=seed + 1)
+    test_bucketed, test_histogram = length_bucket_records(normalize_split(test_expanded), seed=seed + 2)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     split_files: Dict[str, List[LoadedRecord]] = {
@@ -1466,7 +2165,7 @@ def prepare_splits(
     for fname, recs in split_files.items():
         path = output_dir / fname
         lines = [
-            json.dumps(strip_for_mlx_lm(r.raw), ensure_ascii=False, sort_keys=True)
+            json.dumps(r.raw, ensure_ascii=False, sort_keys=True)
             for r in recs
         ]
         payload = ("\n".join(lines) + "\n") if lines else ""
@@ -1476,24 +2175,31 @@ def prepare_splits(
     manifest = {
         "seed": seed,
         "gold_weight": gold_weight,
-        "unique_input_records": len(seen_fp),
+        "cumulative_prefix_expanded": bool(expand_prefixes),
+        "unique_input_records": len(unique_records),
         "splits": {
             "train": {
                 "count": len(train_bucketed),
-                "unique_gold_count": len(tr_gold),
-                "upsampled_gold_count": len(tr_gold) * gold_weight,
+                "source_dialogue_count": len(train_dialogues),
+                "unique_gold_dialogues": sum(1 for r in train_dialogues if r.is_gold),
+                "unique_gold_count": train_unique_gold_records,
+                "upsampled_gold_count": train_upsampled_gold_records,
                 "length_buckets": train_histogram,
                 "sha256": sha256_map["train.jsonl"],
             },
             "valid": {
                 "count": len(valid_bucketed),
-                "gold_count": len(va_gold),
+                "source_dialogue_count": len(valid_dialogues),
+                "gold_dialogues": sum(1 for r in valid_dialogues if r.is_gold),
+                "gold_count": sum(1 for r in valid_expanded if r.is_gold),
                 "length_buckets": valid_histogram,
                 "sha256": sha256_map["valid.jsonl"],
             },
             "test": {
                 "count": len(test_bucketed),
-                "gold_count": len(te_gold),
+                "source_dialogue_count": len(test_dialogues),
+                "gold_dialogues": sum(1 for r in test_dialogues if r.is_gold),
+                "gold_count": sum(1 for r in test_expanded if r.is_gold),
                 "length_buckets": test_histogram,
                 "sha256": sha256_map["test.jsonl"],
             },
@@ -1509,6 +2215,17 @@ def prepare_splits(
 # ---------------------------------------------------------------------------
 # JSONL loading & end-to-end orchestration
 # ---------------------------------------------------------------------------
+
+def _is_prepared_prefix_dir(path: Path) -> bool:
+    manifest_path = path.parent / "dataset_manifest.json"
+    if not manifest_path.is_file():
+        return False
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return isinstance(data, dict) and data.get("cumulative_prefix_expanded") is True
+    except (OSError, json.JSONDecodeError):
+        return False
+
 
 def load_jsonl_file(
     path: Path,
@@ -1546,12 +2263,13 @@ def load_jsonl_file(
                     message="JSONL line must decode to a JSON object.",
                 ))
                 continue
+            # Trust Gold status ONLY from explicit `--gold-input` (`force_gold=True`), never self-declared metadata.
             records.append(LoadedRecord(
                 split=split_name,
                 source_file=str(path),
                 line_number=line_no,
                 raw=parsed,
-                is_gold=is_gold_record(parsed, force_gold=force_gold),
+                is_gold=bool(force_gold),
             ))
 
     return records, issues
@@ -1565,8 +2283,10 @@ def validate_dataset(
     strict_tools: bool = False,
     verify_code: bool = False,
     code_timeout: float = 3.0,
+    allow_unsandboxed_code: bool = False,
     near_dup_threshold: float = 0.80,
     require_dual_coding: bool = False,
+    allow_prefix_tool_targets: Optional[bool] = None,
 ) -> Tuple[ValidationSummary, List[LoadedRecord]]:
     """Validate one or more `(path, split_name, force_gold)` JSONL files."""
     summary = ValidationSummary()
@@ -1578,6 +2298,12 @@ def validate_dataset(
         summary.issues.extend(parse_issues)
         summary.invalid_records += len(parse_issues)
         summary.total_records += len(parse_issues)
+
+        allow_prefixes_for_file = (
+            allow_prefix_tool_targets
+            if allow_prefix_tool_targets is not None
+            else _is_prepared_prefix_dir(path)
+        )
 
         for rec in loaded_list:
             summary.total_records += 1
@@ -1592,7 +2318,9 @@ def validate_dataset(
                 strict_tools=strict_tools,
                 verify_code=verify_code,
                 code_timeout=code_timeout,
+                allow_unsandboxed_code=allow_unsandboxed_code,
                 require_dual_coding=require_dual_coding,
+                allow_prefix_tool_targets=allow_prefixes_for_file,
             )
             summary.assistant_turns_checked += a_turns
             summary.dual_coding_assistant_turns += dc_turns
@@ -1639,7 +2367,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="append",
         type=Path,
         default=[],
-        help="Gold-session JSONL exported from EndymionApp/EndymionMemory (repeatable; tagged Gold + Apache-2.0).",
+        help="Trusted Gold-session JSONL exported from EndymionApp/EndymionMemory (repeatable).",
     )
     parser.add_argument(
         "--max-words",
@@ -1665,7 +2393,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--verify-code",
         action="store_true",
-        help="Compile and execute extracted Python/C/Swift snippets in an isolated sandbox with timeout.",
+        help="Compile and execute extracted Python/C/Swift snippets inside a macOS Seatbelt sandbox with timeout.",
+    )
+    parser.add_argument(
+        "--allow-unsandboxed-code-verify",
+        action="store_true",
+        help="Explicit opt-in override allowing --verify-code when /usr/bin/sandbox-exec is unavailable.",
     )
     parser.add_argument(
         "--code-timeout",
@@ -1680,9 +2413,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="5-shingle Jaccard threshold for cross-split near-duplicate leakage (default: 0.80).",
     )
     parser.add_argument(
+        "--allow-prefix-tool-targets",
+        action="store_true",
+        help="Allow cumulative prefix records ending at an assistant tool_calls turn.",
+    )
+    parser.add_argument(
         "--prepare-splits",
         action="store_true",
-        help="Write clean, length-bucketed train.jsonl / valid.jsonl / test.jsonl with 2x Gold upsampling.",
+        help="Write Qwen 3.5 / mlx-lm-ready length-bucketed train.jsonl / valid.jsonl / test.jsonl with 2x Gold upsampling.",
+    )
+    parser.add_argument(
+        "--no-expand-prefixes",
+        action="store_true",
+        help="Disable cumulative per-assistant-turn prefix expansion during --prepare-splits.",
     )
     parser.add_argument(
         "--output-dir",
@@ -1699,7 +2442,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--gold-weight",
         type=int,
         default=2,
-        help="Upsampling multiplier for Gold sessions in train.jsonl (default: 2).",
+        help="Upsampling multiplier for trusted Gold sessions in train.jsonl (default: 2).",
     )
     parser.add_argument(
         "--valid-ratio",
@@ -1735,7 +2478,6 @@ def _resolve_inputs(args: argparse.Namespace) -> List[Tuple[Path, str, bool]]:
             if candidate.is_file():
                 inputs.append((candidate, split_name, False))
         if not inputs:
-            # Record missing train.jsonl so validation reports a clean error.
             inputs.append((args.data_dir / "train.jsonl", "train", False))
 
     for idx, path in enumerate(args.input):
@@ -1766,8 +2508,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         strict_tools=args.strict_tools,
         verify_code=args.verify_code,
         code_timeout=args.code_timeout,
+        allow_unsandboxed_code=args.allow_unsandboxed_code_verify,
         near_dup_threshold=args.near_dup_threshold,
         require_dual_coding=args.require_dual_coding,
+        allow_prefix_tool_targets=True if args.allow_prefix_tool_targets else None,
     )
 
     manifest: Optional[Dict[str, Any]] = None
@@ -1784,6 +2528,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             gold_weight=args.gold_weight,
             seed=args.seed,
             near_dup_threshold=args.near_dup_threshold,
+            expand_prefixes=not args.no_expand_prefixes,
         )
 
     if args.json:

@@ -13,7 +13,7 @@ cd training
 uv sync
 ```
 
-All validation, key-inspection, and dry-run scripts also run cleanly under macOS's system Python (`/usr/bin/python3`) without installing `mlx-lm` or touching the GPU.
+All validation, key-inspection (`--model` only requires stdlib; `--config` uses `PyYAML`), and dry-run scripts also run cleanly under macOS's system Python (`/usr/bin/python3`) or `uv run python` without installing `mlx-lm` or touching the GPU.
 
 ---
 
@@ -28,6 +28,7 @@ cd training
 python3 inspect_qwen35_keys.py \
   --model /path/to/local/Qwen3.5-9B-8bit \
   --config configs/qwen35_9b_m1max_8bit.yaml \
+  --config configs/qwen35_9b_m1max_lora_bakeoff.yaml \
   --config configs/qwen35_9b_m1max_dora_bakeoff.yaml
 
 python3 inspect_qwen35_keys.py \
@@ -98,16 +99,13 @@ Before committing to a 1,000-step overnight run, compare **DoRA** vs. **LoRA** o
 ```bash
 cd training
 
-# Candidate A: 200-step DoRA bake-off
+# Candidate A: 200-step DoRA bake-off (warmup: 10, cosine decay: 190)
 caffeinate -dimsu uv run mlx_lm.lora \
   --config configs/qwen35_9b_m1max_dora_bakeoff.yaml
 
-# Candidate B: 200-step LoRA bake-off (matching steps/eval cadence)
+# Candidate B: 200-step LoRA bake-off (identical warmup: 10, cosine decay: 190)
 caffeinate -dimsu uv run mlx_lm.lora \
-  --config configs/qwen35_9b_m1max_8bit.yaml \
-  --iters 200 \
-  --steps-per-eval 50 \
-  --adapter-path runs/qwen35-9b-8bit-lora-bakeoff
+  --config configs/qwen35_9b_m1max_lora_bakeoff.yaml
 ```
 
 Compare validation loss curves and `EndymionEval` pedagogical fidelity scores, then use the winning `fine_tune_type` (`dora` or `lora`) for the full 1,000-step runs below.

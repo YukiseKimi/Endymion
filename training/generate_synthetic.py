@@ -3,15 +3,20 @@
 
 Uses ONLY local open-weight Apache 2.0 Qwen 3.5 models on M1 Max 64 GB:
   - Draft generator: `mlx-community/Qwen3.5-35B-A3B-6bit` (~60–85 tok/s MoE)
-    running Master Tutor <-> Simulated Learner multi-turn roleplay (4–8 turns).
+    running Master Tutor <-> Simulated Learner multi-turn roleplay (4–8 turns)
+    with multi-round sandboxed tool execution (up to 3 rounds per exchange).
   - Blind judge:     `mlx-community/Qwen3.5-27B-8bit` (strict CS accuracy +
     cognitive-pedagogy rubric scoring).
   - Ground-truth gate: deterministic `validate_dataset.py` pedagogical audit +
-    sandboxed compiler check (`verify_code_snippet_sandboxed`).
+    macOS Seatbelt compiler check (`verify_code_snippet_sandboxed`).
 
 Backends:
-  - `openai-compat`: calls local `mlx_lm.server` or `oMLX` over HTTP (`urllib.request`).
-  - `mlx-lm`:        direct in-process `mlx_lm.load` / `mlx_lm.generate` (lazy-imported).
+  - `openai-compat`: calls local `mlx_lm.server` or `oMLX` over HTTP (`urllib.request`,
+    strictly rejecting HTTP redirects, non-http(s) schemes, public internet hosts,
+    and closed-API cloud endpoints).
+  - `mlx-lm`:        direct in-process `mlx_lm.load` / `mlx_lm.generate` with single-model
+    Metal eviction (`gc.collect()` + `mx.clear_cache()`) and two-pass draft -> judge
+    so 35B-A3B and 27B never reside in Metal RAM simultaneously.
 
 Supports `--dry-run` to inspect the full scenario distribution and validate all
 prompt templates and Endymion tool JSON schemas with ZERO network or model load.
@@ -21,14 +26,19 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+import copy
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import gc
+import ipaddress
 import json
 from pathlib import Path
 import random
 import re
+import socket
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+import urllib.error
 from urllib.parse import urlparse
 import urllib.request
 
@@ -40,6 +50,7 @@ if str(_TRAINING_DIR) not in sys.path:
 from validate_dataset import (  # noqa: E402
     BANNED_PROVENANCE_PATTERNS,
     CANONICAL_ENDYMION_TOOLS,
+    ENDYMION_TOOL_SCHEMAS,
     LoadedRecord,
     validate_record,
     verify_code_snippet_sandboxed,
@@ -48,18 +59,37 @@ from validate_dataset import (  # noqa: E402
 DEFAULT_GENERATOR_MODEL = "mlx-community/Qwen3.5-35B-A3B-6bit"
 DEFAULT_JUDGE_MODEL = "mlx-community/Qwen3.5-27B-8bit"
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
+MAX_TOOL_ROUNDS = 3
 
-# Hard-blocked closed-API hosts to guarantee Apache 2.0 dataset provenance.
+# Hard-blocked closed-API hosts & wildcard cloud suffixes to guarantee Apache 2.0 provenance.
 BLOCKED_CLOSED_API_HOSTS = frozenset({
     "api.openai.com",
     "api.anthropic.com",
     "generativelanguage.googleapis.com",
     "aiplatform.googleapis.com",
-    "bedrock-runtime.us-east-1.amazonaws.com",
     "openrouter.ai",
+    "api.cohere.ai",
+    "api.mistral.ai",
+    "api.together.xyz",
+    "api.groq.com",
+    "api.perplexity.ai",
+    "api.deepseek.com",
 })
 
+BLOCKED_CLOSED_API_SUFFIX_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:^|\.)openai\.azure\.com$", re.IGNORECASE),
+    re.compile(r"(?:^|\.)inference\.azure\.com$", re.IGNORECASE),
+    re.compile(r"(?:^|\.)googleapis\.com$", re.IGNORECASE),
+    re.compile(r"(?:^|\.)bedrock(?:-runtime)?\.[a-z0-9-]+\.amazonaws\.com$", re.IGNORECASE),
+    re.compile(r"(?:^|\.)sagemaker\.[a-z0-9-]+\.amazonaws\.com$", re.IGNORECASE),
+)
+
 LOCALHOST_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+
+# Qwen 3.5 `<tool_call>...</tool_call>` XML parser regexes
+TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL | re.IGNORECASE)
+QWEN35_XML_FUNC_RE = re.compile(r"<function=([^>\s]+)>\s*(.*?)\s*</function>", re.DOTALL | re.IGNORECASE)
+QWEN35_XML_PARAM_RE = re.compile(r"<parameter=([^>\s]+)>\s*(.*?)\s*</parameter>", re.DOTALL | re.IGNORECASE)
 
 # The 8 Computer Science pillars from Section 6 of docs/plans/endymion-plan.md
 CS_PILLAR_TOPICS: Dict[str, Tuple[str, ...]] = {
@@ -205,173 +235,6 @@ LEARNER_PROFILES: Tuple[Dict[str, Any], ...] = (
     },
 )
 
-# Canonical JSON tool schemas matching Sources/EndymionTools/ToolSchemas.swift
-ENDYMION_TOOL_SCHEMAS: Tuple[Dict[str, Any], ...] = (
-    {
-        "type": "function",
-        "function": {
-            "name": "read_learner_profile",
-            "description": "Fetch the learner's anchor domains, pacing, depth target, cognitive budget, and effective analogies.",
-            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "update_learner_preference",
-            "description": "Update a preference axis on LearnerProfile when explicitly requested or strongly evidenced.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "field": {
-                        "type": "string",
-                        "enum": [
-                            "anchor_domains",
-                            "abstraction_direction",
-                            "pacing_mode",
-                            "depth_target",
-                            "cognitive_budget",
-                            "effective_analogies",
-                        ],
-                    },
-                    "value": {"type": "string"},
-                    "reason": {"type": "string"},
-                },
-                "required": ["field", "value", "reason"],
-                "additionalProperties": False,
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "get_concept_state",
-            "description": "Look up mastery, prerequisites, unresolved misconceptions, and due FSRS review cards.",
-            "parameters": {
-                "type": "object",
-                "properties": {"concept_query": {"type": "string"}},
-                "required": ["concept_query"],
-                "additionalProperties": False,
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "record_learning_event",
-            "description": "Atomically update concept mastery, FSRS stability/difficulty, and misconception logs.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "concept_id": {"type": "string"},
-                    "phase": {
-                        "type": "string",
-                        "enum": [
-                            "warm_up_review",
-                            "diagnose_prior",
-                            "intuition_and_anchor",
-                            "concrete_trace",
-                            "active_check",
-                            "hint_ladder",
-                            "repair_misconception",
-                            "formalize_and_name",
-                            "transfer_challenge",
-                            "consolidate",
-                        ],
-                    },
-                    "outcome": {
-                        "type": "string",
-                        "enum": ["correct", "partial", "incorrect", "misconception", "skipped"],
-                    },
-                    "learner_confidence": {"type": "integer", "minimum": 1, "maximum": 3},
-                    "misconception": {"type": "string"},
-                    "analogy_that_clicked": {"type": "string"},
-                },
-                "required": ["concept_id", "phase", "outcome"],
-                "additionalProperties": False,
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "search_study_sources",
-            "description": "Run hybrid FTS5 + Accelerate Int8 RRF search over local indexed PDFs, notes, and cached docs.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string"},
-                    "domain": {"type": "string"},
-                    "tool_version": {"type": "string"},
-                    "top_k": {"type": "integer", "minimum": 1, "maximum": 10},
-                },
-                "required": ["query"],
-                "additionalProperties": False,
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "emit_visual_artifact",
-            "description": "Emit a structured dual-coding visual artifact rendered in Endymion's side canvas.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "kind": {
-                        "type": "string",
-                        "enum": [
-                            "mermaid",
-                            "memory_layout",
-                            "trace_table",
-                            "code_diff",
-                            "comparison_table",
-                        ],
-                    },
-                    "title": {"type": "string"},
-                    "body": {"type": "string"},
-                },
-                "required": ["kind", "title", "body"],
-                "additionalProperties": False,
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "verify_code_snippet",
-            "description": "Compile and run a Swift, C, or Python snippet in an isolated Seatbelt sandbox.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "language": {"type": "string", "enum": ["swift", "c", "python"]},
-                    "code": {"type": "string"},
-                    "expected_output": {"type": "string"},
-                },
-                "required": ["language", "code"],
-                "additionalProperties": False,
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "fetch_latest_docs",
-            "description": "Opt-in tool (disabled in Offline Mode) to fetch and locally cache versioned official docs.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "url_or_query": {"type": "string"},
-                    "tool_name": {"type": "string"},
-                    "tool_version": {"type": "string"},
-                },
-                "required": ["url_or_query", "tool_name", "tool_version"],
-                "additionalProperties": False,
-            },
-        },
-    },
-)
-
 MASTER_TUTOR_SYSTEM_PROMPT = """You are Endymion, a personalized cognitive tutor grounded in cognitive psychology and neuroscience.
 
 Core Rules:
@@ -436,6 +299,28 @@ class ScenarioSpec:
         return asdict(self)
 
 
+def _is_private_or_loopback_ip(ip_text: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_text)
+    except ValueError:
+        return False
+    return bool(addr.is_loopback or addr.is_private or addr.is_link_local)
+
+
+def _is_allowed_private_lan_host(host: str) -> bool:
+    """Allow RFC1918/loopback/link-local IPs or `.local` mDNS names resolving solely to private/loopback IPs."""
+    if _is_private_or_loopback_ip(host):
+        return True
+    if host.endswith(".local"):
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except OSError:
+            return False
+        resolved_ips = {info[4][0] for info in infos if info and info[4]}
+        return bool(resolved_ips) and all(_is_private_or_loopback_ip(ip) for ip in resolved_ips)
+    return False
+
+
 def validate_open_weight_provenance(
     generator_model: str,
     judge_model: str,
@@ -443,7 +328,7 @@ def validate_open_weight_provenance(
     *,
     allow_lan_endpoint: bool = False,
 ) -> None:
-    """Enforce Apache 2.0 / local-only model & endpoint provenance hygiene."""
+    """Enforce Apache 2.0 / local-only model & endpoint provenance and SSRF guardrails."""
     for label, model_name in (("generator_model", generator_model), ("judge_model", judge_model)):
         for tag, pattern in BANNED_PROVENANCE_PATTERNS:
             if pattern.search(model_name):
@@ -453,17 +338,38 @@ def validate_open_weight_provenance(
                 )
 
     parsed = urlparse(base_url)
-    host = (parsed.hostname or "").lower()
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(
+            f"Refusing endpoint '{base_url}': unsupported scheme '{scheme}' (only http/https permitted)."
+        )
+
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError(f"Refusing endpoint '{base_url}': URL is missing a valid hostname.")
+
     if host in BLOCKED_CLOSED_API_HOSTS or any(
         host.endswith("." + blocked) for blocked in BLOCKED_CLOSED_API_HOSTS
     ):
         raise ValueError(
             f"Refusing closed-API endpoint '{base_url}'. Endymion self-play must run against local open-weight Qwen 3.5 servers only."
         )
-    if host and host not in LOCALHOST_NAMES and not allow_lan_endpoint:
-        raise ValueError(
-            f"Endpoint host '{host}' is non-local. Use localhost/127.0.0.1 or pass --allow-lan-endpoint for a trusted local Mac."
-        )
+    for pattern in BLOCKED_CLOSED_API_SUFFIX_PATTERNS:
+        if pattern.search(host):
+            raise ValueError(
+                f"Refusing cloud API endpoint '{base_url}'. Endymion self-play must run against local open-weight Qwen 3.5 servers only."
+            )
+
+    if host not in LOCALHOST_NAMES:
+        if not allow_lan_endpoint:
+            raise ValueError(
+                f"Endpoint host '{host}' is non-local. Use localhost/127.0.0.1 or pass --allow-lan-endpoint for a private RFC1918 LAN Mac."
+            )
+        if not _is_allowed_private_lan_host(host):
+            raise ValueError(
+                f"Refusing non-private host '{host}' even with --allow-lan-endpoint "
+                "(only loopback, RFC1918/link-local IPs, or `.local` mDNS private LAN hosts are allowed)."
+            )
 
 
 def validate_prompt_and_tool_contracts() -> List[str]:
@@ -489,7 +395,6 @@ def validate_prompt_and_tool_contracts() -> List[str]:
     if extra_tools:
         errors.append(f"Tool schemas contain unknown tools: {sorted(extra_tools)}")
 
-    # Verify prompt templates format cleanly without missing placeholders
     try:
         rendered_learner = SIMULATED_LEARNER_PROMPT_TEMPLATE.format(
             topic="Test Topic",
@@ -526,14 +431,7 @@ def build_scenario_plan(
     *,
     seed: int = 42,
 ) -> List[ScenarioSpec]:
-    """Build deterministic scenario plan matching Section 6 volume ratios.
-
-    Default synthetic volume matches the non-Gold slices in endymion-plan.md Section 6:
-      - ~800 Deep CS Tutoring Dialogues across all 8 CS pillars (~59.3%)
-      - ~400 General Complex Concepts across 6 domains (~29.6%)
-      - ~150 Tool-Recovery, Post-Cutoff Abstention & Anti-Forgetting examples (~11.1%)
-    (Real human-edited Gold Sessions from EndymionApp supply the remaining ~150–300 sessions.)
-    """
+    """Build deterministic scenario plan matching Section 6 volume ratios."""
     if total_count <= 0:
         raise ValueError("total_count must be > 0")
 
@@ -549,7 +447,6 @@ def build_scenario_plan(
     cs_pillars = sorted(CS_PILLAR_TOPICS.keys())
     general_domains = sorted(GENERAL_DOMAIN_TOPICS.keys())
 
-    # 1. Deep CS slice (balanced round-robin across all 8 CS pillars)
     for i in range(n_cs):
         pillar = cs_pillars[i % len(cs_pillars)]
         topics = CS_PILLAR_TOPICS[pillar]
@@ -581,7 +478,6 @@ def build_scenario_plan(
             requires_code_verification=needs_code,
         ))
 
-    # 2. General Complex Concepts slice
     for i in range(n_general):
         domain = general_domains[i % len(general_domains)]
         topics = GENERAL_DOMAIN_TOPICS[domain]
@@ -605,7 +501,6 @@ def build_scenario_plan(
             requires_code_verification=False,
         ))
 
-    # 3. Tool-Recovery, Freshness Abstention & Anti-Forgetting slice
     for i in range(n_tool):
         archetype, directive = TOOL_AND_FRESHNESS_SCENARIOS[i % len(TOOL_AND_FRESHNESS_SCENARIOS)]
         anchors = list(ANCHOR_DOMAIN_POOL[(i + 4) % len(ANCHOR_DOMAIN_POOL)])
@@ -644,15 +539,105 @@ def summarize_scenario_plan(scenarios: Sequence[ScenarioSpec]) -> Dict[str, Any]
 
 
 # ---------------------------------------------------------------------------
-# Local inference backends (OpenAI-compatible local server OR direct mlx-lm)
+# Qwen 3.5 `<tool_call>` parser & local inference backends
 # ---------------------------------------------------------------------------
 
+def parse_qwen35_tool_calls(text: str) -> Tuple[str, List[Dict[str, Any]]]:
+    """Parse Qwen 3.5 `<tool_call>...</tool_call>` tags into OpenAI-style `tool_calls`.
+
+    Supports both JSON payloads (`<tool_call>{"name": ..., "arguments": {...}}</tool_call>`)
+    and Qwen 3.5 XML parameter payloads (`<tool_call><function=name><parameter=k>v</parameter></function></tool_call>`).
+    Returns `(remaining_content, tool_calls)`.
+    """
+    calls: List[Dict[str, Any]] = []
+    call_counter = 0
+
+    def _coerce_param_value(raw_val: str) -> Any:
+        trimmed = raw_val.strip()
+        if not trimmed:
+            return ""
+        try:
+            return json.loads(trimmed)
+        except json.JSONDecodeError:
+            return trimmed
+
+    for match in TOOL_CALL_TAG_RE.finditer(text):
+        inner = match.group(1).strip()
+        if not inner:
+            continue
+        parsed_name: Optional[str] = None
+        parsed_args: Optional[Dict[str, Any]] = None
+
+        if inner.startswith("{"):
+            try:
+                obj = json.loads(inner)
+                if isinstance(obj, dict) and isinstance(obj.get("name"), str):
+                    parsed_name = obj["name"].strip()
+                    raw_args = obj.get("arguments", {})
+                    if isinstance(raw_args, dict):
+                        parsed_args = raw_args
+                    elif isinstance(raw_args, str) and raw_args.strip():
+                        decoded = json.loads(raw_args)
+                        if isinstance(decoded, dict):
+                            parsed_args = decoded
+                    else:
+                        parsed_args = {}
+            except json.JSONDecodeError:
+                pass
+        else:
+            fn_match = QWEN35_XML_FUNC_RE.search(inner)
+            if fn_match:
+                parsed_name = fn_match.group(1).strip()
+                params_body = fn_match.group(2)
+                args_dict: Dict[str, Any] = {}
+                for p_match in QWEN35_XML_PARAM_RE.finditer(params_body):
+                    p_key = p_match.group(1).strip()
+                    p_val = _coerce_param_value(p_match.group(2))
+                    args_dict[p_key] = p_val
+                parsed_args = args_dict
+
+        if parsed_name and parsed_args is not None:
+            call_counter += 1
+            calls.append({
+                "id": f"call_{call_counter}",
+                "type": "function",
+                "function": {
+                    "name": parsed_name,
+                    "arguments": parsed_args,
+                },
+            })
+
+    if not calls:
+        return text, []
+
+    cleaned_content = TOOL_CALL_TAG_RE.sub("", text).strip()
+    return cleaned_content, calls
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all HTTP 3xx redirects to prevent redirect-based SSRF to external or cloud hosts."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Refusing HTTP {code} redirect to '{newurl}' (redirects disabled for local SSRF safety).",
+            headers,
+            fp,
+        )
+
+
 class LocalOpenAICompatClient:
-    """Minimal stdlib HTTP client for local `mlx_lm.server` or `oMLX`."""
+    """Minimal stdlib HTTP client for local `mlx_lm.server` or `oMLX` (no redirects)."""
 
     def __init__(self, base_url: str, timeout_seconds: float = 180.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
+        # Disable proxies AND HTTP redirects so local requests never leak to external hosts.
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+        )
 
     def chat(
         self,
@@ -678,7 +663,7 @@ class LocalOpenAICompatClient:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+        with self._opener.open(req, timeout=self.timeout_seconds) as resp:
             body = json.loads(resp.read().decode("utf-8"))
 
         choices = body.get("choices")
@@ -687,25 +672,56 @@ class LocalOpenAICompatClient:
         message = choices[0].get("message")
         if not isinstance(message, dict):
             raise RuntimeError(f"Local endpoint returned malformed choice message: {choices[0]}")
+        # If local OpenAI-compatible server returned raw `<tool_call>` XML in content, parse it cleanly.
+        if not message.get("tool_calls") and isinstance(message.get("content"), str) and "<tool_call>" in message["content"]:
+            cleaned, parsed_calls = parse_qwen35_tool_calls(message["content"])
+            if parsed_calls:
+                message = dict(message)
+                message["content"] = cleaned
+                message["tool_calls"] = parsed_calls
         return message
 
 
 class DirectMLXLMClient:
-    """Lazy-loaded in-process `mlx-lm` backend (imported only when `--backend mlx-lm` runs)."""
+    """Lazy-loaded in-process `mlx-lm` backend with single-model Metal eviction.
+
+    Evicts the previously loaded model and clears MLX Metal cache whenever switching
+    models so `Qwen3.5-35B-A3B` (~26 GB) and `Qwen3.5-27B` (~29 GB) never reside in
+    Metal RAM simultaneously on M1 Max 64 GB (~48 GB Metal pool).
+    """
 
     def __init__(self) -> None:
-        self._loaded: Dict[str, Tuple[Any, Any]] = {}
+        self._active_model_id: Optional[str] = None
+        self._active_pair: Optional[Tuple[Any, Any]] = None
+
+    def evict(self) -> None:
+        """Unload active model weights and reclaim MLX Metal allocator cache."""
+        self._active_model_id = None
+        self._active_pair = None
+        gc.collect()
+        try:
+            import mlx.core as mx  # type: ignore
+
+            if hasattr(mx, "clear_cache"):
+                mx.clear_cache()
+            elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
+                mx.metal.clear_cache()
+        except ImportError:
+            pass
 
     def _get_model(self, model_id: str) -> Tuple[Any, Any]:
-        if model_id not in self._loaded:
+        if self._active_model_id != model_id or self._active_pair is None:
+            if self._active_pair is not None:
+                self.evict()
             try:
                 from mlx_lm import load as mlx_load  # type: ignore
             except ImportError as exc:
                 raise RuntimeError(
                     "Direct --backend mlx-lm requires `mlx-lm` installed (run via `uv run python generate_synthetic.py`)."
                 ) from exc
-            self._loaded[model_id] = mlx_load(model_id)
-        return self._loaded[model_id]
+            self._active_pair = mlx_load(model_id)
+            self._active_model_id = model_id
+        return self._active_pair
 
     def chat(
         self,
@@ -730,12 +746,15 @@ class DirectMLXLMClient:
 
         sampler = make_sampler(temp=temperature)
         text = mlx_generate(mdl, tokenizer, prompt=prompt, max_tokens=max_tokens, sampler=sampler)
-        return {"role": "assistant", "content": text}
+        cleaned, parsed_calls = parse_qwen35_tool_calls(text)
+        msg: Dict[str, Any] = {"role": "assistant", "content": cleaned}
+        if parsed_calls:
+            msg["tool_calls"] = parsed_calls
+        return msg
 
 
 def _parse_judge_json(raw_text: str) -> Dict[str, Any]:
     cleaned = raw_text.strip()
-    # Strip optional markdown JSON fences or Qwen <think> blocks
     if "</think>" in cleaned:
         cleaned = cleaned.split("</think>", 1)[1].strip()
     fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
@@ -752,17 +771,71 @@ def _parse_judge_json(raw_text: str) -> Dict[str, Any]:
     return parsed
 
 
-def run_roleplay_dialogue(
+def _execute_local_tool_call(
+    call: Dict[str, Any],
+    *,
+    call_id: str,
+    scenario: ScenarioSpec,
+    verify_code: bool,
+) -> Dict[str, Any]:
+    """Execute one simulated/sandboxed Endymion tool call and return a `role: "tool"` message."""
+    fn = call.get("function") if isinstance(call, dict) and "function" in call else call
+    name = fn.get("name", "unknown") if isinstance(fn, dict) else "unknown"
+    raw_args = fn.get("arguments", {}) if isinstance(fn, dict) else {}
+    parsed_args: Dict[str, Any] = {}
+    if isinstance(raw_args, dict):
+        parsed_args = raw_args
+    elif isinstance(raw_args, str) and raw_args.strip():
+        try:
+            decoded = json.loads(raw_args)
+            if isinstance(decoded, dict):
+                parsed_args = decoded
+        except json.JSONDecodeError:
+            parsed_args = {}
+
+    tool_payload: Dict[str, Any] = {"ok": True, "tool": name}
+    if name == "read_learner_profile":
+        tool_payload = {"profile": scenario.learner_profile}
+    elif name == "emit_visual_artifact":
+        tool_payload = {"rendered": True}
+    elif name == "search_study_sources":
+        tool_payload = {"hits": [], "note": "No matching local document indexed for post-cutoff query."}
+    elif name == "verify_code_snippet" and verify_code:
+        lang = str(parsed_args.get("language", ""))
+        code = str(parsed_args.get("code", ""))
+        expected = parsed_args.get("expected_output")
+        exec_res = verify_code_snippet_sandboxed(
+            lang,
+            code,
+            expected_output=str(expected) if expected is not None else None,
+        )
+        tool_payload = {
+            "language": exec_res.language,
+            "succeeded": exec_res.succeeded,
+            "timed_out": exec_res.timed_out,
+            "compile_exit_code": exec_res.compile_exit_code,
+            "run_exit_code": exec_res.run_exit_code,
+            "stdout": exec_res.stdout,
+            "stderr": exec_res.stderr,
+            "expected_output_matched": exec_res.expected_output_matched,
+        }
+    return {
+        "role": "tool",
+        "name": name,
+        "tool_call_id": call_id,
+        "content": json.dumps(tool_payload, sort_keys=True),
+    }
+
+
+def draft_roleplay_dialogue(
     scenario: ScenarioSpec,
     client: Any,
     *,
     generator_model: str,
-    judge_model: str,
-    min_judge_avg: float = 4.0,
-    max_words: int = 220,
     verify_code: bool = True,
-) -> Optional[Dict[str, Any]]:
-    """Run Master Tutor <-> Simulated Learner roleplay, judge with 27B, and gate with validate_dataset."""
+    max_tool_rounds: int = MAX_TOOL_ROUNDS,
+) -> Optional[List[Dict[str, Any]]]:
+    """Run Master Tutor <-> Simulated Learner roleplay with multi-round tool execution."""
     tutor_messages: List[Dict[str, Any]] = [
         {"role": "system", "content": MASTER_TUTOR_SYSTEM_PROMPT},
     ]
@@ -782,6 +855,8 @@ def run_roleplay_dialogue(
     ]
 
     exchanges = max(2, scenario.target_turns // 2)
+    tool_id_seq = 0
+
     for _ in range(exchanges):
         learner_reply = client.chat(
             model=generator_model,
@@ -795,85 +870,78 @@ def run_roleplay_dialogue(
         tutor_messages.append({"role": "user", "content": learner_text})
         learner_messages.append({"role": "assistant", "content": learner_text})
 
-        tutor_reply = client.chat(
-            model=generator_model,
-            messages=tutor_messages,
-            temperature=0.5,
-            max_tokens=640,
-            tools=ENDYMION_TOOL_SCHEMAS,
-        )
-        tutor_msg: Dict[str, Any] = {
-            "role": "assistant",
-            "content": str(tutor_reply.get("content") or ""),
-        }
-        if tutor_reply.get("tool_calls"):
-            tutor_msg["tool_calls"] = tutor_reply["tool_calls"]
-        tutor_messages.append(tutor_msg)
-
-        # If the tutor emitted tool calls, execute sandboxed verify_code_snippet for real
-        # and synthesize deterministic local tool results for the remaining tools.
-        if tutor_msg.get("tool_calls"):
-            for call in tutor_msg["tool_calls"]:
-                fn = call.get("function") if isinstance(call, dict) and "function" in call else call
-                name = fn.get("name", "unknown") if isinstance(fn, dict) else "unknown"
-                raw_args = fn.get("arguments", {}) if isinstance(fn, dict) else {}
-                parsed_args: Dict[str, Any] = {}
-                if isinstance(raw_args, dict):
-                    parsed_args = raw_args
-                elif isinstance(raw_args, str) and raw_args.strip():
-                    try:
-                        decoded = json.loads(raw_args)
-                        if isinstance(decoded, dict):
-                            parsed_args = decoded
-                    except json.JSONDecodeError:
-                        parsed_args = {}
-
-                tool_payload: Dict[str, Any] = {"ok": True, "tool": name}
-                if name == "read_learner_profile":
-                    tool_payload = {"profile": scenario.learner_profile}
-                elif name == "emit_visual_artifact":
-                    tool_payload = {"rendered": True}
-                elif name == "search_study_sources":
-                    tool_payload = {"hits": [], "note": "No matching local document indexed for post-cutoff query."}
-                elif name == "verify_code_snippet" and verify_code:
-                    lang = str(parsed_args.get("language", ""))
-                    code = str(parsed_args.get("code", ""))
-                    expected = parsed_args.get("expected_output")
-                    exec_res = verify_code_snippet_sandboxed(
-                        lang,
-                        code,
-                        expected_output=str(expected) if expected is not None else None,
-                    )
-                    tool_payload = {
-                        "language": exec_res.language,
-                        "succeeded": exec_res.succeeded,
-                        "timed_out": exec_res.timed_out,
-                        "compile_exit_code": exec_res.compile_exit_code,
-                        "run_exit_code": exec_res.run_exit_code,
-                        "stdout": exec_res.stdout,
-                        "stderr": exec_res.stderr,
-                        "expected_output_matched": exec_res.expected_output_matched,
-                    }
-                tutor_messages.append({
-                    "role": "tool",
-                    "name": name,
-                    "content": json.dumps(tool_payload, sort_keys=True),
-                })
-            followup = client.chat(
+        # Multi-round tool loop (up to `max_tool_rounds`) so fail -> fix -> re-verify works end-to-end.
+        final_tutor_text = ""
+        for round_idx in range(max(1, max_tool_rounds) + 1):
+            allow_more_tools = round_idx < max_tool_rounds
+            tutor_reply = client.chat(
                 model=generator_model,
                 messages=tutor_messages,
                 temperature=0.5,
-                max_tokens=512,
+                max_tokens=640,
+                tools=ENDYMION_TOOL_SCHEMAS if allow_more_tools else None,
             )
-            followup_text = str(followup.get("content") or "").strip()
-            if not followup_text:
-                return None
-            tutor_messages.append({"role": "assistant", "content": followup_text})
-            learner_messages.append({"role": "user", "content": followup_text})
-        else:
-            learner_messages.append({"role": "user", "content": tutor_msg["content"]})
+            raw_tool_calls = tutor_reply.get("tool_calls") if allow_more_tools else None
+            tutor_content = str(tutor_reply.get("content") or "")
 
-    # Blind judge scoring via Qwen3.5-27B
+            if isinstance(raw_tool_calls, list) and raw_tool_calls:
+                normalized_calls: List[Dict[str, Any]] = []
+                tool_responses: List[Dict[str, Any]] = []
+                for raw_call in raw_tool_calls:
+                    if not isinstance(raw_call, dict):
+                        continue
+                    call_copy = copy.deepcopy(raw_call)
+                    existing_id = call_copy.get("id")
+                    if not isinstance(existing_id, str) or not existing_id.strip():
+                        tool_id_seq += 1
+                        call_id = f"call_{tool_id_seq}"
+                        call_copy["id"] = call_id
+                    else:
+                        call_id = existing_id.strip()
+                    normalized_calls.append(call_copy)
+                    tool_responses.append(
+                        _execute_local_tool_call(
+                            call_copy,
+                            call_id=call_id,
+                            scenario=scenario,
+                            verify_code=verify_code,
+                        )
+                    )
+                if not normalized_calls:
+                    return None
+                tutor_messages.append({
+                    "role": "assistant",
+                    "content": tutor_content,
+                    "tool_calls": normalized_calls,
+                })
+                tutor_messages.extend(tool_responses)
+                continue
+
+            if not tutor_content.strip():
+                return None
+            tutor_messages.append({"role": "assistant", "content": tutor_content})
+            final_tutor_text = tutor_content
+            break
+
+        if not final_tutor_text:
+            return None
+        learner_messages.append({"role": "user", "content": final_tutor_text})
+
+    return tutor_messages
+
+
+def judge_and_finalize_dialogue(
+    scenario: ScenarioSpec,
+    tutor_messages: List[Dict[str, Any]],
+    client: Any,
+    *,
+    generator_model: str,
+    judge_model: str,
+    min_judge_avg: float = 4.0,
+    max_words: int = 220,
+    verify_code: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Score a drafted dialogue with Qwen3.5-27B judge and enforce validate_dataset gates."""
     judge_prompt = BLIND_JUDGE_PROMPT_TEMPLATE.format(
         topic=scenario.topic,
         slice_name=scenario.slice_name,
@@ -906,6 +974,7 @@ def run_roleplay_dialogue(
 
     record: Dict[str, Any] = {
         "messages": tutor_messages,
+        "tools": copy.deepcopy(list(ENDYMION_TOOL_SCHEMAS)),
         "metadata": {
             "scenario_id": scenario.scenario_id,
             "license": "Apache-2.0",
@@ -935,6 +1004,37 @@ def run_roleplay_dialogue(
         return None
 
     return record
+
+
+def run_roleplay_dialogue(
+    scenario: ScenarioSpec,
+    client: Any,
+    *,
+    generator_model: str,
+    judge_model: str,
+    min_judge_avg: float = 4.0,
+    max_words: int = 220,
+    verify_code: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Run Master Tutor <-> Simulated Learner roleplay, judge with 27B, and gate with validate_dataset."""
+    tutor_messages = draft_roleplay_dialogue(
+        scenario,
+        client,
+        generator_model=generator_model,
+        verify_code=verify_code,
+    )
+    if tutor_messages is None:
+        return None
+    return judge_and_finalize_dialogue(
+        scenario,
+        tutor_messages,
+        client,
+        generator_model=generator_model,
+        judge_model=judge_model,
+        min_judge_avg=min_judge_avg,
+        max_words=max_words,
+        verify_code=verify_code,
+    )
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -967,7 +1067,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--allow-lan-endpoint",
         action="store_true",
-        help="Allow non-localhost private LAN endpoint (closed-API hosts remain unconditionally blocked).",
+        help="Allow non-localhost private RFC1918 / `.local` LAN endpoint (public & closed-API hosts remain blocked).",
     )
     parser.add_argument(
         "--generator-model",
@@ -978,6 +1078,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--judge-model",
         default=DEFAULT_JUDGE_MODEL,
         help=f"Local Apache 2.0 strict rubric judge model (default: {DEFAULT_JUDGE_MODEL}).",
+    )
+    parser.add_argument(
+        "--two-pass",
+        action="store_true",
+        help="Draft all scenarios with generator model first, evict Metal weights, then judge all drafts (auto-enabled for --backend mlx-lm).",
     )
     parser.add_argument(
         "--min-judge-avg",
@@ -1058,7 +1163,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(payload, indent=2, sort_keys=True))
         else:
             print("=== Endymion Synthetic Dataset Generator [DRY RUN] ===")
-            print(f"License / Source:    Apache-2.0 / qwen35_selfplay")
+            print("License / Source:    Apache-2.0 / qwen35_selfplay")
             print(f"Backend:             {args.backend} ({args.base_url})")
             print(f"Generator Model:     {args.generator_model}")
             print(f"Judge Model:         {args.judge_model}")
@@ -1077,34 +1182,79 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.backend == "openai-compat"
         else DirectMLXLMClient()
     )
+    use_two_pass = args.two_pass or (args.backend == "mlx-lm")
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     accepted = 0
     rejected = 0
 
     with args.output.open("w", encoding="utf-8") as fh:
-        for idx, scenario in enumerate(scenarios, start=1):
-            record = run_roleplay_dialogue(
-                scenario,
-                client,
-                generator_model=args.generator_model,
-                judge_model=args.judge_model,
-                min_judge_avg=args.min_judge_avg,
-                max_words=args.max_words,
-                verify_code=not args.no_verify_code,
-            )
-            if record is None:
-                rejected += 1
-            else:
-                fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
-                fh.flush()
-                accepted += 1
-            if idx % 25 == 0 or idx == len(scenarios):
-                print(
-                    f"[generate_synthetic] {idx}/{len(scenarios)} processed "
-                    f"(accepted={accepted}, rejected={rejected})",
-                    file=sys.stderr,
+        if use_two_pass:
+            drafts: List[Tuple[ScenarioSpec, List[Dict[str, Any]]]] = []
+            for idx, scenario in enumerate(scenarios, start=1):
+                msgs = draft_roleplay_dialogue(
+                    scenario,
+                    client,
+                    generator_model=args.generator_model,
+                    verify_code=not args.no_verify_code,
                 )
+                if msgs is None:
+                    rejected += 1
+                else:
+                    drafts.append((scenario, msgs))
+                if idx % 25 == 0 or idx == len(scenarios):
+                    print(
+                        f"[generate_synthetic:draft] {idx}/{len(scenarios)} drafted (kept={len(drafts)})",
+                        file=sys.stderr,
+                    )
+            if hasattr(client, "evict"):
+                client.evict()
+            for idx, (scenario, msgs) in enumerate(drafts, start=1):
+                record = judge_and_finalize_dialogue(
+                    scenario,
+                    msgs,
+                    client,
+                    generator_model=args.generator_model,
+                    judge_model=args.judge_model,
+                    min_judge_avg=args.min_judge_avg,
+                    max_words=args.max_words,
+                    verify_code=not args.no_verify_code,
+                )
+                if record is None:
+                    rejected += 1
+                else:
+                    fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+                    fh.flush()
+                    accepted += 1
+                if idx % 25 == 0 or idx == len(drafts):
+                    print(
+                        f"[generate_synthetic:judge] {idx}/{len(drafts)} judged "
+                        f"(accepted={accepted}, rejected={rejected})",
+                        file=sys.stderr,
+                    )
+        else:
+            for idx, scenario in enumerate(scenarios, start=1):
+                record = run_roleplay_dialogue(
+                    scenario,
+                    client,
+                    generator_model=args.generator_model,
+                    judge_model=args.judge_model,
+                    min_judge_avg=args.min_judge_avg,
+                    max_words=args.max_words,
+                    verify_code=not args.no_verify_code,
+                )
+                if record is None:
+                    rejected += 1
+                else:
+                    fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+                    fh.flush()
+                    accepted += 1
+                if idx % 25 == 0 or idx == len(scenarios):
+                    print(
+                        f"[generate_synthetic] {idx}/{len(scenarios)} processed "
+                        f"(accepted={accepted}, rejected={rejected})",
+                        file=sys.stderr,
+                    )
 
     result_summary = {
         "dry_run": False,

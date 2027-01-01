@@ -1,8 +1,8 @@
 # Endymion — Qwen 3.5 9B 200-Step DoRA vs. LoRA Bake-Off Config (M1 Max 64 GB)
 #
 # Purpose: Run a fast 200-step controlled bake-off comparing DoRA (this file) against LoRA
-# (`qwen35_9b_m1max_8bit.yaml --iters 200 --adapter-path runs/qwen35-9b-8bit-lora-bakeoff`)
-# on identical seed, data, rank/scale, and Gated DeltaNet + attention + MLP target keys.
+# (`qwen35_9b_m1max_lora_bakeoff.yaml`) on identical seed, data, rank/scale, warmup (10 steps),
+# cosine decay (190 steps), eval cadence (50 steps), and Gated DeltaNet + attention + MLP keys.
 # DoRA often stabilizes Qwen 3.5's mixed Gated DeltaNet recurrent + softmax attention layers;
 # pick whichever achieves lower validation loss and higher EndymionEval pedagogical fidelity
 # before committing to the full 1000-step run.

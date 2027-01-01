@@ -25,21 +25,21 @@ import struct
 import sys
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-import yaml
-
 # Guard against corrupted .safetensors header length prefixes (256 MiB max header).
 MAX_SAFETENSORS_HEADER_BYTES = 256 * 1024 * 1024
 
-# Matches text decoder layer tensors in both text-only and multimodal/VLM Qwen 3.5 checkpoints:
+# Matches text decoder layer tensors across official HF BF16 and MLX Qwen 3.5 checkpoints:
 #   - model.layers.0.linear_attn.in_proj_qkv.weight
 #   - language_model.model.layers.3.self_attn.q_proj.scales
+#   - model.language_model.layers.0.linear_attn.in_proj_qkv.weight  (official HF Qwen/Qwen3.5-4B & 9B)
 DECODER_LAYER_RE = re.compile(
-    r"^(?:language_model\.)?model\.layers\.(\d+)\.(.+)$"
+    r"^(?:language_model\.model|model\.language_model|model)\.layers\.(\d+)\.(.+)$"
 )
 
 # Auxiliary towers that are not part of the text decoder stack.
 IGNORED_TOWER_PREFIXES = (
     "visual.",
+    "model.visual.",
     "vision_tower.",
     "vision_model.",
     "mtp.",
@@ -191,11 +191,31 @@ def read_safetensors_header_keys(path: Path) -> Dict[str, Optional[List[int]]]:
     for key, meta in header.items():
         if key == "__metadata__":
             continue
-        shape = None
+        shape: Optional[List[int]] = None
         if isinstance(meta, dict) and isinstance(meta.get("shape"), list):
-            shape = [int(dim) for dim in meta["shape"]]
+            parsed_shape: List[int] = []
+            for dim in meta["shape"]:
+                if isinstance(dim, bool):
+                    raise ValueError(f"Invalid boolean shape dimension on tensor '{key}' in {path}")
+                try:
+                    parsed_shape.append(int(dim))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"Non-numeric shape dimension {dim!r} on tensor '{key}' in {path}"
+                    ) from exc
+            shape = parsed_shape
         tensors[key] = shape
     return tensors
+
+
+def _load_index_json_weight_map(index_path: Path) -> Dict[str, Optional[List[int]]]:
+    data = json.loads(index_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Index JSON root must be a JSON object: {index_path}")
+    weight_map = data.get("weight_map")
+    if not isinstance(weight_map, dict) or not weight_map:
+        raise ValueError(f"Index JSON missing non-empty 'weight_map': {index_path}")
+    return {str(k): None for k in weight_map.keys()}
 
 
 def collect_model_tensor_names(model_path: Path) -> Tuple[Dict[str, Optional[List[int]]], str]:
@@ -213,22 +233,14 @@ def collect_model_tensor_names(model_path: Path) -> Tuple[Dict[str, Optional[Lis
         if model_path.name.endswith(".safetensors"):
             return read_safetensors_header_keys(model_path), "safetensors_header"
         if model_path.name.endswith(".json"):
-            data = json.loads(model_path.read_text(encoding="utf-8"))
-            weight_map = data.get("weight_map")
-            if not isinstance(weight_map, dict) or not weight_map:
-                raise ValueError(f"Index JSON missing non-empty 'weight_map': {model_path}")
-            return {str(k): None for k in weight_map.keys()}, "safetensors_index"
+            return _load_index_json_weight_map(model_path), "safetensors_index"
         raise ValueError(
             f"Unsupported file type for inspection (expected .safetensors or index .json): {model_path}"
         )
 
     index_file = model_path / "model.safetensors.index.json"
     if index_file.is_file():
-        data = json.loads(index_file.read_text(encoding="utf-8"))
-        weight_map = data.get("weight_map")
-        if not isinstance(weight_map, dict) or not weight_map:
-            raise ValueError(f"Index JSON missing non-empty 'weight_map': {index_file}")
-        return {str(k): None for k in weight_map.keys()}, "safetensors_index"
+        return _load_index_json_weight_map(index_file), "safetensors_index"
 
     shard_files = sorted(model_path.glob("*.safetensors"))
     if not shard_files:
@@ -350,7 +362,16 @@ def analyze_qwen35_layers(model_path: Path) -> LayerInspectionReport:
 
 
 def _load_yaml_config(config_path: Path) -> Dict[str, Any]:
-    raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    try:
+        import yaml  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError(
+            "Validating --config YAML files requires PyYAML (`pip install pyyaml` or `uv run python inspect_qwen35_keys.py`)."
+        ) from exc
+    try:
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Malformed YAML in {config_path}: {exc}") from exc
     if not isinstance(raw, dict):
         raise ValueError(f"YAML config is not a mapping: {config_path}")
     return raw
@@ -409,7 +430,17 @@ def verify_config_coverage(
     if num_layers_cfg is None:
         if len(active_layer_indices) > 16:
             effective_num_layers = 16
-    elif isinstance(num_layers_cfg, int) and num_layers_cfg > 0:
+    elif isinstance(num_layers_cfg, bool) or not isinstance(num_layers_cfg, int):
+        errors.append(
+            f"Invalid `num_layers` value {num_layers_cfg!r} (expected -1 for all layers or a positive integer)."
+        )
+        active_layer_indices = set()
+    elif num_layers_cfg == 0 or num_layers_cfg < -1:
+        errors.append(
+            f"Invalid `num_layers` value {num_layers_cfg} (must be -1 for all layers or a positive integer >= 1)."
+        )
+        active_layer_indices = set()
+    elif num_layers_cfg > 0:
         effective_num_layers = num_layers_cfg
 
     if effective_num_layers is not None:
@@ -676,7 +707,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     allow_default_scale=args.allow_default_scale,
                 )
             )
-        except (FileNotFoundError, ValueError, OSError, yaml.YAMLError) as exc:
+        except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
             print(f"Error validating config '{cfg_path}': {exc}", file=sys.stderr)
             return 2
 

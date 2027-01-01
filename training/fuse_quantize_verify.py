@@ -34,9 +34,25 @@ DEFAULT_PARITY_PROMPT = (
 )
 
 # Regex heuristics to infer quantization bit-width from Hugging Face IDs or local folder names
-LOW_BIT_MODEL_RE = re.compile(r"(?:^|[-_/\.])([234])\s*-?\s*bit(?:$|[-_/\.])|(?:^|[-_/\.])q([234])(?:$|[-_/\.])", re.IGNORECASE)
-EIGHT_BIT_MODEL_RE = re.compile(r"(?:^|[-_/\.])8\s*-?\s*bit(?:$|[-_/\.])|(?:^|[-_/\.])q8(?:$|[-_/\.])", re.IGNORECASE)
-SIX_BIT_MODEL_RE = re.compile(r"(?:^|[-_/\.])6\s*-?\s*bit(?:$|[-_/\.])|(?:^|[-_/\.])q6(?:$|[-_/\.])", re.IGNORECASE)
+LOW_BIT_MODEL_RE = re.compile(
+    r"(?:^|[-_/\.])(?:"
+    r"([234])\s*-?\s*bit"
+    r"|q([234])"
+    r"|int([234])"
+    r"|oq([234])e"
+    r"|(?:mx)?fp4"
+    r"|nf4"
+    r")(?:$|[-_/\.])",
+    re.IGNORECASE,
+)
+EIGHT_BIT_MODEL_RE = re.compile(
+    r"(?:^|[-_/\.])(?:8\s*-?\s*bit|q8|int8|oq8e|fp8)(?:$|[-_/\.])",
+    re.IGNORECASE,
+)
+SIX_BIT_MODEL_RE = re.compile(
+    r"(?:^|[-_/\.])(?:6\s*-?\s*bit|q6|int6|oq6e)(?:$|[-_/\.])",
+    re.IGNORECASE,
+)
 FLOAT_MODEL_RE = re.compile(r"(?:^|[-_/\.])(bf16|fp16|f16|fp32)(?:$|[-_/\.])", re.IGNORECASE)
 
 
@@ -120,8 +136,30 @@ def _shell_join(cmd: Sequence[str]) -> str:
     return " ".join(shlex.quote(arg) for arg in cmd)
 
 
+def _extract_bits_from_config(cfg: Dict[str, Any]) -> Optional[int]:
+    """Inspect Hugging Face / MLX / BNB / AWQ / GPTQ quantization keys in config.json."""
+    containers: List[Dict[str, Any]] = []
+    for nested_key in ("quantization", "quantization_config"):
+        sub = cfg.get(nested_key)
+        if isinstance(sub, dict):
+            containers.append(sub)
+    containers.append(cfg)
+
+    for container in containers:
+        if container.get("load_in_4bit") is True:
+            return 4
+        if container.get("load_in_8bit") is True:
+            return 8
+        for bit_key in ("bits", "w_bit", "q_bits"):
+            val = container.get(bit_key)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return int(val)
+    return None
+
+
 def detect_base_model_precision(model_ref: str) -> BasePrecisionInfo:
     """Detect whether `model_ref` is 4-bit (or lower), 6/8-bit quantized, or BF16/FP16."""
+    has_local_config = False
     candidate_path = Path(model_ref)
     if candidate_path.is_dir():
         cfg_file = candidate_path / "config.json"
@@ -129,30 +167,26 @@ def detect_base_model_precision(model_ref: str) -> BasePrecisionInfo:
             try:
                 cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
                 if isinstance(cfg, dict):
-                    quant = cfg.get("quantization") or cfg.get("quantization_config")
-                    if isinstance(quant, dict) and isinstance(quant.get("bits"), int):
-                        bits = int(quant["bits"])
+                    has_local_config = True
+                    cfg_bits = _extract_bits_from_config(cfg)
+                    if cfg_bits is not None:
                         return BasePrecisionInfo(
                             model_ref=model_ref,
-                            detected_bits=bits,
+                            detected_bits=cfg_bits,
                             is_quantized=True,
                             source="local_config.json",
                         )
-                    return BasePrecisionInfo(
-                        model_ref=model_ref,
-                        detected_bits=16,
-                        is_quantized=False,
-                        source="local_config.json",
-                    )
             except (OSError, json.JSONDecodeError):
                 pass
 
+    # Fall back to model name/path heuristics even if local config.json lacked quantization keys.
     low_match = LOW_BIT_MODEL_RE.search(model_ref)
     if low_match:
-        bits_str = low_match.group(1) or low_match.group(2)
+        bits_str = next((g for g in low_match.groups() if g is not None), None)
+        bits = int(bits_str) if bits_str is not None else 4
         return BasePrecisionInfo(
             model_ref=model_ref,
-            detected_bits=int(bits_str),
+            detected_bits=bits,
             is_quantized=True,
             source="model_name_heuristic",
         )
@@ -186,7 +220,7 @@ def detect_base_model_precision(model_ref: str) -> BasePrecisionInfo:
         model_ref=model_ref,
         detected_bits=16,
         is_quantized=False,
-        source="default_bf16",
+        source="local_config.json" if has_local_config else "default_bf16",
     )
 
 
@@ -207,7 +241,7 @@ def build_pipeline_plan(
     swift_cli: Optional[Path] = None,
     parity_prompt: str = DEFAULT_PARITY_PROMPT,
     parity_max_tokens: int = 128,
-    swift_temperature_flag: Optional[str] = None,
+    swift_temperature_flag: Optional[str] = "--temperature",
 ) -> PipelinePlan:
     """Validate safety guards and assemble exact commands for Fuse -> Quantize -> Parity."""
     precision = detect_base_model_precision(model)
@@ -301,11 +335,12 @@ def build_pipeline_plan(
         resolved_swift_cli = str(swift_cli) if swift_cli is not None else str(
             Path(__file__).resolve().parent.parent / "script" / "run-cli.sh"
         )
+        resolved_target_model = str(Path(target_model_for_parity).resolve())
         swift_parity_cmd = [
             resolved_swift_cli,
             "smoke",
             "--model",
-            target_model_for_parity,
+            resolved_target_model,
             "--prompt",
             parity_prompt,
             "--max-tokens",
@@ -313,12 +348,7 @@ def build_pipeline_plan(
             "--disable-thinking",
         ]
         if swift_temperature_flag:
-            swift_parity_cmd.extend([swift_temperature_flag, "0"])
-        else:
-            warnings.append(
-                "Note: endymion-cli smoke defaults to temperature=0.2 unless a temperature flag is passed "
-                "(--swift-temperature-flag). Parity check compares normalized similarity and degeneration guards."
-            )
+            swift_parity_cmd.extend([swift_temperature_flag, "0.0"])
 
     return PipelinePlan(
         base_precision=precision,
@@ -548,8 +578,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--swift-temperature-flag",
-        default=None,
-        help="Optional temperature flag if endymion-cli smoke supports one (e.g. --temperature).",
+        default="--temperature",
+        help="Temperature flag passed to endymion-cli smoke for greedy 0.0 parity (default: --temperature; pass '' to omit).",
     )
     parser.add_argument(
         "--parity-prompt",
