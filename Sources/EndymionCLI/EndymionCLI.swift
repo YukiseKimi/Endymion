@@ -345,7 +345,7 @@ struct EndymionCLIMain {
             ),
             (
                 "Turn 2 (Sandboxed Code Verify + Visual Artifact)",
-                "Now use `verify_code_snippet` with Python or C to verify a tiny 5-line snippet printing the byte offset between two adjacent 8-byte counters (expected_output: \"8\"), emit one `emit_visual_artifact` showing a 64-byte cache line layout, and ask me a quick check question.",
+                "Now call `verify_code_snippet` in C using `struct Counters { int64_t a; int64_t b; };` and `printf(\"%zu\\n\", offsetof(struct Counters, b));` (with `expected_output: \"8\"`), emit one `emit_visual_artifact` showing a 64-byte cache line layout, and ask me a quick check question.",
                 nil
             ),
             (
@@ -382,6 +382,9 @@ struct EndymionCLIMain {
                     + "cached_tokens=\(result.telemetry.cachedPromptTokens) "
                     + "gen_tokens=\(result.telemetry.generatedTokens)"
             )
+            for executed in result.executedToolCalls where executed.call.name == EndymionToolName.verifyCodeSnippet.rawValue {
+                print("[verify_code_snippet] \(executed.outcome.payloadJSON)")
+            }
         }
 
         await orchestrator.flushBookkeeping()

@@ -508,10 +508,13 @@ public actor RAGPipeline {
         }
     }
 
-    private func indexFetchedPayload(
+    /// Indexes an already-fetched web documentation payload into SQLite + `AccelerateVectorIndex`
+    /// with consistent title resolution and normalized `toolName toolVersion` tagging.
+    @discardableResult
+    public func indexFetchedPayload(
         _ payload: FetchedDocPayload,
-        licenseTag: String?,
-        indexedAt: Date
+        licenseTag: String? = "web-cached",
+        indexedAt: Date = Date()
     ) async throws -> StudyDocument {
         let resolvedTitle = payload.title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let title: String
