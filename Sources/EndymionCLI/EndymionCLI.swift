@@ -24,6 +24,7 @@ private enum CLIParseError: LocalizedError {
     case unknownCommand(String)
     case missingValue(String)
     case invalidInteger(flag: String, value: String)
+    case invalidFloat(flag: String, value: String)
     case unknownFlag(String)
 
     var errorDescription: String? {
@@ -34,6 +35,8 @@ private enum CLIParseError: LocalizedError {
             return "Flag '\(flag)' requires a value."
         case .invalidInteger(let flag, let value):
             return "Invalid integer for '\(flag)': '\(value)'."
+        case .invalidFloat(let flag, let value):
+            return "Invalid non-negative number for '\(flag)': '\(value)'."
         case .unknownFlag(let flag):
             return "Unknown flag '\(flag)'. Run 'endymion-cli --help' for usage."
         }
@@ -133,6 +136,13 @@ struct EndymionCLIMain {
                     throw CLIParseError.invalidInteger(flag: flag, value: args[index])
                 }
                 request.maxTokens = parsed
+            case "--temperature", "--temp":
+                index += 1
+                guard index < args.count else { throw CLIParseError.missingValue(flag) }
+                guard let parsed = Float(args[index]), parsed.isFinite, parsed >= 0 else {
+                    throw CLIParseError.invalidFloat(flag: flag, value: args[index])
+                }
+                request.temperature = parsed
             case "--enable-thinking":
                 request.disableThinking = false
             case "--disable-thinking":
@@ -188,14 +198,15 @@ struct EndymionCLIMain {
           endymion-cli tool-smoke [options]
 
         Smoke options:
-          --model <hf-id>       Hugging Face MLX model ID (default: \(HardwareProfile.smokeModelID))
+          --model <id|path>     Hugging Face MLX model ID or local checkpoint directory (default: \(HardwareProfile.smokeModelID))
           --prompt <text>       Prompt to run for the smoke test
           --max-tokens <int>    Maximum tokens to generate (default: 160)
+          --temperature <float> Sampling temperature >= 0.0 (use 0.0 for greedy parity checks; default: 0.2)
           --enable-thinking     Allow Qwen 3.5 <think> reasoning tokens
           --disable-thinking    Disable <think> tokens for fast smoke verification (default)
 
         Tool-smoke options:
-          --model <hf-id>       Hugging Face MLX model ID (default: \(ToolSmokeOptions.defaultModelID))
+          --model <id|path>     Hugging Face MLX model ID or local checkpoint directory (default: \(ToolSmokeOptions.defaultModelID))
           --cache-dir <path>    Directory for `.safetensors` prefix snapshots (default: ephemeral temp dir)
           --max-tokens <int>    Maximum visible tokens per turn (default: 512)
         """)

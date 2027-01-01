@@ -56,6 +56,69 @@ public struct SmokeRunReport: Sendable, Equatable {
     public var peakMemoryMiB: Double { Double(peakMemoryBytes) / Double(1 << 20) }
 }
 
+/// Errors raised when resolving a model reference to either a local checkpoint directory
+/// or a Hugging Face Hub repository identifier.
+public enum ModelConfigurationError: LocalizedError, Equatable, Sendable {
+    case emptyModelReference
+    case localModelDirectoryNotFound(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .emptyModelReference:
+            return "Model reference must not be empty."
+        case .localModelDirectoryNotFound(let path):
+            return "Local model directory does not exist: '\(path)'."
+        }
+    }
+}
+
+/// Resolves a model reference string to `ModelConfiguration(directory:)` for local checkpoints
+/// or `ModelConfiguration(id:)` for Hugging Face Hub repository identifiers.
+public enum ModelConfigurationResolver {
+    public static func resolve(
+        _ reference: String,
+        fileManager: FileManager = .default
+    ) throws -> ModelConfiguration {
+        let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw ModelConfigurationError.emptyModelReference
+        }
+
+        let candidatePath: String
+        let looksLikeLocalPath: Bool
+
+        if let parsedURL = URL(string: trimmed), parsedURL.isFileURL {
+            candidatePath = parsedURL.standardizedFileURL.path
+            looksLikeLocalPath = true
+        } else if trimmed.hasPrefix("/")
+            || trimmed.hasPrefix("./")
+            || trimmed.hasPrefix("../")
+            || trimmed.hasPrefix("~")
+        {
+            candidatePath = NSString(string: trimmed).expandingTildeInPath
+            looksLikeLocalPath = true
+        } else {
+            candidatePath = trimmed
+            looksLikeLocalPath = false
+        }
+
+        var isDirectory: ObjCBool = false
+        if fileManager.fileExists(atPath: candidatePath, isDirectory: &isDirectory) {
+            if isDirectory.boolValue {
+                let resolvedURL = URL(fileURLWithPath: candidatePath, isDirectory: true).standardizedFileURL
+                return ModelConfiguration(directory: resolvedURL)
+            }
+            if looksLikeLocalPath {
+                throw ModelConfigurationError.localModelDirectoryNotFound(trimmed)
+            }
+        } else if looksLikeLocalPath {
+            throw ModelConfigurationError.localModelDirectoryNotFound(trimmed)
+        }
+
+        return ModelConfiguration(id: trimmed)
+    }
+}
+
 /// Runs a minimal MLX load + generation smoke test with explicit memory cap and telemetry.
 public enum SmokeGenerator {
     public static func run(
@@ -69,7 +132,7 @@ public enum SmokeGenerator {
         Memory.peakMemory = 0
 
         let loadStart = ContinuousClock.now
-        let configuration = ModelConfiguration(id: request.modelID)
+        let configuration = try ModelConfigurationResolver.resolve(request.modelID)
 
         let progressHandlers = LoadProgressHandlers(
             download: { progress in

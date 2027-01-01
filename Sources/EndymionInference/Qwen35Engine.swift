@@ -581,7 +581,7 @@ public actor Qwen35Engine: InferenceEngine {
             Memory.cacheLimit = cacheLimitBytes
             Memory.peakMemory = 0
 
-            let configuration = ModelConfiguration(id: modelID)
+            let configuration = try ModelConfigurationResolver.resolve(modelID)
             let progressHandlers = LoadProgressHandlers(
                 download: { progress in
                     progressCallback?(progress.fractionCompleted)
