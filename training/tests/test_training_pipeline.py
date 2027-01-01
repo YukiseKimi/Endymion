@@ -198,7 +198,7 @@ class TestTrainingConfigs(unittest.TestCase):
             self.assertTrue(cfg["mask_prompt"], f"{filename}: mask_prompt must be true")
             self.assertTrue(cfg["grad_checkpoint"], f"{filename}: grad_checkpoint must be true")
             self.assertEqual(cfg["num_layers"], -1, f"{filename}: must adapt all layers (-1)")
-            self.assertEqual(cfg["max_seq_length"], 4096, f"{filename}: expected stage-1 max_seq_length=4096")
+            self.assertEqual(cfg["max_seq_length"], 2048, f"{filename}: expected M1 Max safe max_seq_length=2048")
             self.assertEqual(cfg["save_every"], 100, f"{filename}: save_every must be 100")
 
             precision = fuse_quantize_verify.detect_base_model_precision(cfg["model"])

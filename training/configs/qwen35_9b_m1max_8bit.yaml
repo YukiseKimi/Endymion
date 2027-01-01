@@ -35,9 +35,10 @@ grad_checkpoint: true
 # Train assistant turns and tool calls only; never memorize system prompts or RAG chunks.
 mask_prompt: true
 
-# Stage 1 covers full 4–8 turn tutoring trajectories + cited RAG chunks.
-# Optional Stage 2 polish can resume with max_seq_length: 8192 for ~200 steps.
-max_seq_length: 4096
+# Empirically tuned for M1 Max 64 GB (~48 GB Metal cap): mlx-lm's training path unrolls
+# Qwen 3.5's 24 Gated DeltaNet layers in FP32 (`+5 GB` per +512 tokens: 29.9 GB at 2048 vs OOM at 4096).
+max_seq_length: 2048
+clear_cache_threshold: 2000000000
 
 iters: 1000
 val_batches: 25

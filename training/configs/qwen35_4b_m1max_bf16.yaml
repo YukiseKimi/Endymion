@@ -28,7 +28,9 @@ grad_checkpoint: true
 
 # Train assistant turns and tool calls only; never memorize system prompts or RAG chunks.
 mask_prompt: true
-max_seq_length: 4096
+# Empirically safe under M1 Max 64 GB (~28.3 GB peak in full BF16 with mlx-lm's FP32 Gated DeltaNet training graph).
+max_seq_length: 2048
+clear_cache_threshold: 2000000000
 
 iters: 1000
 val_batches: 25
