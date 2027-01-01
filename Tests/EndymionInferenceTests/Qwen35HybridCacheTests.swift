@@ -118,7 +118,7 @@ struct Qwen35HybridCacheTests {
             try store.loadMetadata(
                 modelID: modelID,
                 fingerprintHex: fingerprint,
-                expectedAttentionKVBits: 4
+                expectedAttentionKVBits: .exact(4)
             )
         )
         #expect(loadedV1.modelID == modelID)
@@ -143,7 +143,7 @@ struct Qwen35HybridCacheTests {
             try store.loadMetadata(
                 modelID: modelID,
                 fingerprintHex: fingerprint,
-                expectedAttentionKVBits: 8
+                expectedAttentionKVBits: .exact(8)
             )
         )
         #expect(loadedV2.tokenCount == 520)
@@ -174,7 +174,7 @@ struct Qwen35HybridCacheTests {
             _ = try store.loadMetadata(
                 modelID: modelID,
                 fingerprintHex: fingerprint,
-                expectedAttentionKVBits: 8
+                expectedAttentionKVBits: .exact(8)
             )
         }
 
@@ -280,6 +280,161 @@ struct Qwen35HybridCacheTests {
         #expect(PrefixTokenBoundary.longestCommonPrefix([probeA, probeB, probeC]) == [1, 2, 3, 4])
         #expect(PrefixTokenBoundary.longestCommonPrefix([[9, 8], [1, 2]]) == [])
         #expect(PrefixTokenBoundary.longestCommonPrefix([]) == [])
+    }
+
+    @Test("Zero-Metal auditTopology validates realized QuantizedKVCache bits/groupSize and rejects mismatches")
+    func auditTopologyValidatesRealizedQuantizedKVCache() throws {
+        let policy4Bit = HybridCachePolicy(
+            tier: .companion16GB,
+            attentionKVQuantization: .affine(bits: 4, groupSize: 64, compressionStart: 0),
+            targetContextTokens: 4_096
+        )
+        let policy8Bit = HybridCachePolicy(
+            tier: .workstation64GB,
+            attentionKVQuantization: .affine(bits: 8, groupSize: 64, compressionStart: 0),
+            targetContextTokens: 16_384
+        )
+        let policyGroup32 = HybridCachePolicy(
+            tier: .companion16GB,
+            attentionKVQuantization: .affine(bits: 4, groupSize: 32, compressionStart: 0),
+            targetContextTokens: 4_096
+        )
+        let policyFullPrecision = HybridCachePolicy(
+            tier: .workstation64GB,
+            attentionKVQuantization: .fullPrecision,
+            targetContextTokens: 16_384
+        )
+
+        let realized4BitHybrid: [any KVCache] = [
+            MambaCache(),
+            QuantizedKVCache(groupSize: 64, bits: 4)
+        ]
+
+        let audit = try policy4Bit.auditTopology(cache: realized4BitHybrid)
+        #expect(audit.totalLayerCount == 2)
+        #expect(audit.recurrentLayerCount == 1)
+        #expect(audit.attentionLayerCount == 1)
+        #expect(audit.activeOrPendingQuantizedAttentionLayers == 1)
+        #expect(audit.allRecurrentLayersFullPrecision == true)
+        #expect(audit.isHybrid == true)
+
+        #expect(throws: HybridCacheError.attentionQuantizationMismatch(
+            layerIndex: 1,
+            expectedBits: 8,
+            expectedGroupSize: 64,
+            actualBits: 4,
+            actualGroupSize: 64
+        )) {
+            _ = try policy8Bit.auditTopology(cache: realized4BitHybrid)
+        }
+
+        #expect(throws: HybridCacheError.attentionQuantizationMismatch(
+            layerIndex: 1,
+            expectedBits: 4,
+            expectedGroupSize: 32,
+            actualBits: 4,
+            actualGroupSize: 64
+        )) {
+            _ = try policyGroup32.auditTopology(cache: realized4BitHybrid)
+        }
+
+        #expect(throws: HybridCacheError.attentionQuantizationMismatch(
+            layerIndex: 1,
+            expectedBits: nil,
+            expectedGroupSize: nil,
+            actualBits: 4,
+            actualGroupSize: 64
+        )) {
+            _ = try policyFullPrecision.auditTopology(cache: realized4BitHybrid)
+        }
+
+        // validateLoadedPrefixCache rejects wrong layer count and wrong attention token offset.
+        #expect(throws: HybridCacheError.layerCountMismatch(expected: 4, actual: 2)) {
+            _ = try policy4Bit.validateLoadedPrefixCache(
+                realized4BitHybrid,
+                expectedLayerCount: 4,
+                expectedTokenCount: 0
+            )
+        }
+        #expect(throws: HybridCacheError.attentionOffsetMismatch(layerIndex: 1, expected: 128, actual: 0)) {
+            _ = try policy4Bit.validateLoadedPrefixCache(
+                realized4BitHybrid,
+                expectedLayerCount: 2,
+                expectedTokenCount: 128
+            )
+        }
+    }
+
+    @Test("PrefixSnapshotStore distinguishes .fullPrecision (.exact(nil)) from 4-bit snapshots and validates groupSize")
+    func prefixSnapshotStoreRejectsFullPrecisionVsFourBitAndGroupSizeMismatch() throws {
+        let tempDir = makeIsolatedTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = PrefixSnapshotStore(directory: tempDir)
+        let modelID = "mlx-community/Qwen3.5-9B-MLX-4bit"
+        let fpFourBit = InferenceStaticPrefix(text: "4-bit snapshot").fingerprintHex
+        let fpFullPrecision = InferenceStaticPrefix(text: "FP16 snapshot").fingerprintHex
+
+        _ = try store.saveRawArtifact(
+            weightsData: Data([0x04]),
+            metadata: PrefixSnapshotMetadata(
+                modelID: modelID,
+                fingerprintHex: fpFourBit,
+                tokenCount: 256,
+                attentionKVBits: 4,
+                kvGroupSize: 64
+            )
+        )
+        _ = try store.saveRawArtifact(
+            weightsData: Data([0x10]),
+            metadata: PrefixSnapshotMetadata(
+                modelID: modelID,
+                fingerprintHex: fpFullPrecision,
+                tokenCount: 256,
+                attentionKVBits: nil,
+                kvGroupSize: 64
+            )
+        )
+
+        // Requesting .fullPrecision (.exact(nil)) MUST reject a 4-bit snapshot.
+        #expect(throws: PrefixSnapshotError.kvQuantizationMismatch(expected: nil, actual: 4)) {
+            _ = try store.loadMetadata(
+                modelID: modelID,
+                fingerprintHex: fpFourBit,
+                expectedAttentionKVBits: .exact(nil)
+            )
+        }
+
+        // Requesting 4-bit (.exact(4)) MUST reject a .fullPrecision snapshot.
+        #expect(throws: PrefixSnapshotError.kvQuantizationMismatch(expected: 4, actual: nil)) {
+            _ = try store.loadMetadata(
+                modelID: modelID,
+                fingerprintHex: fpFullPrecision,
+                expectedAttentionKVBits: .exact(4)
+            )
+        }
+
+        // Requesting mismatched groupSize MUST fail closed.
+        #expect(throws: PrefixSnapshotError.kvGroupSizeMismatch(expected: 32, actual: 64)) {
+            _ = try store.loadMetadata(
+                modelID: modelID,
+                fingerprintHex: fpFourBit,
+                expectedAttentionKVBits: .exact(4),
+                expectedKVGroupSize: 32
+            )
+        }
+
+        // Matching .fullPrecision (.exact(nil)) succeeds.
+        let loadedFP16 = try #require(
+            try store.loadMetadata(
+                modelID: modelID,
+                fingerprintHex: fpFullPrecision,
+                expectedAttentionKVBits: .exact(nil),
+                expectedKVGroupSize: 64
+            )
+        )
+        #expect(loadedFP16.attentionKVBits == nil)
+        #expect(loadedFP16.kvGroupSize == 64)
     }
 
     private func makeIsolatedTempDir() -> URL {

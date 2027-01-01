@@ -34,6 +34,76 @@ public enum MemoryStoreError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
+/// Input bundle for an atomic single-transaction learning-event persistence update.
+public struct AtomicLearningEventInput: Sendable, Equatable {
+    public let conceptID: String
+    public let fallbackTitle: String
+    public let fallbackDomain: String
+    public let phase: String
+    public let masteryDelta: Double
+    public let profileID: String
+    public let misconceptionFalseBelief: String?
+    public let misconceptionContrast: String
+    public let misconceptionConfidence: Int
+    public let analogyThatClicked: String?
+    public let fsrsRating: FSRSRating?
+    public let highConfidenceError: Bool
+    public let desiredRetention: Double
+    public let now: Date
+
+    public init(
+        conceptID: String,
+        fallbackTitle: String,
+        fallbackDomain: String = "general",
+        phase: String,
+        masteryDelta: Double,
+        profileID: String = LearnerProfile.defaultID,
+        misconceptionFalseBelief: String? = nil,
+        misconceptionContrast: String = "Contrast case scheduled for repair",
+        misconceptionConfidence: Int = 2,
+        analogyThatClicked: String? = nil,
+        fsrsRating: FSRSRating? = nil,
+        highConfidenceError: Bool = false,
+        desiredRetention: Double = FSRSScheduler.defaultDesiredRetention,
+        now: Date = Date()
+    ) {
+        self.conceptID = conceptID
+        self.fallbackTitle = fallbackTitle
+        self.fallbackDomain = fallbackDomain
+        self.phase = phase
+        self.masteryDelta = masteryDelta
+        self.profileID = profileID
+        self.misconceptionFalseBelief = misconceptionFalseBelief
+        self.misconceptionContrast = misconceptionContrast
+        self.misconceptionConfidence = min(max(misconceptionConfidence, 1), 3)
+        self.analogyThatClicked = analogyThatClicked
+        self.fsrsRating = fsrsRating
+        self.highConfidenceError = highConfidenceError
+        self.desiredRetention = desiredRetention
+        self.now = now
+    }
+}
+
+/// Output returned by ``MemoryStore/recordLearningEventAtomically(_:)``.
+public struct AtomicLearningEventResult: Sendable, Equatable {
+    public let concept: ConceptNode
+    public let misconceptionLogged: Bool
+    public let analogyRecorded: Bool
+    public let scheduleResult: FSRSScheduleResult?
+
+    public init(
+        concept: ConceptNode,
+        misconceptionLogged: Bool,
+        analogyRecorded: Bool,
+        scheduleResult: FSRSScheduleResult?
+    ) {
+        self.concept = concept
+        self.misconceptionLogged = misconceptionLogged
+        self.analogyRecorded = analogyRecorded
+        self.scheduleResult = scheduleResult
+    }
+}
+
 /// Thread-safe (`Sendable`) repository over `EndymionDatabase` owning LearnerProfile,
 /// Concept DAG invariants, MisconceptionLog, FSRS ReviewCards, StudyDocuments/FTS5,
 /// and TutorSession/Gold JSONL export.
@@ -51,22 +121,61 @@ public struct MemoryStore: Sendable {
 
     // MARK: - Learner Profile
 
-    /// Returns the default learner profile, creating and persisting it atomically if absent.
-    public func fetchOrCreateDefaultProfile(now: Date = Date()) throws -> LearnerProfile {
+    /// Returns the learner profile with `id`, creating and persisting it atomically if absent.
+    public func fetchOrCreateProfile(id: String, now: Date = Date()) throws -> LearnerProfile {
         try database.dbQueue.write { db in
-            if let existing = try LearnerProfile.fetchOne(db, key: LearnerProfile.defaultID) {
+            if let existing = try LearnerProfile.fetchOne(db, key: id) {
                 return existing
             }
-            let profile = LearnerProfile(id: LearnerProfile.defaultID, updatedAt: now)
+            let profile = LearnerProfile(id: id, updatedAt: now)
             try profile.insert(db)
             return profile
         }
+    }
+
+    /// Returns the default learner profile, creating and persisting it atomically if absent.
+    public func fetchOrCreateDefaultProfile(now: Date = Date()) throws -> LearnerProfile {
+        try fetchOrCreateProfile(id: LearnerProfile.defaultID, now: now)
     }
 
     /// Inserts or updates a learner profile.
     public func saveProfile(_ profile: LearnerProfile) throws {
         try database.dbQueue.write { db in
             try profile.save(db)
+        }
+    }
+
+    /// Atomically appends an effective analogy to `profileID` (creating the profile if absent),
+    /// deduplicating by identical `(analogy, conceptTitle)`.
+    @discardableResult
+    public func appendEffectiveAnalogy(
+        conceptTitle: String,
+        analogy: String,
+        breakdownNote: String? = nil,
+        profileID: String = LearnerProfile.defaultID,
+        now: Date = Date()
+    ) throws -> LearnerProfile {
+        let cleanedAnalogy = analogy.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedTitle = conceptTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try database.dbQueue.write { db in
+            var profile = try LearnerProfile.fetchOne(db, key: profileID)
+                ?? LearnerProfile(id: profileID, updatedAt: now)
+            if !profile.effectiveAnalogies.contains(where: {
+                $0.analogy == cleanedAnalogy && $0.conceptTitle == cleanedTitle
+            }) {
+                profile.effectiveAnalogies.append(
+                    EffectiveAnalogy(
+                        conceptTitle: cleanedTitle,
+                        anchorDomain: profile.anchorDomains.first ?? "General",
+                        analogy: cleanedAnalogy,
+                        breakdownNote: breakdownNote,
+                        recordedAt: now
+                    )
+                )
+            }
+            profile.updatedAt = now
+            try profile.save(db)
+            return profile
         }
     }
 
@@ -485,6 +594,133 @@ public struct MemoryStore: Sendable {
                     """,
                 arguments: [conceptID]
             )
+        }
+    }
+
+    /// Atomically persists a full learning-event update (concept mastery/phase upsert,
+    /// optional misconception log, optional effective analogy on `profileID`, and optional
+    /// FSRS review card schedule) within a single SQLite write transaction.
+    public func recordLearningEventAtomically(
+        _ input: AtomicLearningEventInput
+    ) throws -> AtomicLearningEventResult {
+        try database.dbQueue.write { db in
+            var concept = try ConceptNode.fetchOne(db, key: input.conceptID) ?? ConceptNode(
+                id: input.conceptID,
+                domain: input.fallbackDomain,
+                title: input.fallbackTitle,
+                masteryScore: 0.0,
+                calibrationBias: 0.0,
+                currentPhase: input.phase,
+                lastSeenAt: input.now
+            )
+
+            concept.masteryScore = min(max(concept.masteryScore + input.masteryDelta, 0.0), 1.0)
+            concept.currentPhase = input.phase
+            concept.lastSeenAt = input.now
+            try concept.save(db)
+
+            var misconceptionLogged = false
+            if let rawBelief = input.misconceptionFalseBelief?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawBelief.isEmpty
+            {
+                let log = MisconceptionLog(
+                    conceptID: concept.id,
+                    falseBelief: rawBelief,
+                    correctiveContrast: input.misconceptionContrast,
+                    confidenceAtError: input.misconceptionConfidence,
+                    resolved: false,
+                    recordedAt: input.now
+                )
+                try log.save(db)
+                misconceptionLogged = true
+            }
+
+            var analogyRecorded = false
+            if let rawAnalogy = input.analogyThatClicked?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawAnalogy.isEmpty
+            {
+                var profile = try LearnerProfile.fetchOne(db, key: input.profileID)
+                    ?? LearnerProfile(id: input.profileID, updatedAt: input.now)
+                if !profile.effectiveAnalogies.contains(where: {
+                    $0.analogy == rawAnalogy && $0.conceptTitle == concept.title
+                }) {
+                    profile.effectiveAnalogies.append(
+                        EffectiveAnalogy(
+                            conceptTitle: concept.title,
+                            anchorDomain: profile.anchorDomains.first ?? "General",
+                            analogy: rawAnalogy,
+                            recordedAt: input.now
+                        )
+                    )
+                    profile.updatedAt = input.now
+                    try profile.save(db)
+                }
+                analogyRecorded = true
+            }
+
+            var scheduleResult: FSRSScheduleResult? = nil
+            if let rating = input.fsrsRating {
+                let existingCard = try ReviewCard.fetchOne(
+                    db,
+                    sql: "SELECT * FROM review_card WHERE concept_id = ?",
+                    arguments: [concept.id]
+                ) ?? ReviewCard(conceptID: concept.id, dueAt: input.now)
+
+                let scheduled = scheduler.schedule(
+                    card: existingCard,
+                    rating: rating,
+                    now: input.now,
+                    desiredRetention: input.desiredRetention,
+                    highConfidenceError: input.highConfidenceError
+                )
+                try scheduled.card.save(db)
+                scheduleResult = scheduled
+            }
+
+            return AtomicLearningEventResult(
+                concept: concept,
+                misconceptionLogged: misconceptionLogged,
+                analogyRecorded: analogyRecorded,
+                scheduleResult: scheduleResult
+            )
+        }
+    }
+
+    /// Performs a column-targeted update of post-turn bookkeeping columns on `concept_node`
+    /// without touching `mastery_score` or `summary_in_own_words`, preventing lost updates
+    /// against concurrent tool writes.
+    public func updateConceptBookkeeping(
+        conceptID: String,
+        calibrationBias: Double?,
+        currentPhase: String,
+        lastSeenAt: Date
+    ) throws {
+        try database.dbQueue.write { db in
+            if let calibrationBias {
+                let clamped = calibrationBias.isFinite ? min(max(calibrationBias, -1.0), 1.0) : 0.0
+                try db.execute(
+                    sql: """
+                        UPDATE concept_node
+                        SET calibration_bias = ?,
+                            current_phase = ?,
+                            last_seen_at = CASE WHEN last_seen_at IS NULL OR last_seen_at < ? THEN ? ELSE last_seen_at END
+                        WHERE id = ?
+                        """,
+                    arguments: [clamped, currentPhase, lastSeenAt, lastSeenAt, conceptID]
+                )
+            } else {
+                try db.execute(
+                    sql: """
+                        UPDATE concept_node
+                        SET current_phase = ?,
+                            last_seen_at = CASE WHEN last_seen_at IS NULL OR last_seen_at < ? THEN ? ELSE last_seen_at END
+                        WHERE id = ?
+                        """,
+                    arguments: [currentPhase, lastSeenAt, lastSeenAt, conceptID]
+                )
+            }
         }
     }
 

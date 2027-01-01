@@ -172,8 +172,10 @@ public struct ToolRouter: Sendable {
         includeOnlineTools: Bool = false,
         artifactCollector: VisualArtifactCollector? = nil,
         fallbackLearnerConfidence: Int? = nil,
+        profileID overrideProfileID: String? = nil,
         now: Date = Date()
     ) async -> ToolExecutionOutcome {
+        let effectiveProfileID = overrideProfileID ?? self.profileID
         let decodedCall: DecodedToolCall
         do {
             decodedCall = try decoder.decodeCall(
@@ -208,10 +210,19 @@ public struct ToolRouter: Sendable {
         do {
             switch decodedCall {
             case .readLearnerProfile:
-                return try executeReadLearnerProfile(call: call, now: now)
+                return try executeReadLearnerProfile(
+                    call: call,
+                    profileID: effectiveProfileID,
+                    now: now
+                )
 
             case .updateLearnerPreference(let args):
-                return try executeUpdateLearnerPreference(args, call: call, now: now)
+                return try executeUpdateLearnerPreference(
+                    args,
+                    call: call,
+                    profileID: effectiveProfileID,
+                    now: now
+                )
 
             case .getConceptState(let args):
                 return try executeGetConceptState(args, call: call, now: now)
@@ -221,6 +232,7 @@ public struct ToolRouter: Sendable {
                     args,
                     call: call,
                     fallbackLearnerConfidence: fallbackLearnerConfidence,
+                    profileID: effectiveProfileID,
                     now: now
                 )
 
@@ -286,9 +298,10 @@ public struct ToolRouter: Sendable {
 
     private func executeReadLearnerProfile(
         call: InferenceToolCall,
+        profileID: String,
         now: Date
     ) throws -> ToolExecutionOutcome {
-        let profile = try memoryStore.fetchOrCreateDefaultProfile(now: now)
+        let profile = try memoryStore.fetchOrCreateProfile(id: profileID, now: now)
         let payload = LearnerProfilePayload(profile: profile)
         return successOutcome(call: call, payload: payload)
     }
@@ -296,30 +309,22 @@ public struct ToolRouter: Sendable {
     private func executeUpdateLearnerPreference(
         _ args: UpdateLearnerPreferenceArguments,
         call: InferenceToolCall,
+        profileID: String,
         now: Date
     ) throws -> ToolExecutionOutcome {
         let updatedProfile: LearnerProfile
 
         switch args.field {
         case .effectiveAnalogies:
-            var profile = try memoryStore.fetchOrCreateDefaultProfile(now: now)
-            let cleanedValue = args.value.trimmingCharacters(in: .whitespacesAndNewlines)
-            let cleanedReason = args.reason.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !profile.effectiveAnalogies.contains(where: { $0.analogy == cleanedValue }) {
-                profile.effectiveAnalogies.append(
-                    EffectiveAnalogy(
-                        conceptTitle: cleanedReason,
-                        anchorDomain: profile.anchorDomains.first ?? "General",
-                        analogy: cleanedValue,
-                        recordedAt: now
-                    )
-                )
-            }
-            profile.updatedAt = now
-            try memoryStore.saveProfile(profile)
-            updatedProfile = profile
+            updatedProfile = try memoryStore.appendEffectiveAnalogy(
+                conceptTitle: args.reason,
+                analogy: args.value,
+                profileID: profileID,
+                now: now
+            )
 
         case .anchorDomains, .abstractionDirection, .pacingMode, .depthTarget, .cognitiveBudget:
+            _ = try memoryStore.fetchOrCreateProfile(id: profileID, now: now)
             updatedProfile = try memoryStore.updatePreference(
                 field: args.field.rawValue,
                 value: args.value,
@@ -392,20 +397,12 @@ public struct ToolRouter: Sendable {
         _ args: RecordLearningEventArguments,
         call: InferenceToolCall,
         fallbackLearnerConfidence: Int?,
+        profileID: String,
         now: Date
     ) throws -> ToolExecutionOutcome {
         let effectiveConfidence = (args.learnerConfidence ?? fallbackLearnerConfidence)
             .map { min(max($0, 1), 3) }
         let conceptID = args.conceptID.trimmingCharacters(in: .whitespacesAndNewlines)
-        var concept = try memoryStore.fetchConcept(id: conceptID) ?? ConceptNode(
-            id: conceptID,
-            domain: "general",
-            title: Self.humanizedConceptTitle(from: conceptID),
-            masteryScore: 0.0,
-            calibrationBias: 0.0,
-            currentPhase: args.phase.rawValue,
-            lastSeenAt: now
-        )
 
         let delta: Double = switch args.outcome {
         case .correct:
@@ -419,84 +416,63 @@ public struct ToolRouter: Sendable {
         case .skipped:
             0.0
         }
-        concept.masteryScore = min(max(concept.masteryScore + delta, 0.0), 1.0)
-        concept.currentPhase = args.phase.rawValue
-        concept.lastSeenAt = now
-        try memoryStore.upsertConcept(concept)
 
-        var misconceptionLogged = false
+        let misconceptionBelief: String?
         if args.outcome == .misconception || args.misconception != nil {
-            let belief = args.misconception?.trimmingCharacters(in: .whitespacesAndNewlines)
+            misconceptionBelief = args.misconception?.trimmingCharacters(in: .whitespacesAndNewlines)
                 ?? "Misconception detected during \(args.phase.rawValue)"
-            let log = MisconceptionLog(
-                conceptID: concept.id,
-                falseBelief: belief,
-                correctiveContrast: "Contrast case scheduled for repair",
-                confidenceAtError: effectiveConfidence ?? 2,
-                resolved: false,
-                recordedAt: now
-            )
-            try memoryStore.recordMisconception(log)
-            misconceptionLogged = true
+        } else {
+            misconceptionBelief = nil
         }
 
-        var analogyRecorded = false
-        if let rawAnalogy = args.analogyThatClicked?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawAnalogy.isEmpty
-        {
-            var profile = try memoryStore.fetchOrCreateDefaultProfile(now: now)
-            if !profile.effectiveAnalogies.contains(where: { $0.analogy == rawAnalogy && $0.conceptTitle == concept.title }) {
-                profile.effectiveAnalogies.append(
-                    EffectiveAnalogy(
-                        conceptTitle: concept.title,
-                        anchorDomain: profile.anchorDomains.first ?? "General",
-                        analogy: rawAnalogy,
-                        recordedAt: now
-                    )
-                )
-                profile.updatedAt = now
-                try memoryStore.saveProfile(profile)
-            }
-            analogyRecorded = true
-        }
-
-        var scheduleResult: FSRSScheduleResult? = nil
-        if args.outcome != .skipped {
-            let rating: FSRSRating = Self.fsrsRating(
+        let rating: FSRSRating? = args.outcome == .skipped
+            ? nil
+            : Self.fsrsRating(
                 for: args.outcome,
                 phase: args.phase,
                 confidence: effectiveConfidence
             )
-            let isHighConfidenceError = (args.outcome == .incorrect || args.outcome == .misconception)
-                && effectiveConfidence == 3
-            scheduleResult = try memoryStore.recordReview(
-                conceptID: concept.id,
-                rating: rating,
-                now: now,
-                highConfidenceError: isHighConfidenceError
+        let isHighConfidenceError = (args.outcome == .incorrect || args.outcome == .misconception)
+            && effectiveConfidence == 3
+
+        let atomicResult = try memoryStore.recordLearningEventAtomically(
+            AtomicLearningEventInput(
+                conceptID: conceptID,
+                fallbackTitle: Self.humanizedConceptTitle(from: conceptID),
+                fallbackDomain: "general",
+                phase: args.phase.rawValue,
+                masteryDelta: delta,
+                profileID: profileID,
+                misconceptionFalseBelief: misconceptionBelief,
+                misconceptionContrast: "Contrast case scheduled for repair",
+                misconceptionConfidence: effectiveConfidence ?? 2,
+                analogyThatClicked: args.analogyThatClicked,
+                fsrsRating: rating,
+                highConfidenceError: isHighConfidenceError,
+                now: now
             )
-        }
+        )
 
         let payload = RecordLearningEventPayload(
             recorded: true,
-            conceptID: concept.id,
+            conceptID: atomicResult.concept.id,
             phase: args.phase.rawValue,
             outcome: args.outcome.rawValue,
-            masteryScore: concept.masteryScore,
-            misconceptionLogged: misconceptionLogged,
-            analogyRecorded: analogyRecorded,
-            reviewCard: scheduleResult.map { ReviewCardPayload($0.card) },
-            nextIntervalDays: scheduleResult?.intervalDays
+            masteryScore: atomicResult.concept.masteryScore,
+            misconceptionLogged: atomicResult.misconceptionLogged,
+            analogyRecorded: atomicResult.analogyRecorded,
+            reviewCard: atomicResult.scheduleResult.map { ReviewCardPayload($0.card) },
+            nextIntervalDays: atomicResult.scheduleResult?.intervalDays
         )
 
         let sideEffect = RecordedLearningEvent(
-            conceptID: concept.id,
+            conceptID: atomicResult.concept.id,
             phase: args.phase,
             outcome: args.outcome,
             learnerConfidence: effectiveConfidence,
             misconception: args.misconception,
             analogyThatClicked: args.analogyThatClicked,
-            fsrsUpdated: scheduleResult != nil
+            fsrsUpdated: atomicResult.scheduleResult != nil
         )
 
         return successOutcome(call: call, payload: payload, recordedEvent: sideEffect)

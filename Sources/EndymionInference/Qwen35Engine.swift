@@ -22,6 +22,12 @@ private final class EvaluatedPrefixSnapshot: @unchecked Sendable {
         snapshot: PromptCacheSnapshot
     ) {
         eval(snapshot.cache)
+        if let state = snapshot.state {
+            let stateArrays = Self.extractStateArrays(from: state)
+            if !stateArrays.isEmpty {
+                eval(stateArrays)
+            }
+        }
         self.effectiveFingerprint = effectiveFingerprint
         self.prefixTokens = prefixTokens
         self.metadata = metadata
@@ -34,10 +40,25 @@ private final class EvaluatedPrefixSnapshot: @unchecked Sendable {
         let copied = snapshot.cache.map { $0.copy() }
         return (copied, snapshot.state)
     }
+
+    private static func extractStateArrays(from state: LMOutput.State) -> [MLXArray] {
+        var arrays: [MLXArray] = []
+        for child in Mirror(reflecting: state).children {
+            if let dictionary = child.value as? [String: Any] {
+                for value in dictionary.values {
+                    if let array = value as? MLXArray {
+                        arrays.append(array)
+                    }
+                }
+            }
+        }
+        return arrays
+    }
 }
 
 private struct PreparedGenerationDispatch: Sendable {
     let stream: AsyncStream<Generation>
+    let generationTask: Task<Void, Never>
     let cachedPromptTokens: Int
     let prefixSnapshotReused: Bool
     let updatedInMemoryPrefix: EvaluatedPrefixSnapshot?
@@ -59,13 +80,15 @@ public enum Qwen35EngineError: Error, LocalizedError, Sendable, Equatable {
 ///
 /// Enforces:
 /// - Hardware-aware `MLX.Memory.cacheLimit` before loading weights (512 MiB cap on 16 GB Macs).
+/// - Coalesced single-flight model loading and FIFO-serialized GPU turn generation.
+/// - Deterministic GPU task cancellation + join (`generateTask`) before releasing generation locks.
 /// - Asymmetric hybrid cache quantization via ``HybridCachePolicy`` (4-bit/8-bit full-attention
 ///   KV only; Gated DeltaNet `MambaCache` recurrent states kept in FP16/BF16).
-/// - Immutable `.safetensors` static prefix snapshots persisted via ``PrefixSnapshotStore`` so
-///   Turn 1+ and fresh sessions warm-start without mutating cached prefix tokens.
+/// - Immutable `.safetensors` static prefix snapshots persisted via ``PrefixSnapshotStore`` with
+///   strict layer-count, topology, group-size, and offset validation on reload.
 /// - Strict Qwen 3.5 tool-call validation (`ToolCallPolicy(recovery: .conservative, validation: .strict)`).
 /// - Phase-gated `enable_thinking` and native `ThinkingBudgetProcessor` token ceilings.
-/// - Memory-pressure cache clearing via ``MemoryPressureWatchdog``.
+/// - Epoch-guarded memory-pressure cache eviction via ``MemoryPressureWatchdog``.
 public actor Qwen35Engine: InferenceEngine {
     public let modelID: String
     public let hardwareProfile: HardwareProfile
@@ -77,7 +100,15 @@ public actor Qwen35Engine: InferenceEngine {
     private let watchdogObserverID: UUID
 
     private var container: ModelContainer?
+    private var loadingTask: Task<ModelContainer, Error>?
     private var inMemoryPrefix: EvaluatedPrefixSnapshot?
+    private var pressureEpoch: UInt64 = 0
+
+    // FIFO serialization gate preventing overlapping GPU decodes on the same ModelContext.
+    private var isGenerating: Bool = false
+    private var generationWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+    private var pendingGenerationWaiters: Set<UUID> = []
+    private var cancelledGenerationWaiters: Set<UUID> = []
 
     public init(
         modelID: String? = nil,
@@ -103,21 +134,27 @@ public actor Qwen35Engine: InferenceEngine {
     }
 
     /// Computes the deterministic prefix snapshot key combining the immutable static prefix
-    /// fingerprint and the declared tool schema fingerprint.
+    /// fingerprint, declared tool schema fingerprint, and hybrid cache quantization tag.
     public static func effectivePrefixFingerprint(
         staticPrefix: InferenceStaticPrefix,
         toolSpecs: [[String: any Sendable]],
-        toolsFingerprintHex: String? = nil
+        toolsFingerprintHex: String? = nil,
+        cachePolicy: HybridCachePolicy? = nil
     ) -> String {
-        guard !toolSpecs.isEmpty else {
-            return staticPrefix.fingerprintHex
+        let quantizationTag = cachePolicy?.quantizationTag ?? "default"
+        let toolsHash: String
+        if toolSpecs.isEmpty {
+            toolsHash = "none"
+        } else {
+            toolsHash = toolsFingerprintHex ?? InferenceTurnRequest(
+                staticPrefix: staticPrefix,
+                userTurnMessage: "",
+                toolSpecs: toolSpecs
+            ).toolsFingerprintHex
         }
-        let toolsHash = toolsFingerprintHex ?? InferenceTurnRequest(
-            staticPrefix: staticPrefix,
-            userTurnMessage: "",
-            toolSpecs: toolSpecs
-        ).toolsFingerprintHex
-        return InferenceStaticPrefix.sha256Hex(of: "\(staticPrefix.fingerprintHex)|\(toolsHash)")
+        return InferenceStaticPrefix.sha256Hex(
+            of: "\(staticPrefix.fingerprintHex)|\(toolsHash)|\(quantizationTag)"
+        )
     }
 
     /// Starts observing the attached ``MemoryPressureWatchdog`` so OS pressure events
@@ -125,7 +162,7 @@ public actor Qwen35Engine: InferenceEngine {
     public func attachMemoryPressureWatchdog() {
         watchdog.addObserver(id: watchdogObserverID) { [weak self] level in
             Task { [weak self] in
-                await self?.handleMemoryPressure(level)
+                await self?.handlePressureInternal(level, invokedFromWatchdog: true)
             }
         }
         watchdog.start()
@@ -138,15 +175,31 @@ public actor Qwen35Engine: InferenceEngine {
 
     /// Drops the in-RAM prefix snapshot cache while leaving `.safetensors` snapshots on disk.
     public func clearInMemoryPrefixCache() {
+        pressureEpoch &+= 1
         inMemoryPrefix = nil
     }
 
     public func handleMemoryPressure(_ level: MemoryPressureLevel) async {
+        await handlePressureInternal(level, invokedFromWatchdog: false)
+    }
+
+    private func handlePressureInternal(
+        _ level: MemoryPressureLevel,
+        invokedFromWatchdog: Bool
+    ) async {
         guard level == .warning || level == .critical else { return }
+        pressureEpoch &+= 1
         inMemoryPrefix = nil
-        if container != nil {
-            Memory.clearCache()
+
+        // Avoid redundant Memory.clearCache() storms when sharing one watchdog that already cleared.
+        guard container != nil else { return }
+        if invokedFromWatchdog && watchdog.hasCacheClearer {
+            return
         }
+        if watchdog.didClearCacheRecently() {
+            return
+        }
+        Memory.clearCache()
     }
 
     public func generateTurn(
@@ -154,11 +207,18 @@ public actor Qwen35Engine: InferenceEngine {
         onChunk: (@Sendable (String) -> Void)?,
         onReasoning: (@Sendable (String) -> Void)?
     ) async throws -> InferenceTurnResponse {
+        try await acquireGenerationSlot()
+        defer { releaseGenerationSlot() }
+        try Task.checkCancellation()
+
         let loadedContainer = try await ensureContainerLoaded()
+        try Task.checkCancellation()
+
         let effectiveFingerprint = Self.effectivePrefixFingerprint(
             staticPrefix: request.staticPrefix,
             toolSpecs: request.toolSpecs,
-            toolsFingerprintHex: request.toolsFingerprintHex
+            toolsFingerprintHex: request.toolsFingerprintHex,
+            cachePolicy: cachePolicy
         )
 
         let modelID = self.modelID
@@ -166,8 +226,11 @@ public actor Qwen35Engine: InferenceEngine {
         let cachePolicy = self.cachePolicy
         let snapshotStore = self.snapshotStore
         let existingInMemoryPrefix = self.inMemoryPrefix
+        let prefillPressureEpoch = self.pressureEpoch
 
         let dispatch = try await loadedContainer.perform { context -> PreparedGenerationDispatch in
+            try Task.checkCancellation()
+
             let toolsArg: [[String: any Sendable]]? = request.toolSpecs.isEmpty ? nil : request.toolSpecs
             let chatMessages = Self.buildMLXChatMessages(from: request)
             let additionalContext: [String: any Sendable] = [
@@ -221,25 +284,69 @@ public actor Qwen35Engine: InferenceEngine {
                 generationInput = preparedFull
             }
 
-            let stream = try MLXLMCommon.generate(
-                input: generationInput,
-                cache: prefixResolution.workingCache,
-                state: prefixResolution.workingState,
-                parameters: generateParameters,
-                context: context,
-                components: components,
-                tools: toolsArg
-            )
+            let reasoningPrimedInside: Bool = if let reasoningConfig = context.configuration.reasoningConfig {
+                ReasoningEventEmitter.promptEndsInsideReasoning(
+                    promptTokens: fullTokens,
+                    config: reasoningConfig,
+                    tokenizer: context.tokenizer
+                )
+            } else {
+                false
+            }
+
+            let stream: AsyncStream<Generation>
+            let generationTask: Task<Void, Never>
+
+            if let diffusionModel = context.model as? any BlockDiffusionLanguageModel {
+                let iterator = try BlockDiffusionTokenIterator(
+                    input: generationInput,
+                    model: diffusionModel,
+                    cache: prefixResolution.workingCache,
+                    parameters: generateParameters,
+                    components: components
+                )
+                (stream, generationTask) = MLXLMCommon.generateTask(
+                    promptTokenCount: generationInput.text.tokens.size,
+                    modelConfiguration: context.configuration,
+                    tokenizer: context.tokenizer,
+                    iterator: iterator,
+                    tools: toolsArg,
+                    toolCallPolicy: generateParameters.toolCallPolicy,
+                    reasoningPrimedInside: reasoningPrimedInside
+                )
+            } else {
+                let iterator = try TokenIterator(
+                    input: generationInput,
+                    model: context.model,
+                    cache: prefixResolution.workingCache,
+                    state: prefixResolution.workingState,
+                    parameters: generateParameters,
+                    components: components
+                )
+                (stream, generationTask) = MLXLMCommon.generateTask(
+                    promptTokenCount: generationInput.text.tokens.size,
+                    modelConfiguration: context.configuration,
+                    tokenizer: context.tokenizer,
+                    iterator: iterator,
+                    tools: toolsArg,
+                    toolCallPolicy: generateParameters.toolCallPolicy,
+                    reasoningPrimedInside: reasoningPrimedInside
+                )
+            }
 
             return PreparedGenerationDispatch(
                 stream: stream,
+                generationTask: generationTask,
                 cachedPromptTokens: prefixResolution.cachedTokenCount,
                 prefixSnapshotReused: prefixResolution.reusedSnapshot,
                 updatedInMemoryPrefix: prefixResolution.inMemoryPrefix
             )
         }
 
-        if let updated = dispatch.updatedInMemoryPrefix {
+        // Only cache the built/loaded prefix if memory pressure did not fire during prefill.
+        if let updated = dispatch.updatedInMemoryPrefix,
+           self.pressureEpoch == prefillPressureEpoch
+        {
             self.inMemoryPrefix = updated
         }
 
@@ -248,33 +355,53 @@ public actor Qwen35Engine: InferenceEngine {
         var toolCalls: [InferenceToolCall] = []
         var rejectedToolCallErrors: [String] = []
         var completionInfo: GenerateCompletionInfo?
+        var cancelledDuringStream = false
 
-        for await event in dispatch.stream {
-            switch event {
-            case .chunk(let chunk):
-                answerText += chunk
-                onChunk?(chunk)
-            case .reasoning(let reasoning):
-                reasoningText += reasoning
-                onReasoning?(reasoning)
-            case .toolCall(let call):
-                let callID = call.id ?? "call_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12))"
-                let argumentsJSON = Self.encodeArgumentsJSON(call.function.arguments)
-                toolCalls.append(
-                    InferenceToolCall(
-                        id: callID,
-                        name: call.function.name,
-                        argumentsJSON: argumentsJSON
+        let gpuTask = dispatch.generationTask
+        await withTaskCancellationHandler {
+            for await event in dispatch.stream {
+                if Task.isCancelled {
+                    cancelledDuringStream = true
+                    gpuTask.cancel()
+                    break
+                }
+                switch event {
+                case .chunk(let chunk):
+                    answerText += chunk
+                    onChunk?(chunk)
+                case .reasoning(let reasoning):
+                    reasoningText += reasoning
+                    onReasoning?(reasoning)
+                case .toolCall(let call):
+                    let callID = call.id
+                        ?? "call_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12))"
+                    let argumentsJSON = Self.encodeArgumentsJSON(call.function.arguments)
+                    toolCalls.append(
+                        InferenceToolCall(
+                            id: callID,
+                            name: call.function.name,
+                            argumentsJSON: argumentsJSON
+                        )
                     )
-                )
-            case .rejectedToolCall(let rejection):
-                rejectedToolCallErrors.append(Self.formatRejectedToolCall(rejection))
-            case .info(let info):
-                completionInfo = info
-            case .steering:
-                break
+                case .rejectedToolCall(let rejection):
+                    rejectedToolCallErrors.append(Self.formatRejectedToolCall(rejection))
+                case .info(let info):
+                    completionInfo = info
+                case .steering:
+                    break
+                }
             }
+        } onCancel: {
+            gpuTask.cancel()
         }
+
+        // Always wait for the background GPU task to exit cleanly before releasing the generation gate.
+        if cancelledDuringStream || Task.isCancelled {
+            gpuTask.cancel()
+            await gpuTask.value
+            throw CancellationError()
+        }
+        await gpuTask.value
 
         let memorySnapshot = Memory.snapshot()
         let telemetry = InferenceTelemetry(
@@ -296,45 +423,126 @@ public actor Qwen35Engine: InferenceEngine {
         )
     }
 
-    // MARK: - Model Loading
+    // MARK: - FIFO Generation Gate
+
+    private func acquireGenerationSlot() async throws {
+        try Task.checkCancellation()
+        if !isGenerating {
+            isGenerating = true
+            return
+        }
+
+        let waiterID = UUID()
+        pendingGenerationWaiters.insert(waiterID)
+        defer {
+            pendingGenerationWaiters.remove(waiterID)
+            cancelledGenerationWaiters.remove(waiterID)
+        }
+
+        try await withTaskCancellationHandler {
+            try await self.waitForGenerationSlot(id: waiterID)
+        } onCancel: {
+            Task { [weak self] in
+                await self?.cancelGenerationWaiter(id: waiterID)
+            }
+        }
+    }
+
+    private func waitForGenerationSlot(id waiterID: UUID) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            if cancelledGenerationWaiters.remove(waiterID) != nil || Task.isCancelled {
+                pendingGenerationWaiters.remove(waiterID)
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            if !isGenerating {
+                isGenerating = true
+                pendingGenerationWaiters.remove(waiterID)
+                continuation.resume()
+            } else {
+                generationWaiters.append((id: waiterID, continuation: continuation))
+            }
+        }
+    }
+
+    private func cancelGenerationWaiter(id waiterID: UUID) {
+        if let index = generationWaiters.firstIndex(where: { $0.id == waiterID }) {
+            let waiter = generationWaiters.remove(at: index)
+            pendingGenerationWaiters.remove(waiterID)
+            waiter.continuation.resume(throwing: CancellationError())
+        } else if pendingGenerationWaiters.contains(waiterID) {
+            cancelledGenerationWaiters.insert(waiterID)
+        }
+    }
+
+    private func releaseGenerationSlot() {
+        if !generationWaiters.isEmpty {
+            let next = generationWaiters.removeFirst()
+            pendingGenerationWaiters.remove(next.id)
+            next.continuation.resume()
+            return
+        }
+        isGenerating = false
+    }
+
+    // MARK: - Coalesced Single-Flight Model Loading
 
     private func ensureContainerLoaded() async throws -> ModelContainer {
         if let container {
             return container
         }
-
-        // Enforce hardware-aware MLX allocator cap before allocating weights.
-        Memory.cacheLimit = hardwareProfile.mlxCacheLimitBytes
-        Memory.peakMemory = 0
-
-        let configuration = ModelConfiguration(id: modelID)
-        let progressCallback = onDownloadProgress
-        let progressHandlers = LoadProgressHandlers(
-            download: { progress in
-                progressCallback?(progress.fractionCompleted)
-            }
-        )
-
-        // Prefer LLMModelFactory so text-only tutoring avoids loading vision encoders when supported.
-        let loaded: ModelContainer
-        do {
-            loaded = try await LLMModelFactory.shared.loadContainer(
-                from: #hubDownloader(),
-                using: #huggingFaceTokenizerLoader(),
-                configuration: configuration,
-                progress: progressHandlers
-            )
-        } catch ModelFactoryError.unsupportedModelType, ModelFactoryError.unsupportedProcessorType {
-            loaded = try await loadModelContainer(
-                from: #hubDownloader(),
-                using: #huggingFaceTokenizerLoader(),
-                configuration: configuration,
-                progress: progressHandlers
-            )
+        if let existingTask = loadingTask {
+            return try await existingTask.value
         }
 
-        self.container = loaded
-        return loaded
+        let modelID = self.modelID
+        let cacheLimitBytes = self.hardwareProfile.mlxCacheLimitBytes
+        let progressCallback = self.onDownloadProgress
+
+        let task = Task<ModelContainer, Error> {
+            // Enforce hardware-aware MLX allocator cap before allocating weights.
+            Memory.cacheLimit = cacheLimitBytes
+            Memory.peakMemory = 0
+
+            let configuration = ModelConfiguration(id: modelID)
+            let progressHandlers = LoadProgressHandlers(
+                download: { progress in
+                    progressCallback?(progress.fractionCompleted)
+                }
+            )
+
+            // Prefer LLMModelFactory so text-only tutoring avoids loading vision encoders when supported.
+            do {
+                return try await LLMModelFactory.shared.loadContainer(
+                    from: #hubDownloader(),
+                    using: #huggingFaceTokenizerLoader(),
+                    configuration: configuration,
+                    progress: progressHandlers
+                )
+            } catch ModelFactoryError.unsupportedModelType, ModelFactoryError.unsupportedProcessorType {
+                return try await loadModelContainer(
+                    from: #hubDownloader(),
+                    using: #huggingFaceTokenizerLoader(),
+                    configuration: configuration,
+                    progress: progressHandlers
+                )
+            }
+        }
+
+        self.loadingTask = task
+        do {
+            let loaded = try await task.value
+            self.container = loaded
+            if self.loadingTask == task {
+                self.loadingTask = nil
+            }
+            return loaded
+        } catch {
+            if self.loadingTask == task {
+                self.loadingTask = nil
+            }
+            throw error
+        }
     }
 
     // MARK: - Prefix Cache Resolution & Snapshotting
@@ -359,7 +567,9 @@ public actor Qwen35Engine: InferenceEngine {
         existingInMemoryPrefix: EvaluatedPrefixSnapshot?,
         generateParameters: GenerateParameters
     ) async throws -> PrefixResolution {
-        // 1. Fast path: in-memory immutable prefix hit.
+        let expectedLayerCount = (try? context.model.newCache(parameters: generateParameters).count) ?? 0
+
+        // 1. Fast path: in-memory immutable prefix hit (validated against current model topology).
         if let cached = existingInMemoryPrefix,
            cached.effectiveFingerprint == effectiveFingerprint,
            !cached.prefixTokens.isEmpty,
@@ -367,20 +577,30 @@ public actor Qwen35Engine: InferenceEngine {
            fullTokens.starts(with: cached.prefixTokens)
         {
             let copy = cached.makeWorkingCopy()
-            return PrefixResolution(
-                workingCache: copy.cache,
-                workingState: copy.state,
-                cachedTokenCount: cached.prefixTokens.count,
-                reusedSnapshot: true,
-                inMemoryPrefix: cached
-            )
+            if expectedLayerCount == 0
+                || (try? cachePolicy.validateLoadedPrefixCache(
+                    copy.cache,
+                    expectedLayerCount: expectedLayerCount,
+                    expectedTokenCount: cached.prefixTokens.count
+                )) != nil
+            {
+                return PrefixResolution(
+                    workingCache: copy.cache,
+                    workingState: copy.state,
+                    cachedTokenCount: cached.prefixTokens.count,
+                    reusedSnapshot: true,
+                    inMemoryPrefix: cached
+                )
+            }
         }
 
-        // 2. Warm disk path: validate sidecar metadata and restore `.safetensors` prefix snapshot.
+        // 2. Warm disk path: validate sidecar/embedded metadata AND reloaded topology/offsets.
+        let bitsExpectation = KVBitsExpectation.exact(cachePolicy.attentionKVBits)
         if let loadedFromDisk = try? snapshotStore.loadPromptCache(
             modelID: modelID,
             fingerprintHex: effectiveFingerprint,
-            expectedAttentionKVBits: cachePolicy.attentionKVBits
+            expectedAttentionKVBits: bitsExpectation,
+            expectedKVGroupSize: cachePolicy.kvGroupSize
         ) {
             let candidatePrefixTokens: [Int]
             if let savedTokens = loadedFromDisk.metadata.prefixTokenIDs, !savedTokens.isEmpty {
@@ -393,10 +613,18 @@ public actor Qwen35Engine: InferenceEngine {
                 )
             }
 
-            if !candidatePrefixTokens.isEmpty,
-               candidatePrefixTokens.count == loadedFromDisk.metadata.tokenCount,
-               fullTokens.count > candidatePrefixTokens.count,
-               fullTokens.starts(with: candidatePrefixTokens)
+            let tokensValid = !candidatePrefixTokens.isEmpty
+                && candidatePrefixTokens.count == loadedFromDisk.metadata.tokenCount
+                && fullTokens.count > candidatePrefixTokens.count
+                && fullTokens.starts(with: candidatePrefixTokens)
+
+            if tokensValid,
+               expectedLayerCount > 0,
+               (try? cachePolicy.validateLoadedPrefixCache(
+                   loadedFromDisk.snapshot.cache,
+                   expectedLayerCount: expectedLayerCount,
+                   expectedTokenCount: candidatePrefixTokens.count
+               )) != nil
             {
                 let evaluated = EvaluatedPrefixSnapshot(
                     effectiveFingerprint: effectiveFingerprint,
@@ -471,6 +699,7 @@ public actor Qwen35Engine: InferenceEngine {
             tokenCount: prefixTokens.count,
             createdAt: Date(),
             attentionKVBits: cachePolicy.attentionKVBits,
+            kvGroupSize: cachePolicy.kvGroupSize,
             prefixTokenIDs: prefixTokens
         )
         let persistedSnapshot = PromptCacheSnapshot(
@@ -579,7 +808,6 @@ public actor Qwen35Engine: InferenceEngine {
         for message in request.conversationHistory {
             switch message.role {
             case .system:
-                // Never duplicate the immutable system prefix if history already omitted it.
                 messages.append(.system(message.content))
             case .user:
                 messages.append(.user(message.content))

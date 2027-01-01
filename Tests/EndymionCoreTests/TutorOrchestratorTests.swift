@@ -656,6 +656,309 @@ struct TutorOrchestratorTests {
         #expect(lastRequest.conversationHistory.first?.role == .user)
     }
 
+    @Test("Background bookkeeping uses column-targeted UPDATE and never clobbers concurrent masteryScore or summary edits")
+    func backgroundBookkeepingPreservesConcurrentMasteryAndSummary() async throws {
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+
+        // Seed concept with learner's own-words summary and initial mastery.
+        try store.upsertConcept(
+            ConceptNode(
+                id: "raft-quorum",
+                domain: "distributed-systems",
+                title: "Raft Quorum Intersection",
+                masteryScore: 0.4,
+                calibrationBias: 0.0,
+                currentPhase: "active_check",
+                summaryInOwnWords: "Any two majorities must share at least one node."
+            )
+        )
+
+        let router = ToolRouter(memoryStore: store)
+        let engine = MockInferenceEngine(responses: [
+            InferenceTurnResponse(
+                answerText: "",
+                toolCalls: [
+                    InferenceToolCall(
+                        id: "evt_1",
+                        name: "record_learning_event",
+                        argumentsJSON: #"{"concept_id":"raft-quorum","phase":"active_check","outcome":"correct","learner_confidence":2}"#
+                    )
+                ]
+            ),
+            InferenceTurnResponse(answerText: "Spot on! Ready to formalize the quorum invariant?")
+        ])
+
+        let orchestrator = try TutorOrchestrator(
+            session: TutorSession(topicGoal: "Raft", modelID: "mock/test"),
+            initialConceptID: "raft-quorum",
+            initialPhase: .activeCheck,
+            memoryStore: store,
+            toolRouter: router,
+            engine: engine
+        )
+
+        _ = try await orchestrator.handleUserMessage("Two majorities always overlap.", learnerConfidence: 2)
+
+        // Simulate a concurrent mastery/summary edit arriving right before or during bookkeeping!
+        var concurrentlyEdited = try #require(try store.fetchConcept(id: "raft-quorum"))
+        concurrentlyEdited.masteryScore = 0.92
+        concurrentlyEdited.summaryInOwnWords = "Updated crisp learner recap."
+        try store.upsertConcept(concurrentlyEdited)
+
+        await orchestrator.flushBookkeeping()
+
+        let finalConcept = try #require(try store.fetchConcept(id: "raft-quorum"))
+        // Bookkeeping updated calibrationBias (-0.15 for confidence 2 + correct) and currentPhase...
+        #expect(abs(finalConcept.calibrationBias - (-0.15)) < 0.0001)
+        #expect(finalConcept.currentPhase == "formalize_and_name")
+        // ...WITHOUT clobbering concurrent masteryScore or summaryInOwnWords!
+        #expect(abs(finalConcept.masteryScore - 0.92) < 0.0001)
+        #expect(finalConcept.summaryInOwnWords == "Updated crisp learner recap.")
+    }
+
+    @Test("Unevaluated turn with learnerConfidence does not fabricate FSRS review cards or calibrationBias shifts")
+    func unevaluatedTurnDoesNotFabricateFSRSOrCalibrationBias() async throws {
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let router = ToolRouter(memoryStore: store)
+        let engine = MockInferenceEngine(responses: [
+            // Model replies conversationally WITHOUT calling `record_learning_event`.
+            InferenceTurnResponse(answerText: "Thanks for sharing! Let's check what happens on a page fault?")
+        ])
+
+        let orchestrator = try TutorOrchestrator(
+            session: TutorSession(topicGoal: "Page Tables", modelID: "mock/test"),
+            initialConceptID: "page-tables",
+            initialPhase: .activeCheck,
+            memoryStore: store,
+            toolRouter: router,
+            engine: engine
+        )
+
+        _ = try await orchestrator.handleUserMessage(
+            "I think the MMU walks the page table on a TLB miss.",
+            learnerConfidence: 3
+        )
+        await orchestrator.flushBookkeeping()
+
+        // Must NOT fabricate a ReviewCard or alter calibrationBias when no evaluation event occurred.
+        #expect(try store.fetchReviewCard(forConcept: "page-tables") == nil)
+        let concept = try #require(try store.fetchConcept(id: "page-tables"))
+        #expect(concept.calibrationBias == 0.0)
+    }
+
+    @Test("Mixed turn with valid tool call and rejected tool call executes valid call and forwards rejection feedback")
+    func mixedValidAndRejectedToolCallPreservesRejectionFeedback() async throws {
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let router = ToolRouter(memoryStore: store)
+
+        let engine = MockInferenceEngine { index, request in
+            switch index {
+            case 0:
+                // Mixed turn: 1 valid tool call + 1 parser-rejected tool call in the same response.
+                return InferenceTurnResponse(
+                    answerText: "",
+                    toolCalls: [
+                        InferenceToolCall(
+                            id: "valid_profile",
+                            name: "read_learner_profile",
+                            argumentsJSON: "{}"
+                        )
+                    ],
+                    rejectedToolCallErrors: [
+                        "Rejected tool call 'emit_visual_artifact' (invalid_arguments): missing body"
+                    ]
+                )
+            case 1:
+                // Verify BOTH the `.tool` output for read_learner_profile AND the rejection feedback reached the model!
+                let sawProfileToolResult = request.conversationHistory.contains {
+                    $0.role == .tool && $0.toolName == "read_learner_profile"
+                }
+                let sawRejectionFeedback = request.conversationHistory.contains {
+                    $0.role == .user && $0.content.contains("emit_visual_artifact") && $0.content.contains("rejected")
+                }
+                guard sawProfileToolResult && sawRejectionFeedback else {
+                    return InferenceTurnResponse(answerText: "DROPPED_MIXED_FEEDBACK")
+                }
+                // Model retries the rejected visual artifact cleanly!
+                return InferenceTurnResponse(
+                    answerText: "",
+                    toolCalls: [
+                        InferenceToolCall(
+                            id: "retry_visual",
+                            name: "emit_visual_artifact",
+                            argumentsJSON: #"{"kind":"mermaid","title":"TLB Lookup","body":"flowchart LR\nVA-->TLB-->PA"}"#
+                        )
+                    ]
+                )
+            default:
+                return InferenceTurnResponse(answerText: "Here is the TLB lookup diagram. What happens on a TLB miss?")
+            }
+        }
+
+        let orchestrator = try TutorOrchestrator(
+            session: TutorSession(topicGoal: "TLB", modelID: "mock/test"),
+            initialConceptID: "tlb-caching",
+            memoryStore: store,
+            toolRouter: router,
+            engine: engine
+        )
+
+        let result = try await orchestrator.handleUserMessage("Explain TLB lookups.")
+        #expect(result.answerText.contains("TLB lookup diagram"))
+        #expect(result.visualArtifacts.count == 1)
+        #expect(result.visualArtifacts[0].title == "TLB Lookup")
+        #expect(result.executedToolCalls.count == 2)
+    }
+
+    @Test("Custom non-default profileID routes cleanly end-to-end and failed tool calls stay out of persisted toolCallsJSON")
+    func customProfileIDEndToEndAndFailedCallsExcludedFromGoldExport() async throws {
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+
+        let customProfileID = "learner-ada"
+        try store.saveProfile(
+            LearnerProfile(
+                id: customProfileID,
+                anchorDomains: ["Compilers", "Functional Programming"],
+                pacingMode: .socratic
+            )
+        )
+        // Seed default profile too so we can prove it stays untouched!
+        try store.saveProfile(
+            LearnerProfile(
+                id: LearnerProfile.defaultID,
+                anchorDomains: ["Default Only"],
+                pacingMode: .rapidReview
+            )
+        )
+
+        // Deliberately construct ToolRouter with default profileID to prove TutorOrchestrator threads session.profileID!
+        let router = ToolRouter(memoryStore: store)
+        let engine = MockInferenceEngine(responses: [
+            // Round 1: malformed call (should NOT be persisted into toolCallsJSON!)
+            InferenceTurnResponse(
+                answerText: "",
+                toolCalls: [
+                    InferenceToolCall(
+                        id: "failed_pref",
+                        name: "update_learner_preference",
+                        argumentsJSON: "{malformed"
+                    )
+                ]
+            ),
+            // Round 2: read profile + update preference + record analogy on custom profileID
+            InferenceTurnResponse(
+                answerText: "",
+                toolCalls: [
+                    InferenceToolCall(
+                        id: "read_ada",
+                        name: "read_learner_profile",
+                        argumentsJSON: "{}"
+                    ),
+                    InferenceToolCall(
+                        id: "upd_ada",
+                        name: "update_learner_preference",
+                        argumentsJSON: #"{"field":"pacing_mode","value":"guided","reason":"Ada prefers guided steps"}"#
+                    ),
+                    InferenceToolCall(
+                        id: "rec_ada",
+                        name: "record_learning_event",
+                        argumentsJSON: #"{"concept_id":"ssa-form","phase":"active_check","outcome":"correct","learner_confidence":3,"analogy_that_clicked":"Immutable let-bindings with explicit merge nodes"}"#
+                    )
+                ]
+            ),
+            InferenceTurnResponse(answerText: "Locked in SSA phi-node intuition! Ready for a dominance frontier transfer check?")
+        ])
+
+        let session = TutorSession(
+            profileID: customProfileID,
+            topicGoal: "SSA Form",
+            modelID: "mock/test"
+        )
+        let orchestrator = try TutorOrchestrator(
+            session: session,
+            initialConceptID: "ssa-form",
+            memoryStore: store,
+            toolRouter: router,
+            engine: engine
+        )
+
+        let result = try await orchestrator.handleUserMessage("Walk me through SSA form.", learnerConfidence: 3)
+        await orchestrator.flushBookkeeping()
+
+        // Verify read_learner_profile returned Ada's profile, NOT default!
+        let readOutcome = try #require(result.executedToolCalls.first { $0.call.id == "read_ada" }?.outcome)
+        #expect(readOutcome.payloadJSON.contains("Compilers"))
+        #expect(!readOutcome.payloadJSON.contains("Default Only"))
+
+        // Verify Ada's profile received pacing update AND analogy, while default stayed untouched!
+        let adaProfile = try store.fetchOrCreateProfile(id: customProfileID)
+        #expect(adaProfile.pacingMode == .guided)
+        #expect(adaProfile.effectiveAnalogies.contains { $0.analogy.contains("Immutable let-bindings") })
+
+        let defaultProfile = try store.fetchOrCreateDefaultProfile()
+        #expect(defaultProfile.pacingMode == .rapidReview)
+        #expect(defaultProfile.effectiveAnalogies.isEmpty)
+
+        // Verify failed tool call is preserved in result.executedToolCalls for diagnostics
+        // but EXCLUDED from persisted assistantTurn.toolCallsJSON and Gold JSONL export!
+        #expect(result.executedToolCalls.contains { $0.call.id == "failed_pref" && !$0.outcome.succeeded })
+        let persistedToolJSON = try #require(result.assistantTurn.toolCallsJSON)
+        #expect(!persistedToolJSON.contains("failed_pref"))
+        #expect(persistedToolJSON.contains("read_ada"))
+        #expect(persistedToolJSON.contains("upd_ada"))
+        #expect(persistedToolJSON.contains("rec_ada"))
+
+        try store.markTurnGold(turnID: result.assistantTurn.id)
+        let exported = try store.exportGoldSessionsJSONL()
+        #expect(!exported.contains("failed_pref"))
+        #expect(exported.contains("rec_ada"))
+    }
+
+    @Test("Concurrent handleUserMessage calls serialize FIFO without interleaving conversationHistory")
+    func concurrentUserMessagesSerializeFIFO() async throws {
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let router = ToolRouter(memoryStore: store)
+
+        let engine = MockInferenceEngine { index, _ in
+            if index == 0 {
+                // Force an actor suspension point so a second concurrent call arrives mid-turn!
+                try await Task.sleep(for: .milliseconds(40))
+                return InferenceTurnResponse(answerText: "Reply 1?")
+            }
+            return InferenceTurnResponse(answerText: "Reply 2?")
+        }
+
+        let orchestrator = try TutorOrchestrator(
+            session: TutorSession(topicGoal: "Serialization", modelID: "mock/test"),
+            initialConceptID: "actor-reentrancy",
+            memoryStore: store,
+            toolRouter: router,
+            engine: engine
+        )
+
+        async let turn1 = orchestrator.handleUserMessage("First prompt")
+        // Yield briefly so turn1 enters the turn slot before turn2 queues behind it.
+        try await Task.sleep(for: .milliseconds(5))
+        async let turn2 = orchestrator.handleUserMessage("Second prompt")
+
+        let (r1, r2) = try await (turn1, turn2)
+        #expect(r1.answerText == "Reply 1?")
+        #expect(r2.answerText == "Reply 2?")
+
+        let requests = await engine.recordedRequests()
+        #expect(requests.count == 2)
+        // Turn 2 must observe Turn 1's complete [user, assistant] pair in conversationHistory!
+        #expect(requests[0].conversationHistory.isEmpty)
+        #expect(requests[1].conversationHistory.map(\.role) == [.user, .assistant])
+        #expect(requests[1].conversationHistory[0].content == "First prompt")
+        #expect(requests[1].conversationHistory[1].content == "Reply 1?")
+    }
+
     private func waitUntil(
         timeoutMilliseconds: Int,
         condition: () async -> Bool

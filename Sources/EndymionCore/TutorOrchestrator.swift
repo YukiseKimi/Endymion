@@ -195,6 +195,12 @@ public actor TutorOrchestrator {
     private var lastBookkeepingTask: Task<Void, Never>?
     private var compactionCount: Int = 0
 
+    // FIFO serialization gate preventing overlapping user turns from interleaving state/history.
+    private var isHandlingTurn: Bool = false
+    private var turnWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+    private var pendingTurnWaiters: Set<UUID> = []
+    private var cancelledTurnWaiters: Set<UUID> = []
+
     public init(
         session: TutorSession,
         initialConceptID: String,
@@ -207,7 +213,7 @@ public actor TutorOrchestrator {
         now: Date = Date()
     ) throws {
         // Guarantee profile and session rows exist before any turn FK write occurs.
-        _ = try memoryStore.fetchOrCreateDefaultProfile(now: now)
+        _ = try memoryStore.fetchOrCreateProfile(id: session.profileID, now: now)
         try memoryStore.createSession(session)
 
         let resolvedState: PedagogicalState
@@ -277,11 +283,15 @@ public actor TutorOrchestrator {
         onChunk: (@Sendable (String) -> Void)? = nil,
         onReasoning: (@Sendable (String) -> Void)? = nil
     ) async throws -> TutorTurnResult {
+        try await acquireTurnSlot()
+        defer { releaseTurnSlot() }
+        try Task.checkCancellation()
+
         let clampedConfidence = learnerConfidence.map { min(max($0, 1), 3) }
         let turnStartState = pedagogicalState
 
-        // 1. Fetch live learner memory context.
-        let profile = try memoryStore.fetchOrCreateDefaultProfile(now: now)
+        // 1. Fetch live learner memory context for this session's profileID.
+        let profile = try memoryStore.fetchOrCreateProfile(id: session.profileID, now: now)
         let preferences = profile.cognitivePreferences
         let dueCards = try memoryStore.dueReviewCards(asOf: now, limit: 5)
         let activeConcept = try ensureConceptExists(
@@ -414,6 +424,7 @@ public actor TutorOrchestrator {
                         includeOnlineTools: configuration.allowOnlineDocs,
                         artifactCollector: artifactCollector,
                         fallbackLearnerConfidence: clampedConfidence,
+                        profileID: session.profileID,
                         now: now
                     )
                     executedToolCalls.append(ExecutedToolCall(call: call, outcome: outcome))
@@ -430,10 +441,21 @@ public actor TutorOrchestrator {
                     )
                 }
 
-                if roundHadRetryableFailure && !roundHadSuccess {
+                // Preserve partial rejected tool calls on mixed turns so none are silently dropped.
+                if !response.rejectedToolCallErrors.isEmpty {
+                    let rejectionFeedback = "Additional tool call(s) in your last response were rejected and NOT executed: \(response.rejectedToolCallErrors.joined(separator: "; ")). If needed, retry with valid JSON matching the declared schema."
+                    workingHistory.append(.user(rejectionFeedback))
+                    retriesUsed += 1
+                    if retriesUsed > configuration.maxToolRetries && !roundHadSuccess {
+                        finalAnswerText = response.answerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? "I hit repeated tool call rejections and stopped retrying so we can continue cleanly."
+                            : response.answerText
+                        break
+                    }
+                } else if roundHadRetryableFailure && !roundHadSuccess {
                     retriesUsed += 1
                     if retriesUsed > configuration.maxToolRetries {
-                        finalAnswerText = response.answerText.isEmpty
+                        finalAnswerText = response.answerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             ? "I hit repeated tool argument validation errors and stopped retrying so we can continue cleanly."
                             : response.answerText
                         break
@@ -527,7 +549,6 @@ public actor TutorOrchestrator {
 
         enqueueBookkeeping(
             conceptID: transition.nextState.conceptID,
-            turnStartState: turnStartState,
             nextState: transition.nextState,
             recordedEvents: recordedLearningEvents,
             learnerConfidence: clampedConfidence,
@@ -590,6 +611,68 @@ public actor TutorOrchestrator {
         compactionCount += 1
 
         await engine.handleMemoryPressure(level)
+    }
+
+    // MARK: - FIFO Turn Serialization Gate
+
+    private func acquireTurnSlot() async throws {
+        try Task.checkCancellation()
+        if !isHandlingTurn {
+            isHandlingTurn = true
+            return
+        }
+
+        let waiterID = UUID()
+        pendingTurnWaiters.insert(waiterID)
+        defer {
+            pendingTurnWaiters.remove(waiterID)
+            cancelledTurnWaiters.remove(waiterID)
+        }
+
+        try await withTaskCancellationHandler {
+            try await self.waitForTurnSlot(id: waiterID)
+        } onCancel: {
+            Task { [weak self] in
+                await self?.cancelTurnWaiter(id: waiterID)
+            }
+        }
+    }
+
+    private func waitForTurnSlot(id waiterID: UUID) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            if cancelledTurnWaiters.remove(waiterID) != nil || Task.isCancelled {
+                pendingTurnWaiters.remove(waiterID)
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            if !isHandlingTurn {
+                isHandlingTurn = true
+                pendingTurnWaiters.remove(waiterID)
+                continuation.resume()
+            } else {
+                turnWaiters.append((id: waiterID, continuation: continuation))
+            }
+        }
+    }
+
+    private func cancelTurnWaiter(id waiterID: UUID) {
+        if let index = turnWaiters.firstIndex(where: { $0.id == waiterID }) {
+            let waiter = turnWaiters.remove(at: index)
+            pendingTurnWaiters.remove(waiterID)
+            waiter.continuation.resume(throwing: CancellationError())
+        } else if pendingTurnWaiters.contains(waiterID) {
+            cancelledTurnWaiters.insert(waiterID)
+        }
+    }
+
+    private func releaseTurnSlot() {
+        if !turnWaiters.isEmpty {
+            let next = turnWaiters.removeFirst()
+            pendingTurnWaiters.remove(next.id)
+            next.continuation.resume()
+            return
+        }
+        isHandlingTurn = false
     }
 
     // MARK: - Pedagogical State Transitions
@@ -746,7 +829,6 @@ public actor TutorOrchestrator {
 
     private func enqueueBookkeeping(
         conceptID: String,
-        turnStartState: PedagogicalState,
         nextState: PedagogicalState,
         recordedEvents: [RecordedLearningEvent],
         learnerConfidence: Int?,
@@ -754,44 +836,45 @@ public actor TutorOrchestrator {
     ) {
         let store = self.memoryStore
         let previousTask = self.lastBookkeepingTask
+        let lastRecordedEvent = recordedEvents.last
+        let nextPhaseStorageValue = nextState.phase.storageRawValue
+        let nextConsecutiveErrors = nextState.consecutiveErrors
 
-        let task = Task<Void, Never> {
-            // Preserve chronological SQLite write ordering across rapid consecutive turns.
+        // Detached utility task keeps SQLite I/O off the orchestrator's actor executor
+        // while chaining on `previousTask` preserves strict chronological write ordering.
+        let task = Task.detached(priority: .utility) { () -> Void in
             if let previousTask {
                 await previousTask.value
             }
 
             do {
-                var concept = try store.fetchConcept(id: conceptID) ?? ConceptNode(
-                    id: conceptID,
-                    domain: "general",
-                    title: Self.humanizedConceptTitle(from: conceptID),
-                    currentPhase: nextState.phase.storageRawValue,
-                    lastSeenAt: timestamp
-                )
-
-                if let lastEvent = recordedEvents.last {
+                if let lastEvent = lastRecordedEvent {
+                    let existing = try store.fetchConcept(id: conceptID)
                     let effectiveConfidence = lastEvent.learnerConfidence ?? learnerConfidence
                     let isCorrect = lastEvent.outcome == .correct
                     let misconceptionDetected = lastEvent.outcome == .misconception
                         || lastEvent.misconception != nil
 
                     let analysis = BookkeepingAnalyzer.analyze(
-                        conceptID: concept.id,
+                        conceptID: conceptID,
                         phase: lastEvent.phase.pedagogicalPhase,
                         correct: isCorrect,
                         confidence: effectiveConfidence,
-                        previousCalibrationBias: concept.calibrationBias,
-                        consecutiveErrors: nextState.consecutiveErrors,
+                        previousCalibrationBias: existing?.calibrationBias ?? 0.0,
+                        consecutiveErrors: nextConsecutiveErrors,
                         misconceptionDetected: misconceptionDetected
                     )
 
-                    concept.calibrationBias = analysis.updatedCalibrationBias
-                    concept.currentPhase = nextState.phase.storageRawValue
-                    concept.lastSeenAt = timestamp
-                    try store.upsertConcept(concept)
+                    // Column-targeted UPDATE so background bookkeeping NEVER overwrites
+                    // concurrent `mastery_score` or `summary_in_own_words` updates.
+                    try store.updateConceptBookkeeping(
+                        conceptID: conceptID,
+                        calibrationBias: analysis.updatedCalibrationBias,
+                        currentPhase: nextPhaseStorageValue,
+                        lastSeenAt: timestamp
+                    )
 
-                    // Only schedule FSRS here if `record_learning_event` skipped it, preventing double reps.
+                    // Only schedule FSRS here if `record_learning_event` skipped it.
                     if !lastEvent.fsrsUpdated && lastEvent.outcome != .skipped {
                         let isHighConfidenceRepair: Bool
                         if case .highConfidenceRepair = analysis.hypercorrectionAction {
@@ -800,44 +883,21 @@ public actor TutorOrchestrator {
                             isHighConfidenceRepair = false
                         }
                         try store.recordReview(
-                            conceptID: concept.id,
+                            conceptID: conceptID,
                             rating: analysis.recommendedFSRSRating.fsrsRating,
                             now: timestamp,
                             highConfidenceError: isHighConfidenceRepair
                         )
                     }
                 } else {
-                    if let confidence = learnerConfidence,
-                       Self.isEvaluativePhase(turnStartState.phase)
-                    {
-                        let analysis = BookkeepingAnalyzer.analyze(
-                            conceptID: concept.id,
-                            phase: turnStartState.phase,
-                            correct: nextState.consecutiveErrors == 0,
-                            confidence: confidence,
-                            previousCalibrationBias: concept.calibrationBias,
-                            consecutiveErrors: nextState.consecutiveErrors,
-                            misconceptionDetected: nextState.phase == .repairMisconception
-                        )
-                        concept.calibrationBias = analysis.updatedCalibrationBias
-
-                        let isHighConfidenceRepair: Bool
-                        if case .highConfidenceRepair = analysis.hypercorrectionAction {
-                            isHighConfidenceRepair = true
-                        } else {
-                            isHighConfidenceRepair = false
-                        }
-                        try store.recordReview(
-                            conceptID: concept.id,
-                            rating: analysis.recommendedFSRSRating.fsrsRating,
-                            now: timestamp,
-                            highConfidenceError: isHighConfidenceRepair
-                        )
-                    }
-
-                    concept.currentPhase = nextState.phase.storageRawValue
-                    concept.lastSeenAt = timestamp
-                    try store.upsertConcept(concept)
+                    // Unevaluated turn (no explicit `record_learning_event`): NEVER fabricate
+                    // correctness, FSRS reviews, or calibration bias shifts — update phase/timestamp only.
+                    try store.updateConceptBookkeeping(
+                        conceptID: conceptID,
+                        calibrationBias: nil,
+                        currentPhase: nextPhaseStorageValue,
+                        lastSeenAt: timestamp
+                    )
                 }
             } catch {
                 // Bookkeeping is strictly best-effort and non-blocking; never crash caller turns.
@@ -870,15 +930,6 @@ public actor TutorOrchestrator {
         return created
     }
 
-    private static func isEvaluativePhase(_ phase: PedagogicalPhase) -> Bool {
-        switch phase {
-        case .warmUpReview, .activeCheck, .hintLadder, .repairMisconception, .transferChallenge:
-            return true
-        case .diagnosePrior, .intuitionAndAnchor, .concreteTrace, .formalizeAndName, .consolidate:
-            return false
-        }
-    }
-
     private static func humanizedConceptTitle(from conceptID: String) -> String {
         let parts = conceptID
             .replacingOccurrences(of: "_", with: " ")
@@ -888,9 +939,13 @@ public actor TutorOrchestrator {
         return parts.isEmpty ? conceptID : parts.joined(separator: " ")
     }
 
+    /// Persists only succeeded tool calls in OpenAI/Qwen chat-JSONL `tool_calls` format
+    /// so failed/malformed attempts never pollute Gold LoRA exports (they remain on
+    /// `TutorTurnResult.executedToolCalls` for diagnostics).
     private static func encodeExecutedToolCalls(_ calls: [ExecutedToolCall]) -> String? {
-        guard !calls.isEmpty else { return nil }
-        let entries = calls.map { executed in
+        let succeededCalls = calls.filter(\.outcome.succeeded)
+        guard !succeededCalls.isEmpty else { return nil }
+        let entries = succeededCalls.map { executed in
             PersistedToolCallEntry(
                 id: executed.call.id,
                 type: "function",

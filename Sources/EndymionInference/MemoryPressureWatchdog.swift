@@ -29,12 +29,28 @@ public final class MemoryPressureWatchdog: Sendable {
         var source: (any DispatchSourceMemoryPressure)?
         var currentLevel: MemoryPressureLevel = .normal
         var observers: [(id: UUID, handler: @Sendable (MemoryPressureLevel) -> Void)] = []
+        var lastCacheClearInstant: ContinuousClock.Instant?
     }
 
     private let queue: DispatchQueue
     private let cacheClearer: (@Sendable () -> Void)?
     private let onPressure: (@Sendable (MemoryPressureLevel) -> Void)?
     private let state = Mutex(State())
+
+    /// Whether this watchdog has a configured buffer-cache clearer (e.g., ``mlxCacheClearer``).
+    public var hasCacheClearer: Bool {
+        cacheClearer != nil
+    }
+
+    /// Returns `true` if this watchdog invoked its `cacheClearer` within `window`, allowing
+    /// downstream subscribers (such as ``Qwen35Engine``) to avoid redundant `Memory.clearCache()`
+    /// storms when sharing one watchdog across engine and orchestrator.
+    public func didClearCacheRecently(within window: Duration = .milliseconds(100)) -> Bool {
+        state.withLock { state in
+            guard let last = state.lastCacheClearInstant else { return false }
+            return last.duration(to: .now) <= window
+        }
+    }
 
     /// Creates a memory-pressure watchdog.
     ///
@@ -71,12 +87,12 @@ public final class MemoryPressureWatchdog: Sendable {
         state.withLock { $0.source != nil }
     }
 
-    /// Starts observing OS memory-pressure warnings and critical alerts (idempotent).
+    /// Starts observing OS memory-pressure normal/warning/critical transitions (idempotent).
     public func start() {
-        let createdSource: (any DispatchSourceMemoryPressure)? = state.withLock { state in
-            guard state.source == nil else { return nil }
+        state.withLock { state in
+            guard state.source == nil else { return }
             let source = DispatchSource.makeMemoryPressureSource(
-                eventMask: [.warning, .critical],
+                eventMask: [.normal, .warning, .critical],
                 queue: queue
             )
             source.setEventHandler { [weak self, weak source] in
@@ -92,10 +108,11 @@ public final class MemoryPressureWatchdog: Sendable {
                 }
                 self.dispatchPressure(level)
             }
+            // Resume inside the lock before storing so a concurrent `stop()` can never
+            // cancel an unresumed DispatchSource (which traps on Darwin).
+            source.resume()
             state.source = source
-            return source
         }
-        createdSource?.resume()
     }
 
     /// Stops observing OS memory-pressure events and releases the `DispatchSource` (idempotent).
@@ -151,7 +168,10 @@ public final class MemoryPressureWatchdog: Sendable {
             return
         }
 
-        cacheClearer?()
+        if let cacheClearer {
+            cacheClearer()
+            state.withLock { $0.lastCacheClearInstant = .now }
+        }
         onPressure?(level)
         for observer in observers {
             observer(level)

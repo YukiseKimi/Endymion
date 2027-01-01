@@ -40,6 +40,17 @@ private enum CLIParseError: LocalizedError {
     }
 }
 
+private enum ToolSmokeValidationError: LocalizedError {
+    case failedGates([String])
+
+    var errorDescription: String? {
+        switch self {
+        case .failedGates(let failures):
+            return "tool-smoke verification failed:\n" + failures.map { "  - \($0)" }.joined(separator: "\n")
+        }
+    }
+}
+
 private final class ProgressReporter: @unchecked Sendable {
     private let lock = NSLock()
     private var lastReportedPercent = -1
@@ -376,9 +387,17 @@ struct EndymionCLIMain {
         await orchestrator.flushBookkeeping()
 
         // Verify warm `.safetensors` prefix-snapshot reuse on a brand-new session with an empty in-RAM cache!
+        // Use a profile matching Session 1's exact initial LearnerProfile so any analogy logged in Turn 3
+        // cannot alter Session 2's StaticPrefix fingerprint and cause a spurious cache miss.
         print("\n--- Session 2 (Fresh Session Disk Prefix-Snapshot Reuse Check) ---")
         await engine.clearInMemoryPrefixCache()
+        let warmCheckProfileID = "tool-smoke-warm-check"
+        var warmCheckProfile = learnerProfile
+        warmCheckProfile.id = warmCheckProfileID
+        try memoryStore.saveProfile(warmCheckProfile)
+
         let session2 = TutorSession(
+            profileID: warmCheckProfileID,
             topicGoal: "CPU Cache False Sharing (Warm Reload Check)",
             modelID: options.modelID
         )
@@ -406,18 +425,46 @@ struct EndymionCLIMain {
         let updatedConcept = try memoryStore.fetchConcept(id: "cpu-cache-false-sharing")
         let persistedSnapshots = try snapshotStore.listSnapshots()
         let peakMiB = Double(peakMemoryBytes) / Double(1 << 20)
+        let succeededTools = allExecutedTools.filter(\.outcome.succeeded)
+        let hasPassingCodeVerification = succeededTools.contains { executed in
+            guard executed.call.name == EndymionToolName.verifyCodeSnippet.rawValue,
+                  let data = executed.outcome.payloadJSON.data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else {
+                return false
+            }
+            return (json["succeeded"] as? Bool) == true
+        }
 
         print("""
 
         === Endymion Tool-Smoke Summary ===
         Model:                   \(options.modelID)
-        Total Tool Calls:        \(allExecutedTools.count) (\(allExecutedTools.filter(\.outcome.succeeded).count) succeeded)
+        Total Tool Calls:        \(allExecutedTools.count) (\(succeededTools.count) succeeded)
         Tools Invoked:           \(allExecutedTools.map(\.call.name).joined(separator: ", "))
+        Verified Code Snippet:   \(hasPassingCodeVerification ? "PASS" : "MISSING/FAIL")
         Session 1 Saved Turns:   \(persistedTurns.count)
         Concept Phase / Bias:    \(updatedConcept?.currentPhase ?? "n/a") / \(String(format: "%.3f", updatedConcept?.calibrationBias ?? 0.0))
         Disk Prefix Snapshots:   \(persistedSnapshots.count)
         Fresh Session Cache Hit: \(warmResult.telemetry.prefixSnapshotReused ? "HIT (\(warmResult.telemetry.cachedPromptTokens) cached prompt tokens)" : "MISS")
         Peak Metal Memory:       \(String(format: "%.1f MiB", peakMiB))
         """)
+
+        var gateFailures: [String] = []
+        if succeededTools.isEmpty {
+            gateFailures.append("No valid tool calls succeeded during Turns 1–3.")
+        }
+        if !hasPassingCodeVerification {
+            gateFailures.append("No passing `verify_code_snippet` execution occurred during Turns 1–3.")
+        }
+        if persistedSnapshots.isEmpty {
+            gateFailures.append("No `.safetensors` prefix snapshot was persisted to '\(cacheDir.path)'.")
+        }
+        if !warmResult.telemetry.prefixSnapshotReused {
+            gateFailures.append("Fresh Session 2 did not reuse the persisted `.safetensors` prefix snapshot.")
+        }
+        if !gateFailures.isEmpty {
+            throw ToolSmokeValidationError.failedGates(gateFailures)
+        }
     }
 }

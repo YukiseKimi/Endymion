@@ -161,4 +161,45 @@ struct ToolRouterTests {
         #expect(wrongVersionOutcome.succeeded == true)
         #expect(wrongVersionOutcome.payloadJSON.contains(#""result_count":0"#))
     }
+
+    @Test("StudySourceSearching version filter matches on semantic token boundaries and avoids substring false positives")
+    func versionBoundaryMatchingRejectsFalseSubstrings() async throws {
+        // Direct boundary unit checks
+        #expect(FTSStudySourceSearcher.matchesToolVersion(documentVersion: "6.2", requestedVersion: "6.2") == true)
+        #expect(FTSStudySourceSearcher.matchesToolVersion(documentVersion: "6.2.1", requestedVersion: "6.2") == true)
+        #expect(FTSStudySourceSearcher.matchesToolVersion(documentVersion: "v6.2.3", requestedVersion: "6.2") == true)
+        #expect(FTSStudySourceSearcher.matchesToolVersion(documentVersion: "swift-6.2", requestedVersion: "6.2") == true)
+        #expect(FTSStudySourceSearcher.matchesToolVersion(documentVersion: "16.0", requestedVersion: "1") == false)
+        #expect(FTSStudySourceSearcher.matchesToolVersion(documentVersion: "6.20", requestedVersion: "6.2") == false)
+        #expect(FTSStudySourceSearcher.matchesToolVersion(documentVersion: "16.2", requestedVersion: "6.2") == false)
+
+        // End-to-end FTS search check: requesting version "1" must NOT return a "16.0" document.
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let doc16 = StudyDocument(
+            id: "xcode-16",
+            title: "Xcode 16 Release Notes",
+            fileHash: "hash16",
+            toolVersion: "16.0"
+        )
+        try store.saveStudyDocument(
+            doc16,
+            chunks: [
+                DocumentChunk(
+                    id: "xcode-16#0",
+                    documentID: doc16.id,
+                    headingPath: "Build System",
+                    content: "Swift Testing ships built into Xcode 16 toolchains."
+                )
+            ]
+        )
+
+        let searcher = FTSStudySourceSearcher(memoryStore: store)
+        let falseMatch = try await searcher.search(query: "Swift Testing", domain: nil, toolVersion: "1", topK: 5)
+        #expect(falseMatch.isEmpty)
+
+        let validMatch = try await searcher.search(query: "Swift Testing", domain: nil, toolVersion: "16", topK: 5)
+        #expect(validMatch.count == 1)
+        #expect(validMatch[0].toolVersion == "16.0")
+    }
 }

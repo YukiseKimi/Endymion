@@ -109,8 +109,8 @@ public struct FTSStudySourceSearcher: StudySourceSearching, Sendable {
             }
 
             if let normalizedVersion, !normalizedVersion.isEmpty {
-                guard let docVersion = document?.toolVersion?.lowercased(),
-                      docVersion.contains(normalizedVersion) || normalizedVersion.contains(docVersion)
+                guard let docVersion = document?.toolVersion,
+                      Self.matchesToolVersion(documentVersion: docVersion, requestedVersion: normalizedVersion)
                 else {
                     continue
                 }
@@ -173,6 +173,55 @@ public struct FTSStudySourceSearcher: StudySourceSearching, Sendable {
         )
         try memoryStore.saveStudyDocument(document, chunks: chunks)
         return documentID
+    }
+
+    // MARK: - Version Boundary Matching
+
+    /// Matches version strings on semantic/token boundaries so `"6.2"` matches `"6.2"`, `"6.2.1"`,
+    /// and `"swift-6.2"`, while `"1"` never falsely matches `"16.0"` and `"6.2"` never matches `"6.20"`.
+    public static func matchesToolVersion(
+        documentVersion: String,
+        requestedVersion: String
+    ) -> Bool {
+        let doc = normalizeVersionString(documentVersion)
+        let req = normalizeVersionString(requestedVersion)
+        guard !doc.isEmpty, !req.isEmpty else { return false }
+
+        if versionTokenMatches(candidate: doc, requested: req) {
+            return true
+        }
+
+        let docTokens = splitVersionTokens(doc)
+        let reqTokens = splitVersionTokens(req)
+
+        if reqTokens.count == 1, let singleReq = reqTokens.first {
+            return docTokens.contains { versionTokenMatches(candidate: $0, requested: singleReq) }
+        }
+        return false
+    }
+
+    private static func normalizeVersionString(_ raw: String) -> String {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if value.hasPrefix("v"),
+           value.count > 1,
+           value[value.index(after: value.startIndex)].isNumber
+        {
+            value.removeFirst()
+        }
+        return value
+    }
+
+    private static func splitVersionTokens(_ normalized: String) -> [String] {
+        normalized
+            .split { $0.isWhitespace || $0 == "-" || $0 == "_" || $0 == "/" }
+            .map { normalizeVersionString(String($0)) }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func versionTokenMatches(candidate: String, requested: String) -> Bool {
+        candidate == requested
+            || candidate.hasPrefix(requested + ".")
+            || candidate.hasPrefix(requested + "-")
     }
 
     // MARK: - Code-Fence-Aware Chunking Helper

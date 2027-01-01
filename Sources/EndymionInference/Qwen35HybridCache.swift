@@ -41,6 +41,15 @@ public enum AttentionKVQuantization: Sendable, Equatable, Hashable, Codable {
 public enum HybridCacheError: Error, LocalizedError, Sendable, Equatable {
     case recurrentStateQuantized(layerIndex: Int)
     case unsupportedAttentionBitWidth(Int)
+    case attentionQuantizationMismatch(
+        layerIndex: Int,
+        expectedBits: Int?,
+        expectedGroupSize: Int?,
+        actualBits: Int?,
+        actualGroupSize: Int?
+    )
+    case layerCountMismatch(expected: Int, actual: Int)
+    case attentionOffsetMismatch(layerIndex: Int, expected: Int, actual: Int)
 
     public var errorDescription: String? {
         switch self {
@@ -48,6 +57,12 @@ public enum HybridCacheError: Error, LocalizedError, Sendable, Equatable {
             return "Hybrid cache invariant violated: recurrent Gated DeltaNet layer \(layerIndex) must never be quantized."
         case .unsupportedAttentionBitWidth(let bits):
             return "Unsupported full-attention KV quantization bit width: \(bits)."
+        case .attentionQuantizationMismatch(let layerIndex, let expectedBits, let expectedGroupSize, let actualBits, let actualGroupSize):
+            return "Attention layer \(layerIndex) quantization mismatch: expected bits=\(String(describing: expectedBits)) groupSize=\(String(describing: expectedGroupSize)), found bits=\(String(describing: actualBits)) groupSize=\(String(describing: actualGroupSize))."
+        case .layerCountMismatch(let expected, let actual):
+            return "Loaded cache layer count mismatch: expected \(expected), found \(actual)."
+        case .attentionOffsetMismatch(let layerIndex, let expected, let actual):
+            return "Attention layer \(layerIndex) token offset mismatch: expected \(expected), found \(actual)."
         }
     }
 }
@@ -145,6 +160,16 @@ public struct HybridCachePolicy: Sendable, Equatable, Codable {
         attentionKVQuantization.compressionStart
     }
 
+    /// Stable canonical tag capturing attention KV quantization precision, group size, and start step.
+    public var quantizationTag: String {
+        switch attentionKVQuantization {
+        case .fullPrecision:
+            return "fp16"
+        case .affine(let bits, let groupSize, let compressionStart):
+            return "affine-\(bits)b-g\(groupSize)-s\(compressionStart)"
+        }
+    }
+
     /// Builds the `mlx-swift-lm` ``KVCacheConfiguration`` that quantizes ONLY full-attention
     /// `KVCacheSimple` layers while leaving `MambaCache` / `ArraysCache` recurrent states untouched.
     public func makeKVCacheConfiguration() throws -> KVCacheConfiguration {
@@ -195,10 +220,12 @@ public struct HybridCachePolicy: Sendable, Equatable, Codable {
     }
 
     /// Audits a cache array to verify that every recurrent (`MambaCache` / `ArraysCache`) layer
-    /// remains strictly unquantized while full-attention layers follow `attentionKVQuantization`.
+    /// remains strictly unquantized while full-attention layers strictly match `attentionKVQuantization`
+    /// (including `QuantizedKVCache.bits` and `QuantizedKVCache.groupSize`).
     public func auditTopology(cache: [any KVCache]) throws -> HybridCacheTopologyAudit {
         let configuration = try makeKVCacheConfiguration()
         let report = kvCacheRuntimeReport(cache: cache, configuration: configuration)
+        let leafCaches = Self.flattenLeaves(cache)
 
         var recurrentCount = 0
         var attentionCount = 0
@@ -206,17 +233,44 @@ public struct HybridCachePolicy: Sendable, Equatable, Codable {
         var allRecurrentUnquantized = true
 
         for (index, layer) in report.layers.enumerated() {
+            let concreteLeaf: (any KVCache)? = index < leafCaches.count ? leafCaches[index] : nil
+
             if layer.kind == .stateSpace {
                 recurrentCount += 1
                 let isUnquantized = layer.state == .notApplicable
                     && layer.resolvedStrategy == nil
                     && layer.reason == .nonAttentionState
+                    && !(concreteLeaf is QuantizedKVCache)
                 if !isUnquantized {
                     allRecurrentUnquantized = false
                     throw HybridCacheError.recurrentStateQuantized(layerIndex: index)
                 }
             } else if layer.kind.isAttention {
                 attentionCount += 1
+                if let quantized = concreteLeaf as? QuantizedKVCache {
+                    switch attentionKVQuantization {
+                    case .fullPrecision:
+                        throw HybridCacheError.attentionQuantizationMismatch(
+                            layerIndex: index,
+                            expectedBits: nil,
+                            expectedGroupSize: nil,
+                            actualBits: quantized.bits,
+                            actualGroupSize: quantized.groupSize
+                        )
+                    case .affine(let expectedBits, let expectedGroupSize, _):
+                        guard quantized.bits == expectedBits,
+                              quantized.groupSize == expectedGroupSize
+                        else {
+                            throw HybridCacheError.attentionQuantizationMismatch(
+                                layerIndex: index,
+                                expectedBits: expectedBits,
+                                expectedGroupSize: expectedGroupSize,
+                                actualBits: quantized.bits,
+                                actualGroupSize: quantized.groupSize
+                            )
+                        }
+                    }
+                }
                 let isAffineTarget = configuration.strategy.identifier == .affine
                     && (layer.state == .active || layer.state == .pending)
                 if isAffineTarget {
@@ -232,6 +286,53 @@ public struct HybridCachePolicy: Sendable, Equatable, Codable {
             activeOrPendingQuantizedAttentionLayers: quantizedOrPendingAttentionCount,
             allRecurrentLayersFullPrecision: allRecurrentUnquantized
         )
+    }
+
+    /// Validates a reloaded prefix cache snapshot against the model's expected layer count,
+    /// asymmetric quantization policy (`bits`, `groupSize`, FP16 recurrent states), and
+    /// full-attention token offset before handing it to generation.
+    @discardableResult
+    public func validateLoadedPrefixCache(
+        _ cache: [any KVCache],
+        expectedLayerCount: Int,
+        expectedTokenCount: Int
+    ) throws -> HybridCacheTopologyAudit {
+        guard cache.count == expectedLayerCount else {
+            throw HybridCacheError.layerCountMismatch(
+                expected: expectedLayerCount,
+                actual: cache.count
+            )
+        }
+        let audit = try auditTopology(cache: cache)
+        let leafCaches = Self.flattenLeaves(cache)
+        for (index, leaf) in leafCaches.enumerated() {
+            if leaf is MambaCache || leaf is ArraysCache {
+                continue
+            }
+            guard leaf.offset == expectedTokenCount else {
+                throw HybridCacheError.attentionOffsetMismatch(
+                    layerIndex: index,
+                    expected: expectedTokenCount,
+                    actual: leaf.offset
+                )
+            }
+        }
+        return audit
+    }
+
+    private static func flattenLeaves(_ cache: [any KVCache]) -> [any KVCache] {
+        var result: [any KVCache] = []
+        for entry in cache {
+            if let list = entry as? CacheList {
+                list.mapChildren { child in
+                    result.append(child)
+                    return child
+                }
+            } else {
+                result.append(entry)
+            }
+        }
+        return result
     }
 
     /// Applies asymmetric quantization strictly to eligible full-attention layers in `cache`
@@ -287,6 +388,15 @@ public enum PrefixTokenBoundary {
 
 // MARK: - Immutable Static Prefix Snapshot Store (.safetensors + sidecar JSON)
 
+/// Explicit attention-KV quantization expectation when validating persisted prefix snapshots.
+///
+/// Distinguishes "don't check KV bits" (`.any`) from "must be full-precision FP16" (`.exact(nil)`)
+/// and "must be N-bit affine quantized" (`.exact(4)` / `.exact(8)`).
+public enum KVBitsExpectation: Sendable, Equatable, Hashable {
+    case any
+    case exact(Int?)
+}
+
 /// Sidecar metadata validating that a persisted `.safetensors` prefix cache matches
 /// the exact model, immutable static prefix fingerprint, and attention KV precision.
 public struct PrefixSnapshotMetadata: Sendable, Codable, Equatable {
@@ -295,6 +405,7 @@ public struct PrefixSnapshotMetadata: Sendable, Codable, Equatable {
     public let tokenCount: Int
     public let createdAt: Date
     public let attentionKVBits: Int?
+    public let kvGroupSize: Int?
     public let prefixTokenIDs: [Int]?
 
     public init(
@@ -303,6 +414,7 @@ public struct PrefixSnapshotMetadata: Sendable, Codable, Equatable {
         tokenCount: Int,
         createdAt: Date = Date(),
         attentionKVBits: Int? = nil,
+        kvGroupSize: Int? = nil,
         prefixTokenIDs: [Int]? = nil
     ) {
         self.modelID = modelID
@@ -310,6 +422,7 @@ public struct PrefixSnapshotMetadata: Sendable, Codable, Equatable {
         self.tokenCount = tokenCount
         self.createdAt = createdAt
         self.attentionKVBits = attentionKVBits
+        self.kvGroupSize = kvGroupSize
         self.prefixTokenIDs = prefixTokenIDs
     }
 
@@ -319,6 +432,7 @@ public struct PrefixSnapshotMetadata: Sendable, Codable, Equatable {
         case tokenCount = "token_count"
         case createdAt = "created_at"
         case attentionKVBits = "attention_kv_bits"
+        case kvGroupSize = "kv_group_size"
         case prefixTokenIDs = "prefix_token_ids"
     }
 }
@@ -331,6 +445,8 @@ public enum PrefixSnapshotError: Error, LocalizedError, Sendable, Equatable {
     case modelIDMismatch(expected: String, actual: String)
     case fingerprintMismatch(expected: String, actual: String)
     case kvQuantizationMismatch(expected: Int?, actual: Int?)
+    case kvGroupSizeMismatch(expected: Int?, actual: Int?)
+    case tokenCountMismatch(expected: Int, actual: Int)
     case invalidTokenCount(Int)
 
     public var errorDescription: String? {
@@ -347,6 +463,10 @@ public enum PrefixSnapshotError: Error, LocalizedError, Sendable, Equatable {
             return "Prefix snapshot fingerprint mismatch: expected '\(expected)', found '\(actual)'."
         case .kvQuantizationMismatch(let expected, let actual):
             return "Prefix snapshot KV quantization mismatch: expected \(String(describing: expected)), found \(String(describing: actual))."
+        case .kvGroupSizeMismatch(let expected, let actual):
+            return "Prefix snapshot KV group size mismatch: expected \(String(describing: expected)), found \(String(describing: actual))."
+        case .tokenCountMismatch(let expected, let actual):
+            return "Prefix snapshot token count mismatch between sidecar and safetensors metadata: expected \(expected), found \(actual)."
         case .invalidTokenCount(let count):
             return "Prefix snapshot token count must be positive (found \(count))."
         }
@@ -357,14 +477,16 @@ public enum PrefixSnapshotError: Error, LocalizedError, Sendable, Equatable {
 /// `(modelID, staticPrefixFingerprintHex)` alongside a sidecar `.meta.json` file.
 ///
 /// Refuses to load or reuse any snapshot whose sidecar or embedded metadata disagrees on
-/// `modelID`, `fingerprintHex`, or `attentionKVBits`, and writes atomically so interrupted
-/// saves never leave partial `.safetensors` files behind.
+/// `modelID`, `fingerprintHex`, `tokenCount`, `attentionKVBits`, or `kvGroupSize`, and
+/// writes atomically so interrupted saves never leave partial `.safetensors` files behind.
 public struct PrefixSnapshotStore: Sendable {
     public let directory: URL
 
     public static let embeddedModelIDKey = "endymion_model_id"
     public static let embeddedFingerprintKey = "endymion_fingerprint_hex"
     public static let embeddedTokenCountKey = "endymion_token_count"
+    public static let embeddedAttentionKVBitsKey = "endymion_attention_kv_bits"
+    public static let embeddedKVGroupSizeKey = "endymion_kv_group_size"
 
     public init(directory: URL = PrefixSnapshotStore.defaultCacheDirectory()) {
         self.directory = directory
@@ -401,7 +523,8 @@ public struct PrefixSnapshotStore: Sendable {
     public func loadMetadata(
         modelID: String,
         fingerprintHex: String,
-        expectedAttentionKVBits: Int? = nil
+        expectedAttentionKVBits: KVBitsExpectation = .any,
+        expectedKVGroupSize: Int? = nil
     ) throws -> PrefixSnapshotMetadata? {
         try validateKey(modelID: modelID, fingerprintHex: fingerprintHex)
 
@@ -450,10 +573,23 @@ public struct PrefixSnapshotStore: Sendable {
         guard metadata.tokenCount > 0 else {
             throw PrefixSnapshotError.invalidTokenCount(metadata.tokenCount)
         }
-        if let expectedAttentionKVBits, metadata.attentionKVBits != expectedAttentionKVBits {
-            throw PrefixSnapshotError.kvQuantizationMismatch(
-                expected: expectedAttentionKVBits,
-                actual: metadata.attentionKVBits
+
+        switch expectedAttentionKVBits {
+        case .any:
+            break
+        case .exact(let expectedBits):
+            guard metadata.attentionKVBits == expectedBits else {
+                throw PrefixSnapshotError.kvQuantizationMismatch(
+                    expected: expectedBits,
+                    actual: metadata.attentionKVBits
+                )
+            }
+        }
+
+        if let expectedKVGroupSize, metadata.kvGroupSize != expectedKVGroupSize {
+            throw PrefixSnapshotError.kvGroupSizeMismatch(
+                expected: expectedKVGroupSize,
+                actual: metadata.kvGroupSize
             )
         }
 
@@ -489,6 +625,10 @@ public struct PrefixSnapshotStore: Sendable {
         embeddedMetadata[Self.embeddedModelIDKey] = metadata.modelID
         embeddedMetadata[Self.embeddedFingerprintKey] = metadata.fingerprintHex
         embeddedMetadata[Self.embeddedTokenCountKey] = String(metadata.tokenCount)
+        embeddedMetadata[Self.embeddedAttentionKVBitsKey] = metadata.attentionKVBits.map(String.init) ?? "fp16"
+        if let groupSize = metadata.kvGroupSize {
+            embeddedMetadata[Self.embeddedKVGroupSizeKey] = String(groupSize)
+        }
 
         try savePromptCache(
             url: tempWeights,
@@ -547,12 +687,14 @@ public struct PrefixSnapshotStore: Sendable {
     public func loadPromptCache(
         modelID: String,
         fingerprintHex: String,
-        expectedAttentionKVBits: Int? = nil
+        expectedAttentionKVBits: KVBitsExpectation = .any,
+        expectedKVGroupSize: Int? = nil
     ) throws -> (snapshot: PromptCacheSnapshot, metadata: PrefixSnapshotMetadata)? {
         guard let metadata = try loadMetadata(
             modelID: modelID,
             fingerprintHex: fingerprintHex,
-            expectedAttentionKVBits: expectedAttentionKVBits
+            expectedAttentionKVBits: expectedAttentionKVBits,
+            expectedKVGroupSize: expectedKVGroupSize
         ) else {
             return nil
         }
@@ -572,6 +714,64 @@ public struct PrefixSnapshotStore: Sendable {
                 expected: fingerprintHex,
                 actual: embeddedFingerprint
             )
+        }
+        if let rawTokenCount = snapshot.metadata[Self.embeddedTokenCountKey] {
+            guard let embeddedCount = Int(rawTokenCount) else {
+                throw PrefixSnapshotError.corruptMetadata(
+                    detail: "Invalid embedded token count '\(rawTokenCount)'"
+                )
+            }
+            guard embeddedCount == metadata.tokenCount else {
+                throw PrefixSnapshotError.tokenCountMismatch(
+                    expected: metadata.tokenCount,
+                    actual: embeddedCount
+                )
+            }
+        }
+        if let rawBits = snapshot.metadata[Self.embeddedAttentionKVBitsKey] {
+            let embeddedBits: Int?
+            if rawBits == "fp16" {
+                embeddedBits = nil
+            } else if let parsed = Int(rawBits) {
+                embeddedBits = parsed
+            } else {
+                throw PrefixSnapshotError.corruptMetadata(
+                    detail: "Invalid embedded attention KV bits '\(rawBits)'"
+                )
+            }
+            if case .exact(let expectedBits) = expectedAttentionKVBits,
+               embeddedBits != expectedBits
+            {
+                throw PrefixSnapshotError.kvQuantizationMismatch(
+                    expected: expectedBits,
+                    actual: embeddedBits
+                )
+            }
+            guard embeddedBits == metadata.attentionKVBits else {
+                throw PrefixSnapshotError.kvQuantizationMismatch(
+                    expected: metadata.attentionKVBits,
+                    actual: embeddedBits
+                )
+            }
+        }
+        if let rawGroupSize = snapshot.metadata[Self.embeddedKVGroupSizeKey] {
+            guard let embeddedGroupSize = Int(rawGroupSize) else {
+                throw PrefixSnapshotError.corruptMetadata(
+                    detail: "Invalid embedded KV group size '\(rawGroupSize)'"
+                )
+            }
+            if let expectedKVGroupSize, embeddedGroupSize != expectedKVGroupSize {
+                throw PrefixSnapshotError.kvGroupSizeMismatch(
+                    expected: expectedKVGroupSize,
+                    actual: embeddedGroupSize
+                )
+            }
+            if let metaGroupSize = metadata.kvGroupSize, embeddedGroupSize != metaGroupSize {
+                throw PrefixSnapshotError.kvGroupSizeMismatch(
+                    expected: metaGroupSize,
+                    actual: embeddedGroupSize
+                )
+            }
         }
 
         return (snapshot, metadata)
