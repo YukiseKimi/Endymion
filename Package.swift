@@ -20,6 +20,10 @@ let package = Package(
             name: "EndymionInference",
             targets: ["EndymionInference"]
         ),
+        .library(
+            name: "EndymionTools",
+            targets: ["EndymionTools"]
+        ),
         .executable(
             name: "endymion-cli",
             targets: ["EndymionCLI"]
@@ -70,6 +74,10 @@ let package = Package(
                 .product(name: "Tokenizers", package: "swift-transformers")
             ]
         ),
+        .target(
+            name: "EndymionTools",
+            dependencies: []
+        ),
         .executableTarget(
             name: "EndymionCLI",
             dependencies: [
@@ -93,6 +101,12 @@ let package = Package(
             name: "EndymionInferenceTests",
             dependencies: [
                 "EndymionInference"
+            ]
+        ),
+        .testTarget(
+            name: "EndymionToolsTests",
+            dependencies: [
+                "EndymionTools"
             ]
         )
     ]
