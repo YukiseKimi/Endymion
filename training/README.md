@@ -99,12 +99,12 @@ Before committing to a 1,000-step overnight run, compare **DoRA** vs. **LoRA** o
 ```bash
 cd training
 
-# Candidate A: 200-step DoRA bake-off (warmup: 10, cosine decay: 190)
-caffeinate -dimsu uv run mlx_lm.lora \
+# Candidate A: 200-step DoRA bake-off (uses train_qwen35.py -> mx.disable_compile() for Gated DeltaNet stability)
+caffeinate -dimsu uv run python train_qwen35.py \
   --config configs/qwen35_9b_m1max_dora_bakeoff.yaml
 
 # Candidate B: 200-step LoRA bake-off (identical warmup: 10, cosine decay: 190)
-caffeinate -dimsu uv run mlx_lm.lora \
+caffeinate -dimsu uv run python train_qwen35.py \
   --config configs/qwen35_9b_m1max_lora_bakeoff.yaml
 ```
 
@@ -120,7 +120,7 @@ Always run under `caffeinate -dimsu` to prevent macOS sleep/throttling; checkpoi
 
 ```bash
 cd training
-caffeinate -dimsu uv run mlx_lm.lora \
+caffeinate -dimsu uv run python train_qwen35.py \
   --config configs/qwen35_9b_m1max_8bit.yaml
 ```
 
@@ -128,7 +128,7 @@ caffeinate -dimsu uv run mlx_lm.lora \
 
 ```bash
 cd training
-caffeinate -dimsu uv run mlx_lm.lora \
+caffeinate -dimsu uv run python train_qwen35.py \
   --config configs/qwen35_4b_m1max_bf16.yaml
 ```
 
