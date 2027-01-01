@@ -1,0 +1,38 @@
+Endymion
+Copyright 2027 YukiseKimi
+
+This product is licensed under the Apache License, Version 2.0.
+
+Third-Party Software & Open-Weight Model Attributions
+-----------------------------------------------------
+
+1. Qwen 3.5 Model Family
+   Developed by Alibaba Cloud / Qwen Team.
+   Licensed under the Apache License, Version 2.0.
+   https://github.com/QwenLM/Qwen3.5
+
+2. mlx-swift-lm & mlx-swift
+   Developed by Apple / MLX contributors.
+   Licensed under the MIT License.
+   https://github.com/ml-explore/mlx-swift-lm
+   https://github.com/ml-explore/mlx-swift
+
+3. swift-huggingface & swift-transformers
+   Developed by Hugging Face and contributors.
+   Licensed under the Apache License, Version 2.0.
+   https://github.com/huggingface/swift-huggingface
+   https://github.com/huggingface/swift-transformers
+
+4. GRDB.swift
+   Developed by Gwendal Roué and contributors.
+   Licensed under the MIT License.
+   https://github.com/groue/GRDB.swift
+
+5. mlx-lm (Offline LoRA/DoRA Training Pipeline)
+   Developed by Apple / MLX contributors.
+   Licensed under the MIT License.
+   https://github.com/ml-explore/mlx-lm
+
+6. Starter Study Notes (sample-library/)
+   Original educational notes authored for Endymion and dedicated under CC0 1.0
+   Universal / Apache 2.0 for open testing and benchmarking.

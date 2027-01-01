@@ -1,0 +1,62 @@
+# macOS & Editor
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# SwiftPM & Xcode Build Artifacts
+.build/
+.swiftpm/
+.xcodebuild/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+*.xcuserstate
+*.xcresult
+*.profraw
+Package.resolved.bak
+captures/
+
+# Local Agent Private Files
+CLAUDE.local.md
+.claude/settings.local.json
+.claude/agents-md-suggestions.md
+
+# User Study Data, Databases & Copyrighted Source Material (Never Commit)
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+*.pdf
+*.epub
+*.djvu
+user-library/
+data/private/
+sessions/
+
+# Model Weights, Adapters, Caches & Training Outputs (Never Commit)
+*.safetensors
+*.gguf
+*.ggml
+*.bin
+*.npz
+*.pt
+*.pth
+*.onnx
+*.metallib
+models/
+adapters/
+checkpoints/
+cache/
+training/data/
+training/runs/
+training/output/
+training/.venv/
+training/__pycache__/
+**/__pycache__/
+*.pyc
+.pytest_cache/
