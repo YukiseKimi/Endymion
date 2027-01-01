@@ -13,11 +13,17 @@ private struct ToolSmokeOptions: Sendable {
     var maxTokens: Int = 512
 }
 
+private struct BenchmarkOptions: Sendable {
+    var configuration: BenchmarkConfiguration = BenchmarkConfiguration()
+    var outPath: String? = nil
+}
+
 private enum CLICommand {
     case help
     case hardware
     case smoke(SmokeRunRequest)
     case toolSmoke(ToolSmokeOptions)
+    case benchmark(BenchmarkOptions)
 }
 
 private enum CLIParseError: LocalizedError {
@@ -61,6 +67,11 @@ private final class ProgressReporter: @unchecked Sendable {
     func report(_ fraction: Double) {
         let percent = min(100, max(0, Int((fraction * 100.0).rounded())))
         let shouldPrint = lock.withLock { () -> Bool in
+            if percent < lastReportedPercent {
+                // New download started (e.g., comparison model in `benchmark`); reset progress floor.
+                lastReportedPercent = percent
+                return true
+            }
             guard percent >= lastReportedPercent + 10 || (percent == 100 && lastReportedPercent < 100) else {
                 return false
             }
@@ -88,6 +99,8 @@ struct EndymionCLIMain {
                 try await runSmoke(request: request)
             case .toolSmoke(let options):
                 try await runToolSmoke(options: options)
+            case .benchmark(let options):
+                try await runBenchmark(options: options)
             }
         } catch {
             fputs("Error: \(error.localizedDescription)\n", stderr)
@@ -109,6 +122,8 @@ struct EndymionCLIMain {
             return .smoke(try parseSmokeFlags(Array(arguments.dropFirst())))
         case "tool-smoke", "--tool-smoke":
             return .toolSmoke(try parseToolSmokeFlags(Array(arguments.dropFirst())))
+        case "benchmark":
+            return .benchmark(try parseBenchmarkFlags(Array(arguments.dropFirst())))
         default:
             throw CLIParseError.unknownCommand(first)
         }
@@ -188,6 +203,69 @@ struct EndymionCLIMain {
         return options
     }
 
+    private static func parseBenchmarkFlags(_ args: [String]) throws -> BenchmarkOptions {
+        var options = BenchmarkOptions()
+        var index = 0
+
+        while index < args.count {
+            let flag = args[index]
+            switch flag {
+            case "--model":
+                index += 1
+                guard index < args.count else { throw CLIParseError.missingValue(flag) }
+                let value = args[index].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !value.isEmpty else { throw CLIParseError.missingValue(flag) }
+                options.configuration.primaryModelReference = value
+            case "--compare-model":
+                index += 1
+                guard index < args.count else { throw CLIParseError.missingValue(flag) }
+                let value = args[index].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !value.isEmpty else { throw CLIParseError.missingValue(flag) }
+                options.configuration.compareModelReference = value
+            case "--runs":
+                index += 1
+                guard index < args.count else { throw CLIParseError.missingValue(flag) }
+                guard let parsed = Int(args[index]), parsed > 0 else {
+                    throw CLIParseError.invalidInteger(flag: flag, value: args[index])
+                }
+                options.configuration.runs = parsed
+            case "--max-tokens":
+                index += 1
+                guard index < args.count else { throw CLIParseError.missingValue(flag) }
+                guard let parsed = Int(args[index]), parsed > 0 else {
+                    throw CLIParseError.invalidInteger(flag: flag, value: args[index])
+                }
+                options.configuration.maxTokens = parsed
+            case "--prompt":
+                index += 1
+                guard index < args.count else { throw CLIParseError.missingValue(flag) }
+                options.configuration.prompt = args[index]
+            case "--out":
+                index += 1
+                guard index < args.count else { throw CLIParseError.missingValue(flag) }
+                let value = args[index].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !value.isEmpty else { throw CLIParseError.missingValue(flag) }
+                options.outPath = value
+            case "--temperature", "--temp":
+                index += 1
+                guard index < args.count else { throw CLIParseError.missingValue(flag) }
+                guard let parsed = Float(args[index]), parsed.isFinite, parsed >= 0 else {
+                    throw CLIParseError.invalidFloat(flag: flag, value: args[index])
+                }
+                options.configuration.temperature = parsed
+            case "--enable-thinking":
+                options.configuration.disableThinking = false
+            case "--disable-thinking":
+                options.configuration.disableThinking = true
+            default:
+                throw CLIParseError.unknownFlag(flag)
+            }
+            index += 1
+        }
+
+        return options
+    }
+
     private static func printUsage() {
         print("""
         Endymion CLI — Local Personalized Cognitive Tutor
@@ -196,19 +274,31 @@ struct EndymionCLIMain {
           endymion-cli hardware
           endymion-cli smoke [options]
           endymion-cli tool-smoke [options]
+          endymion-cli benchmark [options]
 
         Smoke options:
-          --model <id|path>     Hugging Face MLX model ID or local checkpoint directory (default: \(HardwareProfile.smokeModelID))
-          --prompt <text>       Prompt to run for the smoke test
-          --max-tokens <int>    Maximum tokens to generate (default: 160)
-          --temperature <float> Sampling temperature >= 0.0 (use 0.0 for greedy parity checks; default: 0.2)
-          --enable-thinking     Allow Qwen 3.5 <think> reasoning tokens
-          --disable-thinking    Disable <think> tokens for fast smoke verification (default)
+          --model <id|path>          Hugging Face MLX model ID or local checkpoint directory (default: \(HardwareProfile.smokeModelID))
+          --prompt <text>            Prompt to run for the smoke test
+          --max-tokens <int>         Maximum tokens to generate (default: 160)
+          --temperature <float>      Sampling temperature >= 0.0 (use 0.0 for greedy parity checks; default: 0.2)
+          --enable-thinking          Allow Qwen 3.5 <think> reasoning tokens
+          --disable-thinking         Disable <think> tokens for fast smoke verification (default)
 
         Tool-smoke options:
-          --model <id|path>     Hugging Face MLX model ID or local checkpoint directory (default: \(ToolSmokeOptions.defaultModelID))
-          --cache-dir <path>    Directory for `.safetensors` prefix snapshots (default: ephemeral temp dir)
-          --max-tokens <int>    Maximum visible tokens per turn (default: 512)
+          --model <id|path>          Hugging Face MLX model ID or local checkpoint directory (default: \(ToolSmokeOptions.defaultModelID))
+          --cache-dir <path>         Directory for `.safetensors` prefix snapshots (default: ephemeral temp dir)
+          --max-tokens <int>         Maximum visible tokens per turn (default: 512)
+
+        Benchmark options:
+          --model <id|local-dir>     Primary Hugging Face MLX model ID or local checkpoint directory (default: \(HardwareProfile.smokeModelID))
+          --compare-model <id|dir>   Optional second model or fused checkpoint for side-by-side comparison
+          --runs <int>               Measured iterations per model (default: 3)
+          --max-tokens <int>         Maximum tokens generated per run (default: 160)
+          --prompt <text>            Custom benchmark prompt
+          --temperature <float>      Sampling temperature >= 0.0 (default: 0.0 for reproducible throughput)
+          --enable-thinking          Allow Qwen 3.5 <think> reasoning tokens during benchmark runs
+          --disable-thinking         Disable <think> tokens for reproducible throughput (default)
+          --out <json-path>          Write structured BenchmarkReport JSON to disk
         """)
     }
 
@@ -479,6 +569,48 @@ struct EndymionCLIMain {
         }
         if !gateFailures.isEmpty {
             throw ToolSmokeValidationError.failedGates(gateFailures)
+        }
+    }
+
+    private static func runBenchmark(options: BenchmarkOptions) async throws {
+        let profile = HardwareProfile.detect()
+        fputs(
+            "[endymion] Benchmark tier: \(profile.tier.rawValue) (\(String(format: "%.1f GiB", profile.physicalMemoryGiB)), MLX cache cap \(profile.mlxCacheLimitMiB) MiB)\n",
+            stderr
+        )
+        fputs("[endymion] Primary model: \(options.configuration.primaryModelReference) (\(options.configuration.runs) run(s))\n", stderr)
+        if let compare = options.configuration.compareModelReference {
+            fputs("[endymion] Compare model: \(compare) (\(options.configuration.runs) run(s))\n", stderr)
+        }
+        fflush(stderr)
+
+        let progressReporter = ProgressReporter()
+        let report = try await BenchmarkRunner.run(
+            configuration: options.configuration,
+            hardwareProfile: profile,
+            onDownloadProgress: { fraction in
+                progressReporter.report(fraction)
+            },
+            onProgress: { line in
+                fputs("[endymion] \(line)\n", stderr)
+                fflush(stderr)
+            }
+        )
+
+        print(report.renderMarkdown())
+
+        if let outPath = options.outPath {
+            let expanded = NSString(string: outPath).expandingTildeInPath
+            let outURL: URL
+            if expanded.hasPrefix("/") {
+                outURL = URL(fileURLWithPath: expanded)
+            } else {
+                outURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                    .appendingPathComponent(expanded)
+            }
+            try report.writeJSON(to: outURL)
+            fputs("[endymion] Wrote benchmark report JSON to \(outURL.path)\n", stderr)
+            fflush(stderr)
         }
     }
 }

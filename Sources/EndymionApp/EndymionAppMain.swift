@@ -76,10 +76,15 @@ struct EndymionApp: App {
 
         let cachePolicy = HybridCachePolicy.forProfile(hardwareProfile)
         let snapshotStore = PrefixSnapshotStore()
+        let cacheInspector = ModelCacheInspector()
+        let downloadService = MLXModelDownloadService(
+            hardwareProfile: hardwareProfile,
+            cacheInspector: cacheInspector
+        )
 
-        let engineFactory: TutorWorkspaceModel.EngineFactory = { preset, profile in
+        let makeEngine: TutorWorkspaceModel.ModelReferenceEngineFactory = { modelReference, profile in
             let engine = Qwen35Engine(
-                modelID: preset.modelID,
+                modelID: modelReference,
                 hardwareProfile: profile,
                 cachePolicy: cachePolicy,
                 snapshotStore: snapshotStore,
@@ -91,14 +96,21 @@ struct EndymionApp: App {
             return engine
         }
 
+        let engineFactory: TutorWorkspaceModel.EngineFactory = { preset, profile in
+            makeEngine(preset.modelID, profile)
+        }
+
         return TutorWorkspaceModel(
             memoryStore: memoryStore,
             ragPipeline: ragPipeline,
             engineFactory: engineFactory,
+            customModelEngineFactory: makeEngine,
             codeVerifier: CodeSnippetVerifier(),
             hardwareProfile: hardwareProfile,
             watchdog: watchdog,
-            persistenceWarning: persistenceWarning
+            persistenceWarning: persistenceWarning,
+            modelCacheInspector: cacheInspector,
+            modelDownloadService: downloadService
         )
     }
 

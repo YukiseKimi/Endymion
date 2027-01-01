@@ -12,7 +12,7 @@ public enum HardwareTier: String, Sendable, Equatable, Codable {
 }
 
 /// Pre-tuned runtime limits and default model identifiers for the host Mac.
-public struct HardwareProfile: Sendable, Equatable {
+public struct HardwareProfile: Sendable, Equatable, Codable {
     public let tier: HardwareTier
     public let physicalMemoryBytes: UInt64
     public let mlxCacheLimitBytes: Int
@@ -20,6 +20,24 @@ public struct HardwareProfile: Sendable, Equatable {
     public let defaultDeepModelID: String
     public let targetContextTokens: Int
     public let maxThinkingTokens: Int
+
+    public init(
+        tier: HardwareTier,
+        physicalMemoryBytes: UInt64,
+        mlxCacheLimitBytes: Int,
+        defaultInteractiveModelID: String,
+        defaultDeepModelID: String,
+        targetContextTokens: Int,
+        maxThinkingTokens: Int
+    ) {
+        self.tier = tier
+        self.physicalMemoryBytes = physicalMemoryBytes
+        self.mlxCacheLimitBytes = mlxCacheLimitBytes
+        self.defaultInteractiveModelID = defaultInteractiveModelID
+        self.defaultDeepModelID = defaultDeepModelID
+        self.targetContextTokens = targetContextTokens
+        self.maxThinkingTokens = maxThinkingTokens
+    }
 
     public static let smokeModelID = "mlx-community/Qwen3.5-4B-MLX-4bit"
 

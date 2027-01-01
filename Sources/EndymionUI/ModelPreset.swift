@@ -44,6 +44,16 @@ public enum ModelPreset: String, CaseIterable, Identifiable, Sendable, Codable, 
         }
     }
 
+    /// Approximate download footprint label shown before a preset is cached locally.
+    public var estimatedDownloadSizeLabel: String {
+        switch self {
+        case .companionFast4B: "~2.5 GB"
+        case .companionDeep9B: "~5.5 GB"
+        case .workstationMoE: "~26 GB"
+        case .workstationDeep27B: "~20 GB"
+        }
+    }
+
     /// Minimum physical unified memory in GiB recommended for smooth zero-swap inference.
     public var minimumRecommendedGiB: Double {
         switch self {
