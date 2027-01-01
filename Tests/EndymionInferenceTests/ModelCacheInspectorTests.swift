@@ -14,7 +14,7 @@ struct ModelCacheInspectorTests {
 
     // MARK: - Local Directory Inspection
 
-    @Test("Valid local checkpoint with config.json and .safetensors (or index) returns .cached with exact byte total")
+    @Test("Valid local checkpoint (single or complete sharded) returns .cached; weightless index-only dir is rejected")
     func localCheckpointCachedWithExactSize() throws {
         let tempRoot = try makeTempDir(prefix: "endymion-local-ckpt")
         defer { try? FileManager.default.removeItem(at: tempRoot) }
@@ -36,21 +36,135 @@ struct ModelCacheInspectorTests {
         #expect(status.isCached == true)
         #expect(status.formattedSize == "2.5 KB")
 
-        // Sharded local directory with config.json + model.safetensors.index.json also validates.
-        let indexOnlyDir = try makeTempDir(prefix: "endymion-local-index")
+        // Weightless index-only directory (no .safetensors files) MUST be rejected.
+        let indexOnlyDir = try makeTempDir(prefix: "endymion-local-index-only")
         defer { try? FileManager.default.removeItem(at: indexOnlyDir) }
-        let indexConfigData = Data("{}".utf8)
-        let indexMapData = Data("{\"weight_map\":{}}".utf8)
-        try indexConfigData.write(to: indexOnlyDir.appendingPathComponent("config.json"))
-        try indexMapData.write(to: indexOnlyDir.appendingPathComponent("model.safetensors.index.json"))
+        try Data("{}".utf8).write(to: indexOnlyDir.appendingPathComponent("config.json"))
+        try Data(#"{"weight_map":{"w":"model-00001-of-00002.safetensors"}}"#.utf8)
+            .write(to: indexOnlyDir.appendingPathComponent("model.safetensors.index.json"))
 
-        let indexStatus = inspector.status(for: indexOnlyDir.path)
-        guard case .cached(let resolvedIndexDir, let indexBytes) = indexStatus else {
-            Issue.record("Expected .cached for index.json checkpoint, got \(indexStatus)")
-            return
+        if case .invalidLocalPath = inspector.status(for: indexOnlyDir.path) {
+            // Expected
+        } else {
+            Issue.record("Expected .invalidLocalPath for weightless index-only directory")
         }
-        #expect(resolvedIndexDir == indexOnlyDir.standardizedFileURL)
-        #expect(indexBytes == Int64(indexConfigData.count + indexMapData.count))
+
+        // Complete multi-shard directory with index + all referenced shards returns .cached with exact bytes.
+        let completeShardedDir = try makeTempDir(prefix: "endymion-local-sharded-complete")
+        defer { try? FileManager.default.removeItem(at: completeShardedDir) }
+        let shardedCfg = Data("{}".utf8)
+        let shardedIdx = Data(#"{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}"#.utf8)
+        let shard1 = Data(repeating: 0x11, count: 512)
+        let shard2 = Data(repeating: 0x22, count: 768)
+        try shardedCfg.write(to: completeShardedDir.appendingPathComponent("config.json"))
+        try shardedIdx.write(to: completeShardedDir.appendingPathComponent("model.safetensors.index.json"))
+        try shard1.write(to: completeShardedDir.appendingPathComponent("model-00001-of-00002.safetensors"))
+        try shard2.write(to: completeShardedDir.appendingPathComponent("model-00002-of-00002.safetensors"))
+
+        let shardedStatus = inspector.status(for: completeShardedDir.path)
+        let expectedBytes = Int64(shardedCfg.count + shardedIdx.count + shard1.count + shard2.count)
+        #expect(shardedStatus == .cached(directory: completeShardedDir.standardizedFileURL, sizeBytes: expectedBytes))
+    }
+
+    @Test("Partial multi-shard checkpoints, missing numbered shards, and index path traversal are rejected")
+    func shardedCheckpointRejectsPartialShardsAndPathTraversal() throws {
+        let tempRoot = try makeTempDir(prefix: "endymion-sharded-security")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let hubRoot = tempRoot.appendingPathComponent("hub", isDirectory: true)
+        let inspector = ModelCacheInspector(hubCacheDirectory: hubRoot)
+
+        // 1. Local directory with index listing 4 shards, only 1 shard present -> .invalidLocalPath
+        let partialLocal = tempRoot.appendingPathComponent("partial-local", isDirectory: true)
+        try FileManager.default.createDirectory(at: partialLocal, withIntermediateDirectories: true)
+        let fourShardIndex = """
+        {"weight_map":{
+          "l1":"model-00001-of-00004.safetensors",
+          "l2":"model-00002-of-00004.safetensors",
+          "l3":"model-00003-of-00004.safetensors",
+          "l4":"model-00004-of-00004.safetensors"
+        }}
+        """
+        try Data("{}".utf8).write(to: partialLocal.appendingPathComponent("config.json"))
+        try Data(fourShardIndex.utf8).write(to: partialLocal.appendingPathComponent("model.safetensors.index.json"))
+        try Data(repeating: 0x01, count: 64).write(to: partialLocal.appendingPathComponent("model-00001-of-00004.safetensors"))
+
+        if case .invalidLocalPath(let msg) = inspector.status(for: partialLocal.path) {
+            #expect(msg.contains("model-00002-of-00004.safetensors"))
+        } else {
+            Issue.record("Expected .invalidLocalPath for partial 1-of-4 sharded local directory")
+        }
+
+        // 2. HF snapshot with index listing 4 shards, only 1 shard present -> .notCached
+        let repoDir = hubRoot.appendingPathComponent("models--org--sharded-9b", isDirectory: true)
+        let blobsDir = repoDir.appendingPathComponent("blobs", isDirectory: true)
+        let snapDir = repoDir.appendingPathComponent("snapshots/rev_partial", isDirectory: true)
+        for d in [blobsDir, snapDir] {
+            try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+        try Data("{}".utf8).write(to: blobsDir.appendingPathComponent("b_cfg"))
+        try Data(fourShardIndex.utf8).write(to: blobsDir.appendingPathComponent("b_idx"))
+        try Data(repeating: 0x01, count: 64).write(to: blobsDir.appendingPathComponent("b_s1"))
+        try FileManager.default.createSymbolicLink(atPath: snapDir.appendingPathComponent("config.json").path, withDestinationPath: "../../blobs/b_cfg")
+        try FileManager.default.createSymbolicLink(atPath: snapDir.appendingPathComponent("model.safetensors.index.json").path, withDestinationPath: "../../blobs/b_idx")
+        try FileManager.default.createSymbolicLink(atPath: snapDir.appendingPathComponent("model-00001-of-00004.safetensors").path, withDestinationPath: "../../blobs/b_s1")
+        #expect(inspector.status(for: "org/sharded-9b") == .notCached)
+
+        // 3. Numbered shard filename without index missing remaining shards -> rejected
+        let noIndexPartial = tempRoot.appendingPathComponent("noindex-partial", isDirectory: true)
+        try FileManager.default.createDirectory(at: noIndexPartial, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: noIndexPartial.appendingPathComponent("config.json"))
+        try Data(repeating: 0x02, count: 64).write(to: noIndexPartial.appendingPathComponent("model-00001-of-00003.safetensors"))
+        if case .invalidLocalPath(let msg) = inspector.status(for: noIndexPartial.path) {
+            #expect(msg.contains("model-00002-of-00003.safetensors"))
+        } else {
+            Issue.record("Expected .invalidLocalPath for missing numbered shard without index")
+        }
+
+        // 4. Index `weight_map` path traversal (`../outside.safetensors`) MUST be rejected even if target exists
+        let outsideFile = tempRoot.appendingPathComponent("outside.safetensors")
+        try Data(repeating: 0xAA, count: 64).write(to: outsideFile)
+        let traversalDir = tempRoot.appendingPathComponent("traversal-ckpt", isDirectory: true)
+        try FileManager.default.createDirectory(at: traversalDir, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: traversalDir.appendingPathComponent("config.json"))
+        try Data(repeating: 0xBB, count: 64).write(to: traversalDir.appendingPathComponent("model.safetensors"))
+        try Data(#"{"weight_map":{"w":"../outside.safetensors"}}"#.utf8)
+            .write(to: traversalDir.appendingPathComponent("model.safetensors.index.json"))
+
+        if case .invalidLocalPath(let msg) = inspector.status(for: traversalDir.path) {
+            #expect(msg.contains("unsafe shard path"))
+        } else {
+            Issue.record("Expected .invalidLocalPath for '../' shard path traversal")
+        }
+
+        // 5. Local symlinked shard resolving outside checkpoint directory MUST be rejected
+        let symlinkEscapeDir = tempRoot.appendingPathComponent("symlink-escape-ckpt", isDirectory: true)
+        try FileManager.default.createDirectory(at: symlinkEscapeDir, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: symlinkEscapeDir.appendingPathComponent("config.json"))
+        try FileManager.default.createSymbolicLink(
+            at: symlinkEscapeDir.appendingPathComponent("shard.safetensors"),
+            withDestinationURL: outsideFile
+        )
+        try Data(#"{"weight_map":{"w":"shard.safetensors"}}"#.utf8)
+            .write(to: symlinkEscapeDir.appendingPathComponent("model.safetensors.index.json"))
+
+        if case .invalidLocalPath(let msg) = inspector.status(for: symlinkEscapeDir.path) {
+            #expect(msg.contains("resolves outside"))
+        } else {
+            Issue.record("Expected .invalidLocalPath when local index shard symlink resolves outside checkpoint")
+        }
+
+        // 6. Empty `weight_map` and malformed index JSON rejected
+        let emptyMapDir = tempRoot.appendingPathComponent("empty-map-ckpt", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyMapDir, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: emptyMapDir.appendingPathComponent("config.json"))
+        try Data(repeating: 0x01, count: 32).write(to: emptyMapDir.appendingPathComponent("model.safetensors"))
+        try Data(#"{"weight_map":{}}"#.utf8).write(to: emptyMapDir.appendingPathComponent("model.safetensors.index.json"))
+        if case .invalidLocalPath = inspector.status(for: emptyMapDir.path) {
+            // Expected
+        } else {
+            Issue.record("Expected .invalidLocalPath for empty weight_map in safetensors index")
+        }
     }
 
     @Test("Missing local paths and directories missing config.json or .safetensors return .invalidLocalPath")
@@ -227,6 +341,52 @@ struct ModelCacheInspectorTests {
 
         let fallbackStatus = inspector.status(for: "mlx-community/Qwen3.5-9B-MLX-4bit")
         #expect(fallbackStatus == .cached(directory: goodSnap.standardizedFileURL, sizeBytes: 2_064))
+    }
+
+    @Test("refs/main rejects traversal paths, absolute paths, NUL bytes, symlinks, and oversized files")
+    func refsMainHardeningRejectsUnsafeRefs() throws {
+        let hubRoot = try makeTempDir(prefix: "endymion-hf-refs-hardening")
+        defer { try? FileManager.default.removeItem(at: hubRoot) }
+
+        let repoDir = hubRoot.appendingPathComponent("models--org--refs-test", isDirectory: true)
+        let blobsDir = repoDir.appendingPathComponent("blobs", isDirectory: true)
+        let refsDir = repoDir.appendingPathComponent("refs", isDirectory: true)
+        let snapshotsDir = repoDir.appendingPathComponent("snapshots", isDirectory: true)
+        for d in [blobsDir, refsDir, snapshotsDir] {
+            try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+
+        // Put valid model files inside `blobs/` to ensure `refs/main = "../blobs"` NEVER resolves to blobs!
+        try Data("{}".utf8).write(to: blobsDir.appendingPathComponent("config.json"))
+        try Data(repeating: 0x09, count: 128).write(to: blobsDir.appendingPathComponent("model.safetensors"))
+
+        let inspector = ModelCacheInspector(hubCacheDirectory: hubRoot)
+        let refMain = refsDir.appendingPathComponent("main")
+
+        // Traversal (`../blobs`), absolute path, NUL byte, oversized (>256B)
+        let maliciousPayloads: [Data] = [
+            Data("../blobs".utf8),
+            Data(blobsDir.path.utf8),
+            Data("rev_ok\0evil".utf8),
+            Data(repeating: 0x61, count: 512)
+        ]
+
+        for payload in maliciousPayloads {
+            try? FileManager.default.removeItem(at: refMain)
+            try payload.write(to: refMain)
+            #expect(inspector.status(for: "org/refs-test") == .notCached)
+        }
+
+        // Symlinked refs/main pointing to a real file containing a valid revision name must also be rejected by lstat
+        let externalRef = hubRoot.appendingPathComponent("external_ref")
+        let validSnap = snapshotsDir.appendingPathComponent("rev_valid", isDirectory: true)
+        try FileManager.default.createDirectory(at: validSnap, withIntermediateDirectories: true)
+        try Data("rev_valid".utf8).write(to: externalRef)
+        try? FileManager.default.removeItem(at: refMain)
+        try FileManager.default.createSymbolicLink(at: refMain, withDestinationURL: externalRef)
+
+        // With no valid files inside rev_valid yet, symlinked ref is ignored safely
+        #expect(inspector.status(for: "org/refs-test") == .notCached)
     }
 
     @Test("defaultHubCacheDirectory respects HF_HUB_CACHE > HF_HOME/hub > ~/.cache/huggingface/hub precedence")
@@ -421,5 +581,91 @@ struct ModelCacheInspectorTests {
         let firstCompareIdx = try #require(trace.firstIndex(of: "run:fused-4b:1"))
         let clearsBetween = trace[(lastPrimaryIdx + 1)..<firstCompareIdx].filter { $0 == "clearCache" }
         #expect(!clearsBetween.isEmpty)
+    }
+
+    @Test("Benchmark edge cases: zero primary tok/s delta, empty/NaN companion budget rejection, mutated runs = 0, and throw cache clear")
+    func benchmarkEdgeCasesAndSafetyGuards() async throws {
+        let profile = HardwareProfile.detect(physicalMemoryBytes: 16 * (1 << 30))
+
+        // 1. Empty aggregate and NaN / Infinity peak memory MUST NOT pass the 16 GB companion budget gate
+        let emptyEntry = BenchmarkEntry.aggregate(
+            modelReference: "empty-model",
+            hardwareProfile: profile,
+            samples: []
+        )
+        #expect(emptyEntry.runs == 0)
+        #expect(emptyEntry.within16GBCompanionBudget == false)
+
+        let nanPeakEntry = BenchmarkEntry(
+            modelReference: "nan-model",
+            hardwareProfile: profile,
+            runs: 1,
+            meanLoadSeconds: 1.0,
+            meanPromptTokensPerSecond: 100.0,
+            meanGenerationTokensPerSecond: 0.0,
+            peakMemoryMiB: .nan
+        )
+        #expect(nanPeakEntry.within16GBCompanionBudget == false)
+
+        let infPeakEntry = BenchmarkEntry(
+            modelReference: "inf-model",
+            hardwareProfile: profile,
+            runs: 1,
+            meanLoadSeconds: 1.0,
+            meanPromptTokensPerSecond: 100.0,
+            meanGenerationTokensPerSecond: 20.0,
+            peakMemoryMiB: .infinity
+        )
+        #expect(infPeakEntry.within16GBCompanionBudget == false)
+
+        // 2. BenchmarkDelta with 0.0 primary generation tok/s yields finite 0.0 speedup factor (no NaN/Inf)
+        let delta = BenchmarkDelta(primary: nanPeakEntry, comparison: infPeakEntry)
+        #expect(delta.generationSpeedupFactor == 0.0)
+        #expect(delta.generationSpeedupFactor.isFinite)
+
+        // 3. Mutated configuration.runs = 0 clamps to 1 without trapping
+        var mutatedConfig = BenchmarkConfiguration(primaryModelReference: "clamped-model", runs: 3)
+        mutatedConfig.runs = 0
+
+        let report = try await BenchmarkRunner.run(
+            configuration: mutatedConfig,
+            hardwareProfile: profile,
+            clearCache: {},
+            sampleRunner: { _, _, _ in
+                BenchmarkSample(
+                    loadDurationSeconds: 1.0,
+                    promptTokensPerSecond: 120.0,
+                    generationTokensPerSecond: 30.0,
+                    peakMemoryMiB: 2_500.0
+                )
+            }
+        )
+        #expect(report.primary.runs == 1)
+        #expect(report.primary.within16GBCompanionBudget == true)
+
+        // 4. Throwing inside sampleRunner still invokes clearCache via defer
+        struct SyntheticBenchmarkFailure: Error {}
+        let clearCountAfterThrow = Mutex(0)
+        let sawThrow = Mutex(false)
+
+        do {
+            _ = try await BenchmarkRunner.run(
+                configuration: BenchmarkConfiguration(primaryModelReference: "throwing-model", runs: 2),
+                hardwareProfile: profile,
+                clearCache: {
+                    if sawThrow.withLock({ $0 }) {
+                        clearCountAfterThrow.withLock { $0 += 1 }
+                    }
+                },
+                sampleRunner: { _, _, _ in
+                    sawThrow.withLock { $0 = true }
+                    throw SyntheticBenchmarkFailure()
+                }
+            )
+            Issue.record("Expected SyntheticBenchmarkFailure")
+        } catch is SyntheticBenchmarkFailure {
+            // Expected
+        }
+        #expect(clearCountAfterThrow.withLock { $0 } >= 1)
     }
 }

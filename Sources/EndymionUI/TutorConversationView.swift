@@ -23,8 +23,10 @@ public struct TutorConversationView: View {
 
             Divider()
 
-            if !model.isActiveModelCached {
-                modelSetupBanner
+            if !model.isActiveModelCached || model.downloadingPreset != nil {
+                ModelSetupBannerView(model: model) {
+                    isShowingModelSetupSheet = true
+                }
             }
 
             if let persistenceWarning = model.persistenceWarning {
@@ -72,56 +74,6 @@ public struct TutorConversationView: View {
         .sheet(isPresented: $isShowingModelSetupSheet) {
             ModelSetupSheetView(model: model)
         }
-    }
-
-    private var modelSetupBanner: some View {
-        HStack(spacing: 10) {
-            if let downloadingPreset = model.downloadingPreset {
-                Image(systemName: "arrow.down.circle.fill")
-                    .foregroundStyle(.tint)
-                Text("Downloading \(downloadingPreset.shortLabel)…")
-                    .font(.caption.weight(.medium))
-                ProgressView(value: model.downloadProgress)
-                    .progressViewStyle(.linear)
-                    .frame(maxWidth: 160)
-                Text("\(Int((model.downloadProgress * 100).rounded()))%")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("Cancel", role: .cancel, action: model.cancelModelDownload)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                Button("Setup & Download Model…") {
-                    isShowingModelSetupSheet = true
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            } else {
-                Label(
-                    "\(activeModelLabel) is not cached locally yet. Download once or select a local fused checkpoint.",
-                    systemImage: "arrow.down.circle"
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                Spacer()
-                Button("Setup & Download Model…", systemImage: "cpu") {
-                    isShowingModelSetupSheet = true
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(Color.accentColor.opacity(0.08))
-    }
-
-    private var activeModelLabel: String {
-        if let customPath = model.customLocalModelPath {
-            return URL(fileURLWithPath: customPath).lastPathComponent
-        }
-        return model.selectedModelPreset.shortLabel
     }
 
     private var sessionControlBar: some View {
@@ -351,5 +303,58 @@ public struct TutorConversationView: View {
                 model.reportError(error.localizedDescription)
             }
         }
+    }
+}
+
+/// Isolated banner leaf view so live `model.downloadProgress` ticks never invalidate `TutorConversationView.body`.
+private struct ModelSetupBannerView: View {
+    let model: TutorWorkspaceModel
+    let onOpenSetup: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if let downloadingPreset = model.downloadingPreset {
+                Image(systemName: "arrow.down.circle.fill")
+                    .foregroundStyle(.tint)
+                Text("Downloading \(downloadingPreset.shortLabel)…")
+                    .font(.caption.weight(.medium))
+                ProgressView("Downloading \(downloadingPreset.shortLabel)", value: model.downloadProgress)
+                    .progressViewStyle(.linear)
+                    .labelsHidden()
+                    .frame(maxWidth: 160)
+                Text("\(Int((model.downloadProgress * 100).rounded()))%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Cancel", role: .cancel, action: model.cancelModelDownload)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                Button("Setup & Download Model…", action: onOpenSetup)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            } else {
+                Label(
+                    "\(activeModelLabel) is not cached locally yet. Download once or select a local fused checkpoint.",
+                    systemImage: "arrow.down.circle"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                Spacer()
+                Button("Setup & Download Model…", systemImage: "cpu", action: onOpenSetup)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.accentColor.opacity(0.08))
+    }
+
+    private var activeModelLabel: String {
+        if let customPath = model.customLocalModelPath {
+            return URL(fileURLWithPath: customPath).lastPathComponent
+        }
+        return model.selectedModelPreset.shortLabel
     }
 }

@@ -1,12 +1,8 @@
 import Darwin
 import Foundation
 import HuggingFace
-import MLX
 import MLXHuggingFace
-import MLXLLM
 import MLXLMCommon
-import MLXVLM
-import Tokenizers
 
 /// Local disk cache inspection state for a Hugging Face model ID or local checkpoint directory.
 public enum ModelCacheStatus: Sendable, Equatable {
@@ -72,10 +68,10 @@ public enum ModelDownloadError: Error, LocalizedError, Sendable, Equatable {
 }
 
 /// Offline disk inspector checking whether a Hugging Face MLX model ID or local fused/quantized
-/// checkpoint directory is already cached with valid `config.json` and `.safetensors` weights.
+/// checkpoint directory is already cached with valid `config.json` and complete `.safetensors` weights.
 ///
 /// Never performs network requests. Safely resolves Hugging Face `snapshots/<rev>/* -> ../../blobs/*`
-/// symlinks with inode deduplication and cycle protection.
+/// symlinks with inode deduplication, cycle protection, and sharded-weight completeness checks.
 public struct ModelCacheInspector: Sendable {
     public let hubCacheDirectory: URL
 
@@ -153,7 +149,7 @@ public struct ModelCacheInspector: Sendable {
     }
 
     /// Returns the expected Hugging Face Hub repository cache directory (`models--<org>--<repo>`)
-    /// when `modelReference` is a valid Hub repository identifier.
+    /// when `repoID` is a valid Hub repository identifier.
     public func repositoryDirectory(for repoID: String) -> URL? {
         guard Self.isSafeRepoIdentifier(repoID) else { return nil }
         let encoded = repoID.replacingOccurrences(of: "/", with: "--")
@@ -169,30 +165,23 @@ public struct ModelCacheInspector: Sendable {
         let inode: ino_t
     }
 
+    private enum CheckpointValidationResult {
+        case valid
+        case invalid(String)
+    }
+
     private func inspectLocalDirectory(_ directoryURL: URL) -> ModelCacheStatus {
         let standardized = directoryURL.standardizedFileURL
-        guard let validation = validateCheckpointDirectory(
+        switch validateCheckpointDirectory(
             standardized,
-            allowIndexOnlyWithoutShard: true
-        ) else {
-            return .invalidLocalPath(
-                "Local directory '\(standardized.lastPathComponent)' could not be read."
-            )
+            allowedResolvedRoot: standardized.resolvingSymlinksInPath().standardizedFileURL
+        ) {
+        case .valid:
+            let sizeBytes = computeDeduplicatedDirectoryBytes(standardized)
+            return .cached(directory: standardized, sizeBytes: sizeBytes)
+        case .invalid(let reason):
+            return .invalidLocalPath(reason)
         }
-
-        guard validation.hasConfigJSON else {
-            return .invalidLocalPath(
-                "Local checkpoint '\(standardized.lastPathComponent)' is missing config.json."
-            )
-        }
-        guard validation.hasSafetensorsFile || validation.hasSafetensorsIndex else {
-            return .invalidLocalPath(
-                "Local checkpoint '\(standardized.lastPathComponent)' is missing .safetensors weight files."
-            )
-        }
-
-        let sizeBytes = computeDeduplicatedDirectoryBytes(standardized)
-        return .cached(directory: standardized, sizeBytes: sizeBytes)
     }
 
     private func inspectHuggingFaceRepository(
@@ -204,7 +193,10 @@ public struct ModelCacheInspector: Sendable {
         }
 
         let fileManager = FileManager.default
-        let snapshotsDir = repoDir.appendingPathComponent("snapshots", isDirectory: true)
+        let snapshotsDir = repoDir.appendingPathComponent("snapshots", isDirectory: true).standardizedFileURL
+        let resolvedSnapshotsDir = snapshotsDir.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedRepoDir = repoDir.resolvingSymlinksInPath().standardizedFileURL
+
         var isDir: ObjCBool = false
         guard fileManager.fileExists(atPath: snapshotsDir.path, isDirectory: &isDir),
               isDir.boolValue
@@ -215,14 +207,17 @@ public struct ModelCacheInspector: Sendable {
         var candidateSnapshots: [URL] = []
         var seenSnapshotPaths: Set<String> = []
 
-        // 1. Prefer refs/<preferredRevision> (or refs/main) commit hash if present.
+        // 1. Prefer refs/<preferredRevision> (or refs/main) commit hash if present and safe.
         let refNames = preferredRevision == "main" ? ["main"] : [preferredRevision, "main"]
         for refName in refNames {
             if let commitHash = readSafeRefCommitHash(repoDir: repoDir, refName: refName) {
                 let refSnapshot = snapshotsDir
                     .appendingPathComponent(commitHash, isDirectory: true)
                     .standardizedFileURL
-                if isExistingDirectory(refSnapshot),
+                let resolvedRefSnapshot = refSnapshot.resolvingSymlinksInPath().standardizedFileURL
+                if Self.isPath(refSnapshot.path, strictlyInsideDirectory: snapshotsDir.path),
+                   Self.isPath(resolvedRefSnapshot.path, strictlyInsideDirectory: resolvedSnapshotsDir.path),
+                   isExistingDirectory(refSnapshot),
                    seenSnapshotPaths.insert(refSnapshot.path).inserted
                 {
                     candidateSnapshots.append(refSnapshot)
@@ -238,7 +233,12 @@ public struct ModelCacheInspector: Sendable {
         ) {
             let sortedEntries = rawEntries
                 .map(\.standardizedFileURL)
-                .filter { isExistingDirectory($0) }
+                .filter { entry in
+                    let resolvedEntry = entry.resolvingSymlinksInPath().standardizedFileURL
+                    return Self.isPath(entry.path, strictlyInsideDirectory: snapshotsDir.path)
+                        && Self.isPath(resolvedEntry.path, strictlyInsideDirectory: resolvedSnapshotsDir.path)
+                        && isExistingDirectory(entry)
+                }
                 .sorted { lhs, rhs in
                     let lhsDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]))?
                         .contentModificationDate ?? .distantPast
@@ -256,13 +256,10 @@ public struct ModelCacheInspector: Sendable {
         }
 
         for snapshotDir in candidateSnapshots {
-            guard let validation = validateCheckpointDirectory(
+            if case .valid = validateCheckpointDirectory(
                 snapshotDir,
-                allowIndexOnlyWithoutShard: false
-            ) else {
-                continue
-            }
-            if validation.hasConfigJSON && validation.hasSafetensorsFile {
+                allowedResolvedRoot: resolvedRepoDir
+            ) {
                 let sizeBytes = computeDeduplicatedDirectoryBytes(snapshotDir)
                 return .cached(directory: snapshotDir, sizeBytes: sizeBytes)
             }
@@ -271,27 +268,22 @@ public struct ModelCacheInspector: Sendable {
         return .notCached
     }
 
-    private struct CheckpointValidation {
-        let hasConfigJSON: Bool
-        let hasSafetensorsFile: Bool
-        let hasSafetensorsIndex: Bool
-    }
-
     private func validateCheckpointDirectory(
         _ directoryURL: URL,
-        allowIndexOnlyWithoutShard: Bool
-    ) -> CheckpointValidation? {
+        allowedResolvedRoot: URL
+    ) -> CheckpointValidationResult {
+        let dirName = directoryURL.lastPathComponent
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: directoryURL,
             includingPropertiesForKeys: nil,
             options: []
         ) else {
-            return nil
+            return .invalid("Local directory '\(dirName)' could not be read.")
         }
 
         var hasConfigJSON = false
-        var hasSafetensorsFile = false
-        var hasSafetensorsIndex = false
+        var safetensorsNames: Set<String> = []
+        var indexFiles: [URL] = []
 
         for entry in entries {
             let name = entry.lastPathComponent
@@ -301,19 +293,186 @@ public struct ModelCacheInspector: Sendable {
                 }
             } else if name.hasSuffix(".safetensors") {
                 if isResolvableRegularFile(atPath: entry.path) {
-                    hasSafetensorsFile = true
+                    safetensorsNames.insert(name)
                 }
-            } else if allowIndexOnlyWithoutShard && name.hasSuffix(".safetensors.index.json") {
-                if isResolvableRegularFile(atPath: entry.path) {
-                    hasSafetensorsIndex = true
+            } else if name.hasSuffix(".safetensors.index.json") {
+                indexFiles.append(entry)
+            }
+        }
+
+        guard hasConfigJSON else {
+            return .invalid("Local checkpoint '\(dirName)' is missing config.json.")
+        }
+
+        // Always require at least one resolvable `.safetensors` file (reject weightless index-only dirs).
+        guard !safetensorsNames.isEmpty else {
+            return .invalid("Local checkpoint '\(dirName)' is missing .safetensors weight files.")
+        }
+
+        // If any `*.safetensors.index.json` exists, verify EVERY unique shard referenced in `weight_map`.
+        for indexFile in indexFiles {
+            guard isResolvableRegularFile(atPath: indexFile.path) else {
+                return .invalid(
+                    "Local checkpoint '\(dirName)' has an unreadable index file '\(indexFile.lastPathComponent)'."
+                )
+            }
+            if let indexError = validateSafetensorsIndex(
+                indexFile: indexFile,
+                checkpointDir: directoryURL,
+                allowedResolvedRoot: allowedResolvedRoot
+            ) {
+                return .invalid(indexError)
+            }
+        }
+
+        // When sharded `*-XXXXX-of-YYYYY.safetensors` filenames exist (with or without an index),
+        // verify every shard `1...YYYYY` is present and resolvable.
+        if let shardError = validateShardSequenceCompleteness(
+            safetensorsNames: safetensorsNames,
+            checkpointDir: directoryURL
+        ) {
+            return .invalid(shardError)
+        }
+
+        return .valid
+    }
+
+    private func validateSafetensorsIndex(
+        indexFile: URL,
+        checkpointDir: URL,
+        allowedResolvedRoot: URL
+    ) -> String? {
+        let dirName = checkpointDir.lastPathComponent
+        guard let data = try? Data(contentsOf: indexFile),
+              let rawJSON = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawWeightMap = rawJSON["weight_map"] as? [String: Any],
+              !rawWeightMap.isEmpty
+        else {
+            return "Local checkpoint '\(dirName)' has a malformed or empty safetensors index '\(indexFile.lastPathComponent)'."
+        }
+
+        var uniqueShards: Set<String> = []
+        for value in rawWeightMap.values {
+            guard let shardPath = value as? String else {
+                return "Local checkpoint '\(dirName)' has a non-string shard entry in '\(indexFile.lastPathComponent)'."
+            }
+            uniqueShards.insert(shardPath)
+        }
+
+        let normalizedCheckpointDir = checkpointDir.standardizedFileURL.path
+        let normalizedAllowedRoot = allowedResolvedRoot.standardizedFileURL.path
+
+        for shardRelativePath in uniqueShards.sorted() {
+            guard Self.isSafeRelativeShardPath(shardRelativePath) else {
+                return "Local checkpoint '\(dirName)' contains an unsafe shard path '\(shardRelativePath)' in '\(indexFile.lastPathComponent)'."
+            }
+
+            let shardURL = checkpointDir
+                .appendingPathComponent(shardRelativePath, isDirectory: false)
+                .standardizedFileURL
+            guard Self.isPath(shardURL.path, strictlyInsideDirectory: normalizedCheckpointDir) else {
+                return "Local checkpoint '\(dirName)' shard '\(shardRelativePath)' escapes checkpoint directory."
+            }
+
+            let resolvedShardURL = shardURL.resolvingSymlinksInPath().standardizedFileURL
+            guard Self.isPath(resolvedShardURL.path, strictlyInsideDirectory: normalizedAllowedRoot) else {
+                return "Local checkpoint '\(dirName)' shard '\(shardRelativePath)' resolves outside allowed root."
+            }
+
+            guard isResolvableRegularFile(atPath: shardURL.path) else {
+                return "Local checkpoint '\(dirName)' is incomplete: missing shard '\(shardRelativePath)'."
+            }
+        }
+
+        return nil
+    }
+
+    private struct ShardGroupKey: Hashable {
+        let prefix: String
+        let total: Int
+        let digitWidth: Int
+    }
+
+    private func validateShardSequenceCompleteness(
+        safetensorsNames: Set<String>,
+        checkpointDir: URL
+    ) -> String? {
+        var groups: [ShardGroupKey: Set<Int>] = [:]
+
+        for filename in safetensorsNames {
+            guard let parsed = Self.parseShardFilename(filename) else { continue }
+            let key = ShardGroupKey(
+                prefix: parsed.prefix,
+                total: parsed.total,
+                digitWidth: parsed.digitWidth
+            )
+            groups[key, default: []].insert(parsed.index)
+        }
+
+        for (group, presentIndices) in groups {
+            if presentIndices.count < group.total {
+                for expectedIndex in 1...group.total where !presentIndices.contains(expectedIndex) {
+                    let expectedName = String(
+                        format: "%@-%0*d-of-%0*d.safetensors",
+                        group.prefix,
+                        group.digitWidth,
+                        expectedIndex,
+                        group.digitWidth,
+                        group.total
+                    )
+                    return "Local checkpoint '\(checkpointDir.lastPathComponent)' is incomplete: missing shard '\(expectedName)'."
                 }
             }
         }
 
-        return CheckpointValidation(
-            hasConfigJSON: hasConfigJSON,
-            hasSafetensorsFile: hasSafetensorsFile,
-            hasSafetensorsIndex: hasSafetensorsIndex
+        return nil
+    }
+
+    private struct ParsedShardFilename {
+        let prefix: String
+        let index: Int
+        let total: Int
+        let digitWidth: Int
+    }
+
+    /// Parses Hugging Face sharded weight filenames such as `model-00001-of-00004.safetensors`.
+    private static func parseShardFilename(_ filename: String) -> ParsedShardFilename? {
+        guard filename.hasSuffix(".safetensors") else { return nil }
+        let stem = filename.dropLast(".safetensors".count)
+        guard let ofRange = stem.range(of: "-of-", options: .backwards) else {
+            return nil
+        }
+
+        let totalPart = stem[ofRange.upperBound...]
+        guard !totalPart.isEmpty, totalPart.allSatisfy(\.isASCII), totalPart.allSatisfy(\.isNumber),
+              let total = Int(totalPart), total >= 1
+        else {
+            return nil
+        }
+
+        let beforeOf = stem[..<ofRange.lowerBound]
+        guard let dashIndex = beforeOf.lastIndex(of: "-") else {
+            return nil
+        }
+        let prefix = String(beforeOf[..<dashIndex])
+        let indexPart = beforeOf[beforeOf.index(after: dashIndex)...]
+        guard !prefix.isEmpty,
+              !indexPart.isEmpty,
+              indexPart.count == totalPart.count,
+              indexPart.allSatisfy(\.isASCII),
+              indexPart.allSatisfy(\.isNumber),
+              let shardIndex = Int(indexPart),
+              shardIndex >= 1,
+              shardIndex <= total
+        else {
+            return nil
+        }
+
+        return ParsedShardFilename(
+            prefix: prefix,
+            index: shardIndex,
+            total: total,
+            digitWidth: totalPart.count
         )
     }
 
@@ -383,6 +542,7 @@ public struct ModelCacheInspector: Sendable {
 
     private func readSafeRefCommitHash(repoDir: URL, refName: String) -> String? {
         guard !refName.isEmpty,
+              !refName.contains("\0"),
               !refName.contains(".."),
               !refName.contains("\\"),
               !refName.hasPrefix("/")
@@ -390,16 +550,30 @@ public struct ModelCacheInspector: Sendable {
             return nil
         }
 
-        let refFile = repoDir
-            .appendingPathComponent("refs", isDirectory: true)
-            .appendingPathComponent(refName, isDirectory: false)
+        let refsDir = repoDir.appendingPathComponent("refs", isDirectory: true).standardizedFileURL
+        let refFile = refsDir.appendingPathComponent(refName, isDirectory: false).standardizedFileURL
+        guard Self.isPath(refFile.path, strictlyInsideDirectory: refsDir.path) else {
+            return nil
+        }
+
+        // Verify via `lstat` that refs/<name> is an ordinary regular file (not a symlink) <= 256 bytes.
+        guard let st = lstatEntry(atPath: refFile.path),
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0,
+              st.st_size <= 256
+        else {
+            return nil
+        }
+
         guard let raw = try? String(contentsOf: refFile, encoding: .utf8) else {
             return nil
         }
         let commitHash = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !commitHash.isEmpty,
+              !commitHash.contains("\0"),
               !commitHash.contains("/"),
               !commitHash.contains("\\"),
+              !commitHash.contains(where: \.isWhitespace),
               commitHash != ".",
               commitHash != ".."
         else {
@@ -419,6 +593,17 @@ public struct ModelCacheInspector: Sendable {
         return st
     }
 
+    private func lstatEntry(atPath path: String) -> Darwin.stat? {
+        var st = Darwin.stat()
+        let result: Int32 = path.withCString { cPath in
+            lstat(cPath, &st)
+        }
+        guard result == 0 else {
+            return nil
+        }
+        return st
+    }
+
     private func isResolvableRegularFile(atPath path: String) -> Bool {
         guard let st = statEntry(atPath: path) else { return false }
         return (st.st_mode & S_IFMT) == S_IFREG
@@ -427,6 +612,29 @@ public struct ModelCacheInspector: Sendable {
     private func isExistingDirectory(_ url: URL) -> Bool {
         guard let st = statEntry(atPath: url.path) else { return false }
         return (st.st_mode & S_IFMT) == S_IFDIR
+    }
+
+    private static func isSafeRelativeShardPath(_ relativePath: String) -> Bool {
+        guard !relativePath.isEmpty,
+              !relativePath.hasPrefix("/"),
+              !relativePath.contains("\\"),
+              !relativePath.contains("\0")
+        else {
+            return false
+        }
+        let components = relativePath.split(separator: "/", omittingEmptySubsequences: false)
+        guard !components.isEmpty else { return false }
+        for component in components {
+            if component.isEmpty || component == "." || component == ".." {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func isPath(_ path: String, strictlyInsideDirectory dirPath: String) -> Bool {
+        let normalizedDir = dirPath.hasSuffix("/") ? dirPath : dirPath + "/"
+        return path.hasPrefix(normalizedDir) && path.count > normalizedDir.count
     }
 
     private static func isSafeRepoIdentifier(_ repoID: String) -> Bool {
@@ -457,8 +665,9 @@ public protocol ModelDownloadService: Sendable {
     ) async throws -> URL
 }
 
-/// Default `mlx-swift-lm` model download service respecting `HardwareProfile.mlxCacheLimitBytes`
-/// and immediately releasing resident Metal weights and allocator buffers once weights are cached.
+/// Default `mlx-swift-lm` file download service using `MLXLMCommon.resolve(...)` backed by
+/// `HubClient(cache: HubCache(cacheDirectory:))`. Downloads model and tokenizer files straight
+/// to disk with zero Metal GPU allocation and zero mutation of global `MLX.Memory` state.
 public struct MLXModelDownloadService: ModelDownloadService {
     public let hardwareProfile: HardwareProfile
     public let cacheInspector: ModelCacheInspector
@@ -492,43 +701,17 @@ public struct MLXModelDownloadService: ModelDownloadService {
             }
         }
 
-        // Apply hardware-aware Metal cache cap before loading weights.
-        Memory.cacheLimit = hardwareProfile.mlxCacheLimitBytes
-        Memory.peakMemory = 0
-
-        let progressHandlers = LoadProgressHandlers(
-            download: { progress in
+        let hubClient = HubClient(cache: HubCache(cacheDirectory: cacheInspector.hubCacheDirectory))
+        let downloader = #hubDownloader(hubClient)
+        let resolved = try await MLXLMCommon.resolve(
+            configuration: configuration,
+            from: downloader,
+            useLatest: false,
+            progressHandler: { progress in
                 let clamped = min(1.0, max(0.0, progress.fractionCompleted))
                 onProgress(clamped)
             }
         )
-
-        defer {
-            Memory.clearCache()
-        }
-
-        // Scope `ModelContainer` tightly so its weight buffers are released BEFORE `Memory.clearCache()`.
-        do {
-            let container: ModelContainer
-            do {
-                container = try await LLMModelFactory.shared.loadContainer(
-                    from: #hubDownloader(),
-                    using: #huggingFaceTokenizerLoader(),
-                    configuration: configuration,
-                    progress: progressHandlers
-                )
-            } catch ModelFactoryError.unsupportedModelType, ModelFactoryError.unsupportedProcessorType {
-                container = try await loadModelContainer(
-                    from: #hubDownloader(),
-                    using: #huggingFaceTokenizerLoader(),
-                    configuration: configuration,
-                    progress: progressHandlers
-                )
-            }
-            _ = container
-        }
-
-        Memory.clearCache()
 
         try Task.checkCancellation()
         onProgress(1.0)
@@ -536,6 +719,6 @@ public struct MLXModelDownloadService: ModelDownloadService {
         if case .cached(let cachedDirectory, _) = cacheInspector.status(for: modelReference) {
             return cachedDirectory
         }
-        return cacheInspector.repositoryDirectory(for: modelReference) ?? cacheInspector.hubCacheDirectory
+        return resolved.modelDirectory.standardizedFileURL
     }
 }

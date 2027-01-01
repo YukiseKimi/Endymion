@@ -85,15 +85,18 @@ public struct BenchmarkEntry: Codable, Sendable, Equatable {
         meanGenerationTokensPerSecond: Double,
         peakMemoryMiB: Double
     ) {
+        let sanitizedRuns = max(0, runs)
         let sanitizedPeak = peakMemoryMiB.isFinite ? max(0, peakMemoryMiB) : 0
         self.modelReference = modelReference
         self.hardwareProfile = hardwareProfile
-        self.runs = max(0, runs)
+        self.runs = sanitizedRuns
         self.meanLoadSeconds = meanLoadSeconds.isFinite ? max(0, meanLoadSeconds) : 0
         self.meanPromptTokensPerSecond = meanPromptTokensPerSecond.isFinite ? max(0, meanPromptTokensPerSecond) : 0
         self.meanGenerationTokensPerSecond = meanGenerationTokensPerSecond.isFinite ? max(0, meanGenerationTokensPerSecond) : 0
         self.peakMemoryMiB = sanitizedPeak
-        self.within16GBCompanionBudget = sanitizedPeak < Self.companion16GBBudgetMiB
+        self.within16GBCompanionBudget = sanitizedRuns > 0
+            && peakMemoryMiB.isFinite
+            && sanitizedPeak < Self.companion16GBBudgetMiB
     }
 
     /// Aggregates one or more per-run samples into mean load/throughput metrics and max peak memory.
@@ -323,21 +326,27 @@ public enum BenchmarkRunner {
         clearCache: CacheClearer,
         sampleRunner: SampleRunner
     ) async throws -> BenchmarkEntry {
+        let effectiveRuns = max(1, configuration.runs)
+        let effectiveMaxTokens = max(1, configuration.maxTokens)
         let request = SmokeRunRequest(
             modelID: modelReference,
             prompt: configuration.prompt,
-            maxTokens: configuration.maxTokens,
+            maxTokens: effectiveMaxTokens,
             temperature: configuration.temperature,
             disableThinking: configuration.disableThinking
         )
 
         var samples: [BenchmarkSample] = []
-        samples.reserveCapacity(configuration.runs)
+        samples.reserveCapacity(effectiveRuns)
 
-        for runIndex in 1...configuration.runs {
+        defer {
+            clearCache()
+        }
+
+        for runIndex in 1...effectiveRuns {
             try Task.checkCancellation()
             clearCache()
-            onProgress?("[\(modelReference)] Run \(runIndex)/\(configuration.runs)...")
+            onProgress?("[\(modelReference)] Run \(runIndex)/\(effectiveRuns)...")
             let sample = try await sampleRunner(request, hardwareProfile, runIndex)
             samples.append(sample)
             clearCache()

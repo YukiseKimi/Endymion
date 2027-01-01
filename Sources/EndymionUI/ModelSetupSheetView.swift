@@ -87,19 +87,25 @@ public struct ModelSetupSheetView: View {
             Text("Qwen 3.5 Presets for This Mac")
                 .font(.headline)
 
-            Text("Models download once into your local Hugging Face cache (`\(model.modelCacheInspector.hubCacheDirectory.path)`) and run 100% offline thereafter.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Models download once into your local Hugging Face cache and run 100% offline thereafter.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(model.modelCacheInspector.hubCacheDirectory.path)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
 
             VStack(spacing: 8) {
                 ForEach(model.availableModelPresets) { preset in
                     ModelPresetRowView(
+                        model: model,
                         preset: preset,
                         status: model.modelCacheStatuses[preset] ?? .notCached,
                         isActive: model.customLocalModelPath == nil && model.selectedModelPreset == preset,
                         isDownloadingThisPreset: model.downloadingPreset == preset,
                         isAnyDownloadActive: model.downloadingPreset != nil,
-                        downloadProgress: model.downloadingPreset == preset ? model.downloadProgress : 0.0,
                         onSelect: {
                             model.selectModelPreset(preset)
                         },
@@ -107,9 +113,6 @@ public struct ModelSetupSheetView: View {
                             Task {
                                 await model.downloadModel(preset)
                             }
-                        },
-                        onCancelDownload: {
-                            model.cancelModelDownload()
                         }
                     )
                 }
@@ -122,7 +125,7 @@ public struct ModelSetupSheetView: View {
             Text("Local Fused / Quantized Checkpoint")
                 .font(.headline)
 
-            Text("Run a Milestone 6 fused LoRA/DoRA export or custom 4-bit MLX checkpoint folder containing `config.json` and `.safetensors` weights directly inside EndymionApp.")
+            Text("Run a fused LoRA/DoRA export or custom 4-bit MLX checkpoint folder containing config.json and .safetensors weights directly inside EndymionApp.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -163,7 +166,7 @@ public struct ModelSetupSheetView: View {
                         Spacer()
                     }
                 } else {
-                    Text("No custom local checkpoint selected. Using preset `\(model.selectedModelPreset.shortLabel)`.")
+                    Text("No custom local checkpoint selected. Using preset \(model.selectedModelPreset.shortLabel).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -271,17 +274,17 @@ public struct ModelSetupSheetView: View {
     }
 }
 
-/// Isolated row view for one `ModelPreset` so progress updates invalidate only the downloading row.
+/// Isolated row view for one `ModelPreset`; delegates live `downloadProgress` reads
+/// strictly to `PresetDownloadProgressView` so ticks never invalidate `ModelSetupSheetView.body`.
 private struct ModelPresetRowView: View {
+    let model: TutorWorkspaceModel
     let preset: ModelPreset
     let status: ModelCacheStatus
     let isActive: Bool
     let isDownloadingThisPreset: Bool
     let isAnyDownloadActive: Bool
-    let downloadProgress: Double
     let onSelect: () -> Void
     let onDownload: () -> Void
-    let onCancelDownload: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -313,19 +316,7 @@ private struct ModelPresetRowView: View {
             }
 
             if isDownloadingThisPreset {
-                HStack(spacing: 10) {
-                    ProgressView(value: downloadProgress)
-                        .progressViewStyle(.linear)
-
-                    Text("\(Int((downloadProgress * 100).rounded()))%")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 36, alignment: .trailing)
-
-                    Button("Cancel", role: .cancel, action: onCancelDownload)
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                }
+                PresetDownloadProgressView(model: model, preset: preset)
             }
         }
         .padding(12)
@@ -365,6 +356,30 @@ private struct ModelPresetRowView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
             .disabled(isAnyDownloadActive)
+        }
+    }
+}
+
+/// Tiny leaf view reading `model.downloadProgress` so high-frequency progress updates
+/// re-render only the progress bar and percentage text.
+private struct PresetDownloadProgressView: View {
+    let model: TutorWorkspaceModel
+    let preset: ModelPreset
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ProgressView("Downloading \(preset.shortLabel)", value: model.downloadProgress)
+                .progressViewStyle(.linear)
+                .labelsHidden()
+
+            Text("\(Int((model.downloadProgress * 100).rounded()))%")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 36, alignment: .trailing)
+
+            Button("Cancel", role: .cancel, action: model.cancelModelDownload)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
         }
     }
 }

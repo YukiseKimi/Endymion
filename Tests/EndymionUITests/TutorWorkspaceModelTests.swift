@@ -16,12 +16,18 @@ private actor UIMockInferenceEngine: InferenceEngine {
 
     let label: String
     private let handler: Handler
+    private let onUnload: (@Sendable () async -> Void)?
     private var callIndex = 0
     private var requests: [InferenceTurnRequest] = []
     private var unloadCount = 0
 
-    init(label: String = "default", responses: [InferenceTurnResponse]) {
+    init(
+        label: String = "default",
+        responses: [InferenceTurnResponse],
+        onUnload: (@Sendable () async -> Void)? = nil
+    ) {
         self.label = label
+        self.onUnload = onUnload
         self.handler = { index, _, onChunk in
             let response = index < responses.count
                 ? responses[index]
@@ -33,8 +39,13 @@ private actor UIMockInferenceEngine: InferenceEngine {
         }
     }
 
-    init(label: String = "custom", handler: @escaping Handler) {
+    init(
+        label: String = "custom",
+        onUnload: (@Sendable () async -> Void)? = nil,
+        handler: @escaping Handler
+    ) {
         self.label = label
+        self.onUnload = onUnload
         self.handler = handler
     }
 
@@ -58,6 +69,9 @@ private actor UIMockInferenceEngine: InferenceEngine {
 
     func unload() async {
         unloadCount += 1
+        if let onUnload {
+            await onUnload()
+        }
     }
 
     func recordedRequests() -> [InferenceTurnRequest] {
@@ -1181,5 +1195,344 @@ struct TutorWorkspaceModelTests {
         #expect(model.errorMessage == nil)
         #expect(downloadCancelled.withLock { $0 } == true)
         #expect(await engine.recordedUnloadCount() == 1)
+    }
+
+    @Test("Rapid double-tap downloadModel is ignored, preset switch awaits prior cancellation without overlap, and cancel sets statusMessage")
+    func downloadModelDoubleTapSwitchAndCancellationStatus() async throws {
+        let hubRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("endymion-ui-doubletap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: hubRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: hubRoot) }
+
+        actor UncancellableGate {
+            private var opened = false
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+
+            func wait() async {
+                if opened { return }
+                await withCheckedContinuation { continuation in
+                    waiters.append(continuation)
+                }
+            }
+
+            func open() {
+                opened = true
+                let pending = waiters
+                waiters.removeAll()
+                for waiter in pending {
+                    waiter.resume()
+                }
+            }
+        }
+
+        let (firstEnteredStream, firstEnteredCont) = AsyncStream<Void>.makeStream()
+        let cleanupGate = UncancellableGate()
+        let invocationCount = Mutex(0)
+        let activeDownloads = Mutex(0)
+        let maxConcurrentDownloads = Mutex(0)
+        let events = Mutex<[String]>([])
+
+        let downloader = MockModelDownloadService { modelRef, onProgress in
+            let count = invocationCount.withLock { c -> Int in
+                c += 1
+                return c
+            }
+            let current = activeDownloads.withLock { c -> Int in
+                c += 1
+                return c
+            }
+            maxConcurrentDownloads.withLock { $0 = max($0, current) }
+            events.withLock { $0.append("start:\(modelRef)") }
+            defer {
+                activeDownloads.withLock { $0 -= 1 }
+                events.withLock { $0.append("end:\(modelRef)") }
+            }
+
+            onProgress(0.2)
+            if count == 1 {
+                firstEnteredCont.yield()
+                // Hold cancellation cleanup until test proves second download waits for task 1 exit
+                do {
+                    try await Task.sleep(for: .seconds(5))
+                } catch is CancellationError {
+                    await cleanupGate.wait()
+                    throw CancellationError()
+                }
+            }
+
+            let snapDir = try populateFakeHFCache(hubRoot: hubRoot, repoID: modelRef, weightBytes: 1_024)
+            onProgress(1.0)
+            return snapDir
+        }
+
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+        let model = TutorWorkspaceModel(
+            memoryStore: store,
+            ragPipeline: rag,
+            engine: UIMockInferenceEngine(responses: []),
+            modelCacheInspector: ModelCacheInspector(hubCacheDirectory: hubRoot),
+            modelDownloadService: downloader
+        )
+
+        // 1. Start downloading 4B
+        let firstTask = Task { @MainActor in
+            await model.downloadModel(.companionFast4B)
+        }
+        for await _ in firstEnteredStream {
+            break
+        }
+        #expect(model.downloadingPreset == .companionFast4B)
+
+        // 2. Rapid double-tap on SAME preset must return immediately without cancelling or calling service again
+        await model.downloadModel(.companionFast4B)
+        #expect(invocationCount.withLock { $0 } == 1)
+        #expect(model.downloadingPreset == .companionFast4B)
+
+        // 3. Switching to 9B cancels 4B and WAITS for 4B cleanup before starting 9B (zero concurrent overlap!)
+        let secondTask = Task { @MainActor in
+            await model.downloadModel(.companionDeep9B)
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        // 9B must still be waiting for 4B to exit before invoking service a second time
+        #expect(invocationCount.withLock { $0 } == 1)
+        #expect(model.downloadingPreset == .companionDeep9B)
+
+        await cleanupGate.open()
+        await firstTask.value
+        await secondTask.value
+
+        #expect(invocationCount.withLock { $0 } == 2)
+        #expect(maxConcurrentDownloads.withLock { $0 } == 1)
+        #expect(events.withLock { $0 } == [
+            "start:\(ModelPreset.companionFast4B.modelID)",
+            "end:\(ModelPreset.companionFast4B.modelID)",
+            "start:\(ModelPreset.companionDeep9B.modelID)",
+            "end:\(ModelPreset.companionDeep9B.modelID)"
+        ])
+        #expect(model.modelCacheStatuses[.companionDeep9B]?.isCached == true)
+        #expect(model.downloadingPreset == nil)
+
+        // 4. Explicit cancelModelDownload sets statusMessage feedback immediately
+        let (thirdEnteredStream, thirdEnteredCont) = AsyncStream<Void>.makeStream()
+        let cancellableDownloader = MockModelDownloadService { _, _ in
+            thirdEnteredCont.yield()
+            try await Task.sleep(for: .seconds(5))
+            return hubRoot
+        }
+        let cancelModel = TutorWorkspaceModel(
+            memoryStore: store,
+            ragPipeline: rag,
+            engine: UIMockInferenceEngine(responses: []),
+            modelCacheInspector: ModelCacheInspector(hubCacheDirectory: hubRoot),
+            modelDownloadService: cancellableDownloader
+        )
+        let thirdTask = Task { @MainActor in
+            await cancelModel.downloadModel(.companionFast4B)
+        }
+        for await _ in thirdEnteredStream {
+            break
+        }
+        cancelModel.cancelModelDownload()
+        #expect(cancelModel.statusMessage == "Cancelled download for Fast 4B.")
+        await thirdTask.value
+    }
+
+    @Test("selectCustomLocalModel mid-stream handles empty-goal startNewSession error and flushes queued swap on valid startNewSession")
+    func midStreamSelectCustomLocalModelWithStartNewSessionPaths() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("endymion-ui-midstream-newsession-\(UUID().uuidString)", isDirectory: true)
+        let validDir = tempRoot.appendingPathComponent("fused-ckpt", isDirectory: true)
+        try FileManager.default.createDirectory(at: validDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        try Data("{}".utf8).write(to: validDir.appendingPathComponent("config.json"))
+        try Data(repeating: 0x44, count: 1_024).write(to: validDir.appendingPathComponent("model.safetensors"))
+
+        // Case A: Empty topicGoal throws WITHOUT cancelling Turn 1 or losing queued local checkpoint swap
+        do {
+            let (enteredStream, enteredCont) = AsyncStream<Void>.makeStream()
+            let presetEngine = UIMockInferenceEngine(label: "preset-a") { _, _, onChunk in
+                enteredCont.yield()
+                try await Task.sleep(for: .milliseconds(80))
+                onChunk?("Turn 1 completed")
+                return InferenceTurnResponse(answerText: "Turn 1 completed")
+            }
+            let customEngine = UIMockInferenceEngine(
+                label: "custom-a",
+                responses: [InferenceTurnResponse(answerText: "Turn 2 on custom after failed newSession")]
+            )
+
+            let db = try EndymionDatabase.inMemory()
+            let store = MemoryStore(database: db)
+            let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+            let model = TutorWorkspaceModel(
+                memoryStore: store,
+                ragPipeline: rag,
+                engineFactory: { _, _ in presetEngine },
+                customModelEngineFactory: { _, _ in customEngine },
+                modelCacheInspector: ModelCacheInspector(hubCacheDirectory: tempRoot.appendingPathComponent("hub-a"))
+            )
+            try await model.loadInitialState()
+            _ = try await model.startNewSession(topicGoal: "Initial Topic", conceptID: "init-topic")
+
+            let turn1Task = Task { @MainActor in
+                try await model.sendMessage("Turn 1 prompt")
+            }
+            for await _ in enteredStream {
+                break
+            }
+
+            try model.selectCustomLocalModel(at: validDir)
+
+            // Empty topicGoal must throw BEFORE cancelling active send!
+            await #expect(throws: TutorWorkspaceError.emptyTopicGoal) {
+                _ = try await model.startNewSession(topicGoal: "   ")
+            }
+            #expect(model.isSending == true)
+
+            let turn1 = try await turn1Task.value
+            #expect(turn1.answerText == "Turn 1 completed")
+
+            let turn2 = try await model.sendMessage("Turn 2 prompt")
+            #expect(turn2.answerText == "Turn 2 on custom after failed newSession")
+            #expect(await customEngine.recordedRequests().count == 1)
+        }
+
+        // Case B: Valid startNewSession mid-stream cancels Turn 1 AND flushes queued local checkpoint swap immediately
+        do {
+            let (enteredStream, enteredCont) = AsyncStream<Void>.makeStream()
+            let presetEngine = UIMockInferenceEngine(label: "preset-b") { _, _, _ in
+                enteredCont.yield()
+                try await Task.sleep(for: .seconds(5))
+                return InferenceTurnResponse(answerText: "Should be cancelled")
+            }
+            let customEngine = UIMockInferenceEngine(
+                label: "custom-b",
+                responses: [InferenceTurnResponse(answerText: "Fresh session on flushed custom checkpoint")]
+            )
+
+            let db = try EndymionDatabase.inMemory()
+            let store = MemoryStore(database: db)
+            let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+            let model = TutorWorkspaceModel(
+                memoryStore: store,
+                ragPipeline: rag,
+                engineFactory: { _, _ in presetEngine },
+                customModelEngineFactory: { _, _ in customEngine },
+                modelCacheInspector: ModelCacheInspector(hubCacheDirectory: tempRoot.appendingPathComponent("hub-b"))
+            )
+            try await model.loadInitialState()
+            _ = try await model.startNewSession(topicGoal: "Old Topic", conceptID: "old-topic")
+
+            let turn1Task = Task { @MainActor in
+                try await model.sendMessage("Slow turn 1")
+            }
+            for await _ in enteredStream {
+                break
+            }
+
+            try model.selectCustomLocalModel(at: validDir)
+            let freshSession = try await model.startNewSession(topicGoal: "Fresh Topic", conceptID: "fresh-topic")
+            #expect(freshSession.modelID == validDir.standardizedFileURL.path)
+
+            do {
+                _ = try await turn1Task.value
+                Issue.record("Expected Turn 1 to be cancelled by valid startNewSession")
+            } catch is CancellationError {
+                // Expected
+            }
+
+            for _ in 0..<20 {
+                if await presetEngine.recordedUnloadCount() > 0 { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(await presetEngine.recordedUnloadCount() == 1)
+
+            // New session must route directly to customEngine (not stuck on presetEngine!)
+            let freshTurn = try await model.sendMessage("Teach me fresh topic")
+            #expect(freshTurn.answerText == "Fresh session on flushed custom checkpoint")
+            #expect(await customEngine.recordedRequests().count == 1)
+        }
+    }
+
+    @Test("clearCustomLocalModel applies state before awaiting unload so concurrent selectModelPreset is never clobbered")
+    func clearCustomLocalModelReentrancyPreservesNewerSelection() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("endymion-ui-clear-reentrant-\(UUID().uuidString)", isDirectory: true)
+        let validDir = tempRoot.appendingPathComponent("fused-reentrant", isDirectory: true)
+        try FileManager.default.createDirectory(at: validDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        try Data("{}".utf8).write(to: validDir.appendingPathComponent("config.json"))
+        try Data(repeating: 0x55, count: 1_024).write(to: validDir.appendingPathComponent("model.safetensors"))
+
+        let (unloadEnteredStream, unloadEnteredCont) = AsyncStream<Void>.makeStream()
+        let (resumeUnloadStream, resumeUnloadCont) = AsyncStream<Void>.makeStream()
+
+        let engine4B = UIMockInferenceEngine(
+            label: "4B",
+            responses: [InferenceTurnResponse(answerText: "From 4B")]
+        )
+        let engine9B = UIMockInferenceEngine(
+            label: "9B",
+            responses: [InferenceTurnResponse(answerText: "From 9B after concurrent switch")]
+        )
+        let customEngine = UIMockInferenceEngine(
+            label: "custom-slow-unload",
+            responses: [],
+            onUnload: {
+                unloadEnteredCont.yield()
+                for await _ in resumeUnloadStream {
+                    break
+                }
+            }
+        )
+
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+        let model = TutorWorkspaceModel(
+            memoryStore: store,
+            ragPipeline: rag,
+            engineFactory: { preset, _ in
+                preset == .companionDeep9B ? engine9B : engine4B
+            },
+            customModelEngineFactory: { _, _ in customEngine },
+            hardwareProfile: HardwareProfile.detect(physicalMemoryBytes: 16 * (1 << 30)),
+            initialModelPreset: .companionFast4B,
+            modelCacheInspector: ModelCacheInspector(hubCacheDirectory: tempRoot.appendingPathComponent("hub"))
+        )
+        try await model.loadInitialState()
+        _ = try await model.startNewSession(topicGoal: "Reentrancy Test", conceptID: "reentrancy-test")
+
+        try model.selectCustomLocalModel(at: validDir)
+        #expect(model.customLocalModelPath == validDir.standardizedFileURL.path)
+
+        let clearTask = Task { @MainActor in
+            await model.clearCustomLocalModel()
+        }
+        for await _ in unloadEnteredStream {
+            break
+        }
+
+        // While clearCustomLocalModel is suspended in `await customEngine.unload()`,
+        // user selects Deep 9B!
+        model.selectModelPreset(.companionDeep9B)
+        #expect(model.selectedModelPreset == .companionDeep9B)
+        #expect(model.activeSession?.modelID == ModelPreset.companionDeep9B.modelID)
+
+        // Allow customEngine.unload() to complete; clearCustomLocalModel MUST NOT clobber Deep 9B!
+        resumeUnloadCont.yield()
+        await clearTask.value
+
+        #expect(model.selectedModelPreset == .companionDeep9B)
+        #expect(model.customLocalModelPath == nil)
+        #expect(model.activeSession?.modelID == ModelPreset.companionDeep9B.modelID)
+
+        let turn = try await model.sendMessage("Verify active engine is still Deep 9B")
+        #expect(turn.answerText == "From 9B after concurrent switch")
+        #expect(await engine9B.recordedRequests().count == 1)
     }
 }

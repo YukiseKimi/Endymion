@@ -5,6 +5,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
+trap 'rm -f "${REPO_ROOT}/default.profraw"' EXIT
+
 echo "=== Endymion Open-Source Release Verification ==="
 echo "Repository: ${REPO_ROOT}"
 echo ""
@@ -38,7 +40,12 @@ FORBIDDEN_MATCHES=()
 while IFS= read -r -d '' tracked_file; do
     lower_file="$(printf '%s' "${tracked_file}" | tr '[:upper:]' '[:lower:]')"
     case "${lower_file}" in
-        *.pdf|*.sqlite|*.sqlite-*|*.sqlite3|*.safetensors|*.profraw|training/data/*|training/runs/*)
+        *.pdf|*.sqlite|*.sqlite-*|*.sqlite3|*.db|*.db-*|\
+        *.safetensors|*.gguf|*.npz|*.pt|*.pth|*.metallib|*.profraw|\
+        training/data/*|training/runs/*|training/output/*|\
+        models/*|adapters/*|checkpoints/*|\
+        user-library/*|data/private/*|sessions/*|\
+        claude.local.md|.claude/settings.local.json)
             FORBIDDEN_MATCHES+=("${tracked_file}")
             ;;
     esac

@@ -129,6 +129,9 @@ public struct LearnerSettingsView: View {
         }
         .formStyle(.grouped)
         .frame(minWidth: 520, minHeight: 480)
+        .onAppear {
+            model.refreshModelCacheStatuses()
+        }
         .onChange(of: model.learnerProfile) { _, updated in
             syncFromProfile(updated)
         }

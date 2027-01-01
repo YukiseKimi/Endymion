@@ -67,6 +67,11 @@ private final class ProgressReporter: @unchecked Sendable {
     func report(_ fraction: Double) {
         let percent = min(100, max(0, Int((fraction * 100.0).rounded())))
         let shouldPrint = lock.withLock { () -> Bool in
+            if percent < lastReportedPercent {
+                // New download started (e.g., comparison model in `benchmark`); reset progress floor.
+                lastReportedPercent = percent
+                return true
+            }
             guard percent >= lastReportedPercent + 10 || (percent == 100 && lastReportedPercent < 100) else {
                 return false
             }
@@ -208,11 +213,15 @@ struct EndymionCLIMain {
             case "--model":
                 index += 1
                 guard index < args.count else { throw CLIParseError.missingValue(flag) }
-                options.configuration.primaryModelReference = args[index]
+                let value = args[index].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !value.isEmpty else { throw CLIParseError.missingValue(flag) }
+                options.configuration.primaryModelReference = value
             case "--compare-model":
                 index += 1
                 guard index < args.count else { throw CLIParseError.missingValue(flag) }
-                options.configuration.compareModelReference = args[index]
+                let value = args[index].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !value.isEmpty else { throw CLIParseError.missingValue(flag) }
+                options.configuration.compareModelReference = value
             case "--runs":
                 index += 1
                 guard index < args.count else { throw CLIParseError.missingValue(flag) }
@@ -234,7 +243,9 @@ struct EndymionCLIMain {
             case "--out":
                 index += 1
                 guard index < args.count else { throw CLIParseError.missingValue(flag) }
-                options.outPath = args[index]
+                let value = args[index].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !value.isEmpty else { throw CLIParseError.missingValue(flag) }
+                options.outPath = value
             case "--temperature", "--temp":
                 index += 1
                 guard index < args.count else { throw CLIParseError.missingValue(flag) }
@@ -284,6 +295,9 @@ struct EndymionCLIMain {
           --runs <int>               Measured iterations per model (default: 3)
           --max-tokens <int>         Maximum tokens generated per run (default: 160)
           --prompt <text>            Custom benchmark prompt
+          --temperature <float>      Sampling temperature >= 0.0 (default: 0.0 for reproducible throughput)
+          --enable-thinking          Allow Qwen 3.5 <think> reasoning tokens during benchmark runs
+          --disable-thinking         Disable <think> tokens for reproducible throughput (default)
           --out <json-path>          Write structured BenchmarkReport JSON to disk
         """)
     }

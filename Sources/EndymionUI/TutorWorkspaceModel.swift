@@ -6,6 +6,7 @@ import EndymionRAG
 import EndymionTools
 import Foundation
 import Observation
+import Synchronization
 
 /// Typed UI workspace errors surfaced by ``TutorWorkspaceModel``.
 public enum TutorWorkspaceError: Error, LocalizedError, Sendable, Equatable {
@@ -68,6 +69,7 @@ public final class TutorWorkspaceModel {
     @ObservationIgnored private var pendingCustomModelSwapPath: String?
     @ObservationIgnored private var activeDownloadTask: Task<URL, Error>?
     @ObservationIgnored private var downloadGeneration: UInt64 = 0
+    @ObservationIgnored private let activeSecurityScopedModelURL = Mutex<URL?>(nil)
 
     // MARK: - Observable Workspace State
 
@@ -318,6 +320,12 @@ public final class TutorWorkspaceModel {
 
     deinit {
         watchdog?.removeObserver(watchdogObserverID)
+        let scopedURL = activeSecurityScopedModelURL.withLock { current -> URL? in
+            let old = current
+            current = nil
+            return old
+        }
+        scopedURL?.stopAccessingSecurityScopedResource()
     }
 
     // MARK: - State Loading, Refresh & Clean Shutdown
@@ -352,12 +360,14 @@ public final class TutorWorkspaceModel {
     }
 
     /// Cancels any in-flight turn or model download, stops OS memory-pressure observation,
-    /// flushes SQLite bookkeeping, and unloads resident MLX model/embedder caches cleanly before exit.
+    /// releases security-scoped file access, flushes SQLite bookkeeping, and unloads resident
+    /// MLX model/embedder caches cleanly before exit.
     public func shutdown() async {
         pendingOrchestratorRebuild = false
         pendingCustomModelSwapPath = nil
         cancelModelDownload()
-        cancelActiveSend()
+        cancelActiveSend(flushPendingUpdates: false)
+        replaceSecurityScopedModelURL(with: nil)
         watchdog?.stop()
         if let orchestrator = activeOrchestrator {
             await orchestrator.flushBookkeeping()
@@ -385,16 +395,41 @@ public final class TutorWorkspaceModel {
     }
 
     /// Downloads `preset` into the local Hugging Face cache via `modelDownloadService`,
-    /// reporting FIFO progress on `@MainActor`, guarding against stale completions via a
-    /// monotonic generation counter, and refreshing `modelCacheStatuses` upon completion.
+    /// ignoring rapid double-taps for the same preset, cleanly awaiting prior download cancellation
+    /// before switching presets, reporting FIFO progress on `@MainActor`, and refreshing
+    /// `modelCacheStatuses` upon completion.
     public func downloadModel(_ preset: ModelPreset) async {
-        cancelModelDownload()
+        if downloadingPreset == preset {
+            return
+        }
+
+        let priorTask = activeDownloadTask
+        if priorTask != nil {
+            activeDownloadTask?.cancel()
+            activeDownloadTask = nil
+        }
 
         downloadGeneration &+= 1
         let myGeneration = downloadGeneration
         downloadingPreset = preset
         downloadProgress = 0.0
         errorMessage = nil
+
+        defer {
+            if self.downloadGeneration == myGeneration {
+                self.activeDownloadTask = nil
+                self.downloadingPreset = nil
+                self.downloadProgress = 0.0
+            }
+        }
+
+        // Wait for any cancelled prior download to exit before touching the shared Hub cache.
+        if let priorTask {
+            _ = try? await priorTask.value
+            guard self.downloadGeneration == myGeneration, !Task.isCancelled else {
+                return
+            }
+        }
 
         let (progressStream, progressContinuation) = AsyncStream<Double>.makeStream()
         let progressConsumer = Task { @MainActor [weak self] in
@@ -417,11 +452,6 @@ public final class TutorWorkspaceModel {
 
         defer {
             progressContinuation.finish()
-            if self.downloadGeneration == myGeneration {
-                self.activeDownloadTask = nil
-                self.downloadingPreset = nil
-                self.downloadProgress = 0.0
-            }
         }
 
         do {
@@ -456,30 +486,34 @@ public final class TutorWorkspaceModel {
         }
     }
 
-    /// Cancels any active model download immediately and suppresses stale progress/completion writes.
+    /// Cancels any active model download immediately, surfaces cancellation status,
+    /// and suppresses stale progress/completion writes.
     public func cancelModelDownload() {
         guard activeDownloadTask != nil || downloadingPreset != nil else { return }
+        let cancelledPreset = downloadingPreset
         downloadGeneration &+= 1
         activeDownloadTask?.cancel()
         activeDownloadTask = nil
         downloadingPreset = nil
         downloadProgress = 0.0
+        if let cancelledPreset {
+            statusMessage = "Cancelled download for \(cancelledPreset.shortLabel)."
+        }
     }
 
     /// Validates a local fused or quantized MLX checkpoint directory via `ModelCacheInspector`,
-    /// rejects invalid or missing checkpoints cleanly, swaps and unloads the previous engine,
-    /// and rebuilds any active orchestrator preserving conversation history (or defers cleanly if `isSending`).
+    /// retains any security-scoped resource access until cleared/replaced/shutdown, rejects invalid
+    /// checkpoints cleanly, swaps and unloads the previous engine, and rebuilds any active
+    /// orchestrator preserving conversation history (or defers cleanly if `isSending`).
     public func selectCustomLocalModel(at url: URL) throws {
         let scoped = url.startAccessingSecurityScopedResource()
-        defer {
-            if scoped {
-                url.stopAccessingSecurityScopedResource()
-            }
-        }
 
         let standardizedPath = url.standardizedFileURL.path
         let status = modelCacheInspector.status(for: standardizedPath)
         guard case .cached(let directory, let sizeBytes) = status else {
+            if scoped {
+                url.stopAccessingSecurityScopedResource()
+            }
             let reason: String
             switch status {
             case .invalidLocalPath(let detail):
@@ -494,10 +528,23 @@ public final class TutorWorkspaceModel {
 
         let validatedStatus = ModelCacheStatus.cached(directory: directory, sizeBytes: sizeBytes)
         if customLocalModelPath == directory.path && pendingCustomModelSwapPath == nil {
+            if scoped {
+                let alreadyHoldingScope = activeSecurityScopedModelURL.withLock { current -> Bool in
+                    if current == nil {
+                        current = url
+                        return false
+                    }
+                    return true
+                }
+                if alreadyHoldingScope {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
             customLocalModelStatus = validatedStatus
             return
         }
 
+        replaceSecurityScopedModelURL(with: scoped ? url : nil)
         customLocalModelPath = directory.path
         customLocalModelStatus = validatedStatus
         errorMessage = nil
@@ -525,17 +572,18 @@ public final class TutorWorkspaceModel {
     }
 
     /// Clears any active custom local checkpoint override and reverts cleanly to `selectedModelPreset`,
-    /// unloading the previous checkpoint engine and preserving active session history.
+    /// applying all workspace/orchestrator state updates BEFORE awaiting `previousEngine.unload()`
+    /// so concurrent user actions cannot be clobbered during unload suspension.
     public func clearCustomLocalModel() async {
         guard customLocalModelPath != nil else { return }
-        cancelActiveSend()
         pendingCustomModelSwapPath = nil
+        cancelActiveSend(flushPendingUpdates: false)
 
         let previousEngine = activeEngine
+        replaceSecurityScopedModelURL(with: nil)
         customLocalModelPath = nil
         customLocalModelStatus = nil
         activeEngine = engineFactory(selectedModelPreset, hardwareProfile)
-        await previousEngine.unload()
 
         if var session = activeSession {
             session.modelID = selectedModelPreset.modelID
@@ -544,11 +592,14 @@ public final class TutorWorkspaceModel {
         rebuildActiveOrchestratorIfNeeded()
         refreshModelCacheStatuses()
         statusMessage = "Reverted to preset: \(selectedModelPreset.shortLabel)"
+
+        await previousEngine.unload()
     }
 
     // MARK: - Session Lifecycle & Messaging
 
-    /// Starts a fresh tutoring session for `topicGoal`, cancelling any in-flight turn and resetting chat/canvas state.
+    /// Starts a fresh tutoring session for `topicGoal`, validating non-empty input BEFORE
+    /// cancelling any in-flight turn or flushing deferred model swaps.
     @discardableResult
     public func startNewSession(
         topicGoal: String,
@@ -556,9 +607,13 @@ public final class TutorWorkspaceModel {
         initialPhase: PedagogicalPhase? = nil,
         now: Date = Date()
     ) async throws -> TutorSession {
-        cancelActiveSend()
+        let trimmedGoal = topicGoal.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedGoal.isEmpty else {
+            throw TutorWorkspaceError.emptyTopicGoal
+        }
+        cancelActiveSend(flushPendingUpdates: true)
         return try await createSessionInternal(
-            topicGoal: topicGoal,
+            topicGoal: trimmedGoal,
             conceptID: conceptID,
             initialPhase: initialPhase,
             now: now
@@ -878,10 +933,11 @@ public final class TutorWorkspaceModel {
     /// unloading the previous engine cleanly, and preserving full conversation history.
     public func selectModelPreset(_ preset: ModelPreset) {
         guard selectedModelPreset != preset || customLocalModelPath != nil else { return }
-        cancelActiveSend()
         pendingCustomModelSwapPath = nil
+        cancelActiveSend(flushPendingUpdates: false)
 
         let previousEngine = activeEngine
+        replaceSecurityScopedModelURL(with: nil)
         customLocalModelPath = nil
         customLocalModelStatus = nil
         selectedModelPreset = preset
@@ -928,13 +984,32 @@ public final class TutorWorkspaceModel {
 
     // MARK: - Internal Session & Orchestrator Helpers
 
-    private func cancelActiveSend() {
+    private func replaceSecurityScopedModelURL(with newURL: URL?) {
+        let previous = activeSecurityScopedModelURL.withLock { current -> URL? in
+            if current == newURL {
+                return nil
+            }
+            let old = current
+            current = newURL
+            return old
+        }
+        previous?.stopAccessingSecurityScopedResource()
+    }
+
+    private func cancelActiveSend(flushPendingUpdates: Bool = true) {
         sendGeneration &+= 1
         activeSendTask?.cancel()
         activeSendTask = nil
         isSending = false
         streamingAnswerText = ""
         streamingReasoningText = ""
+        if flushPendingUpdates {
+            applyPendingCustomModelSwapIfNeeded()
+            if pendingOrchestratorRebuild {
+                pendingOrchestratorRebuild = false
+                rebuildActiveOrchestratorIfNeeded()
+            }
+        }
     }
 
     private func applyPendingCustomModelSwapIfNeeded() {
