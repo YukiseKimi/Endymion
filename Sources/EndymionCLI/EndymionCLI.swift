@@ -1,11 +1,23 @@
-import Foundation
+import EndymionCore
 import EndymionInference
 import EndymionMemory
+import EndymionPedagogy
+import EndymionTools
+import Foundation
+
+private struct ToolSmokeOptions: Sendable {
+    static let defaultModelID = "mlx-community/Qwen3.5-9B-MLX-4bit"
+
+    var modelID: String = ToolSmokeOptions.defaultModelID
+    var cacheDirectory: URL? = nil
+    var maxTokens: Int = 512
+}
 
 private enum CLICommand {
     case help
     case hardware
     case smoke(SmokeRunRequest)
+    case toolSmoke(ToolSmokeOptions)
 }
 
 private enum CLIParseError: LocalizedError {
@@ -24,6 +36,17 @@ private enum CLIParseError: LocalizedError {
             return "Invalid integer for '\(flag)': '\(value)'."
         case .unknownFlag(let flag):
             return "Unknown flag '\(flag)'. Run 'endymion-cli --help' for usage."
+        }
+    }
+}
+
+private enum ToolSmokeValidationError: LocalizedError {
+    case failedGates([String])
+
+    var errorDescription: String? {
+        switch self {
+        case .failedGates(let failures):
+            return "tool-smoke verification failed:\n" + failures.map { "  - \($0)" }.joined(separator: "\n")
         }
     }
 }
@@ -60,6 +83,8 @@ struct EndymionCLIMain {
                 try runHardwareCheck()
             case .smoke(let request):
                 try await runSmoke(request: request)
+            case .toolSmoke(let options):
+                try await runToolSmoke(options: options)
             }
         } catch {
             fputs("Error: \(error.localizedDescription)\n", stderr)
@@ -79,6 +104,8 @@ struct EndymionCLIMain {
             return .hardware
         case "smoke":
             return .smoke(try parseSmokeFlags(Array(arguments.dropFirst())))
+        case "tool-smoke", "--tool-smoke":
+            return .toolSmoke(try parseToolSmokeFlags(Array(arguments.dropFirst())))
         default:
             throw CLIParseError.unknownCommand(first)
         }
@@ -119,6 +146,38 @@ struct EndymionCLIMain {
         return request
     }
 
+    private static func parseToolSmokeFlags(_ args: [String]) throws -> ToolSmokeOptions {
+        var options = ToolSmokeOptions()
+        var index = 0
+
+        while index < args.count {
+            let flag = args[index]
+            switch flag {
+            case "--model":
+                index += 1
+                guard index < args.count else { throw CLIParseError.missingValue(flag) }
+                options.modelID = args[index]
+            case "--cache-dir":
+                index += 1
+                guard index < args.count else { throw CLIParseError.missingValue(flag) }
+                let expanded = NSString(string: args[index]).expandingTildeInPath
+                options.cacheDirectory = URL(fileURLWithPath: expanded, isDirectory: true)
+            case "--max-tokens":
+                index += 1
+                guard index < args.count else { throw CLIParseError.missingValue(flag) }
+                guard let parsed = Int(args[index]), parsed > 0 else {
+                    throw CLIParseError.invalidInteger(flag: flag, value: args[index])
+                }
+                options.maxTokens = parsed
+            default:
+                throw CLIParseError.unknownFlag(flag)
+            }
+            index += 1
+        }
+
+        return options
+    }
+
     private static func printUsage() {
         print("""
         Endymion CLI — Local Personalized Cognitive Tutor
@@ -126,6 +185,7 @@ struct EndymionCLIMain {
         Usage:
           endymion-cli hardware
           endymion-cli smoke [options]
+          endymion-cli tool-smoke [options]
 
         Smoke options:
           --model <hf-id>       Hugging Face MLX model ID (default: \(HardwareProfile.smokeModelID))
@@ -133,11 +193,17 @@ struct EndymionCLIMain {
           --max-tokens <int>    Maximum tokens to generate (default: 160)
           --enable-thinking     Allow Qwen 3.5 <think> reasoning tokens
           --disable-thinking    Disable <think> tokens for fast smoke verification (default)
+
+        Tool-smoke options:
+          --model <hf-id>       Hugging Face MLX model ID (default: \(ToolSmokeOptions.defaultModelID))
+          --cache-dir <path>    Directory for `.safetensors` prefix snapshots (default: ephemeral temp dir)
+          --max-tokens <int>    Maximum visible tokens per turn (default: 512)
         """)
     }
 
     private static func runHardwareCheck() throws {
         let profile = HardwareProfile.detect()
+        let cachePolicy = HybridCachePolicy.forProfile(profile)
         let db = try EndymionDatabase.inMemory()
         let dbHealthy = try db.verifyConnection()
 
@@ -146,6 +212,7 @@ struct EndymionCLIMain {
         Tier:              \(profile.tier.rawValue)
         Physical RAM:      \(String(format: "%.1f GiB", profile.physicalMemoryGiB))
         MLX Cache Cap:     \(profile.mlxCacheLimitMiB) MiB
+        Hybrid KV Bits:    \(cachePolicy.attentionKVBits.map { "\($0)-bit attention KV / FP16 recurrent" } ?? "FP16 full precision")
         Interactive Model: \(profile.defaultInteractiveModelID)
         Deep CS Model:     \(profile.defaultDeepModelID)
         Target Context:    \(profile.targetContextTokens) tokens
@@ -189,5 +256,215 @@ struct EndymionCLIMain {
         Cache Metal Mem:   \(String(format: "%.1f MiB", report.cacheMemoryMiB))
         Peak Metal Mem:    \(String(format: "%.1f MiB", report.peakMemoryMiB))
         """)
+    }
+
+    private static func runToolSmoke(options: ToolSmokeOptions) async throws {
+        let profile = HardwareProfile.detect()
+        let cachePolicy = HybridCachePolicy.forProfile(profile)
+
+        let ownsTempCacheDir = options.cacheDirectory == nil
+        let cacheDir = options.cacheDirectory ?? FileManager.default.temporaryDirectory
+            .appendingPathComponent("endymion-tool-smoke-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            if ownsTempCacheDir {
+                try? FileManager.default.removeItem(at: cacheDir)
+            }
+        }
+
+        fputs("[endymion] Hardware tier: \(profile.tier.rawValue) (\(String(format: "%.1f GiB", profile.physicalMemoryGiB)), MLX cache cap \(profile.mlxCacheLimitMiB) MiB)\n", stderr)
+        fputs("[endymion] Hybrid cache: \(cachePolicy.attentionKVBits.map { "\($0)-bit attention KV / FP16 Gated DeltaNet recurrent" } ?? "FP16")\n", stderr)
+        fputs("[endymion] Model: \(options.modelID)\n", stderr)
+        fputs("[endymion] Prefix snapshot dir: \(cacheDir.path)\n", stderr)
+        fflush(stderr)
+
+        let database = try EndymionDatabase.inMemory()
+        let memoryStore = MemoryStore(database: database)
+        let learnerProfile = LearnerProfile(
+            id: LearnerProfile.defaultID,
+            anchorDomains: ["Swift/iOS", "Systems Programming"],
+            abstractionDirection: .bottomUp,
+            pacingMode: .socratic,
+            depthTarget: .engineeringImplementation,
+            cognitiveBudget: .deepFocus
+        )
+        try memoryStore.saveProfile(learnerProfile)
+
+        let verifier = CodeSnippetVerifier()
+        let docsFetcher = WebDocsFetcher(policy: .offline)
+        let searcher = FTSStudySourceSearcher(memoryStore: memoryStore)
+        let toolRouter = ToolRouter(
+            memoryStore: memoryStore,
+            codeVerifier: verifier,
+            webDocsFetcher: docsFetcher,
+            studySourceSearcher: searcher
+        )
+        let snapshotStore = PrefixSnapshotStore(directory: cacheDir)
+        let watchdog = MemoryPressureWatchdog(cacheClearer: MemoryPressureWatchdog.mlxCacheClearer)
+        let progressReporter = ProgressReporter()
+
+        let engine = Qwen35Engine(
+            modelID: options.modelID,
+            hardwareProfile: profile,
+            cachePolicy: cachePolicy,
+            snapshotStore: snapshotStore,
+            watchdog: watchdog,
+            onDownloadProgress: { fraction in
+                progressReporter.report(fraction)
+            }
+        )
+        await engine.attachMemoryPressureWatchdog()
+
+        let orchestratorConfig = TutorOrchestratorConfiguration(
+            maxToolRounds: 6,
+            maxToolRetries: 2,
+            allowOnlineDocs: false,
+            maxTokensPerTurn: options.maxTokens,
+            temperature: 0.2,
+            hardwareProfile: profile
+        )
+
+        let session1 = TutorSession(
+            topicGoal: "CPU Cache False Sharing",
+            modelID: options.modelID
+        )
+        let orchestrator = try TutorOrchestrator(
+            session: session1,
+            initialConceptID: "cpu-cache-false-sharing",
+            memoryStore: memoryStore,
+            toolRouter: toolRouter,
+            engine: engine,
+            watchdog: watchdog,
+            configuration: orchestratorConfig
+        )
+
+        let turnPrompts: [(label: String, text: String, confidence: Int?)] = [
+            (
+                "Turn 1 (Profile + Intuition)",
+                "Teach me CPU cache false sharing. First call `read_learner_profile`, then give a concise plain-English intuition and ask me one prediction check question.",
+                nil
+            ),
+            (
+                "Turn 2 (Sandboxed Code Verify + Visual Artifact)",
+                "Now use `verify_code_snippet` with Python or C to verify a tiny 5-line snippet printing the byte offset between two adjacent 8-byte counters (expected_output: \"8\"), emit one `emit_visual_artifact` showing a 64-byte cache line layout, and ask me a quick check question.",
+                nil
+            ),
+            (
+                "Turn 3 (Check Answer + Record Event)",
+                "Because both counters sit inside the same 64-byte cache line, MESI coherence bounces ownership back and forth between cores without corrupting data. Please call `record_learning_event` for `cpu-cache-false-sharing` and wrap up concisely.",
+                2
+            )
+        ]
+
+        var peakMemoryBytes = 0
+        var allExecutedTools: [ExecutedToolCall] = []
+
+        for (index, prompt) in turnPrompts.enumerated() {
+            print("\n--- Session 1 · \(prompt.label) ---")
+            let result = try await orchestrator.handleUserMessage(
+                prompt.text,
+                learnerConfidence: prompt.confidence,
+                onChunk: { chunk in
+                    print(chunk, terminator: "")
+                    fflush(stdout)
+                }
+            )
+            print("")
+            peakMemoryBytes = max(peakMemoryBytes, result.telemetry.peakMemoryBytes)
+            allExecutedTools.append(contentsOf: result.executedToolCalls)
+
+            let toolSummary = result.executedToolCalls.isEmpty
+                ? "none"
+                : result.executedToolCalls.map { "\($0.call.name)(\($0.outcome.succeeded ? "ok" : "err"))" }.joined(separator: ", ")
+            print(
+                "[turn \(index + 1)] phase=\(result.pedagogicalState.phase.rawValue) "
+                    + "tools=[\(toolSummary)] artifacts=\(result.visualArtifacts.count) "
+                    + "prefix_cache=\(result.telemetry.prefixSnapshotReused ? "HIT" : "COLD_BUILD") "
+                    + "cached_tokens=\(result.telemetry.cachedPromptTokens) "
+                    + "gen_tokens=\(result.telemetry.generatedTokens)"
+            )
+        }
+
+        await orchestrator.flushBookkeeping()
+
+        // Verify warm `.safetensors` prefix-snapshot reuse on a brand-new session with an empty in-RAM cache!
+        // Use a profile matching Session 1's exact initial LearnerProfile so any analogy logged in Turn 3
+        // cannot alter Session 2's StaticPrefix fingerprint and cause a spurious cache miss.
+        print("\n--- Session 2 (Fresh Session Disk Prefix-Snapshot Reuse Check) ---")
+        await engine.clearInMemoryPrefixCache()
+        let warmCheckProfileID = "tool-smoke-warm-check"
+        var warmCheckProfile = learnerProfile
+        warmCheckProfile.id = warmCheckProfileID
+        try memoryStore.saveProfile(warmCheckProfile)
+
+        let session2 = TutorSession(
+            profileID: warmCheckProfileID,
+            topicGoal: "CPU Cache False Sharing (Warm Reload Check)",
+            modelID: options.modelID
+        )
+        let freshOrchestrator = try TutorOrchestrator(
+            session: session2,
+            initialConceptID: "cpu-cache-false-sharing",
+            memoryStore: memoryStore,
+            toolRouter: toolRouter,
+            engine: engine,
+            watchdog: watchdog,
+            configuration: orchestratorConfig
+        )
+        let warmResult = try await freshOrchestrator.handleUserMessage(
+            "Give me one 1-sentence refresher question about why padding counters to 64 bytes prevents false sharing.",
+            onChunk: { chunk in
+                print(chunk, terminator: "")
+                fflush(stdout)
+            }
+        )
+        print("")
+        await freshOrchestrator.flushBookkeeping()
+        peakMemoryBytes = max(peakMemoryBytes, warmResult.telemetry.peakMemoryBytes)
+
+        let persistedTurns = try memoryStore.turns(forSession: session1.id)
+        let updatedConcept = try memoryStore.fetchConcept(id: "cpu-cache-false-sharing")
+        let persistedSnapshots = try snapshotStore.listSnapshots()
+        let peakMiB = Double(peakMemoryBytes) / Double(1 << 20)
+        let succeededTools = allExecutedTools.filter(\.outcome.succeeded)
+        let hasPassingCodeVerification = succeededTools.contains { executed in
+            guard executed.call.name == EndymionToolName.verifyCodeSnippet.rawValue,
+                  let data = executed.outcome.payloadJSON.data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else {
+                return false
+            }
+            return (json["succeeded"] as? Bool) == true
+        }
+
+        print("""
+
+        === Endymion Tool-Smoke Summary ===
+        Model:                   \(options.modelID)
+        Total Tool Calls:        \(allExecutedTools.count) (\(succeededTools.count) succeeded)
+        Tools Invoked:           \(allExecutedTools.map(\.call.name).joined(separator: ", "))
+        Verified Code Snippet:   \(hasPassingCodeVerification ? "PASS" : "MISSING/FAIL")
+        Session 1 Saved Turns:   \(persistedTurns.count)
+        Concept Phase / Bias:    \(updatedConcept?.currentPhase ?? "n/a") / \(String(format: "%.3f", updatedConcept?.calibrationBias ?? 0.0))
+        Disk Prefix Snapshots:   \(persistedSnapshots.count)
+        Fresh Session Cache Hit: \(warmResult.telemetry.prefixSnapshotReused ? "HIT (\(warmResult.telemetry.cachedPromptTokens) cached prompt tokens)" : "MISS")
+        Peak Metal Memory:       \(String(format: "%.1f MiB", peakMiB))
+        """)
+
+        var gateFailures: [String] = []
+        if succeededTools.isEmpty {
+            gateFailures.append("No valid tool calls succeeded during Turns 1–3.")
+        }
+        if !hasPassingCodeVerification {
+            gateFailures.append("No passing `verify_code_snippet` execution occurred during Turns 1–3.")
+        }
+        if persistedSnapshots.isEmpty {
+            gateFailures.append("No `.safetensors` prefix snapshot was persisted to '\(cacheDir.path)'.")
+        }
+        if !warmResult.telemetry.prefixSnapshotReused {
+            gateFailures.append("Fresh Session 2 did not reuse the persisted `.safetensors` prefix snapshot.")
+        }
+        if !gateFailures.isEmpty {
+            throw ToolSmokeValidationError.failedGates(gateFailures)
+        }
     }
 }

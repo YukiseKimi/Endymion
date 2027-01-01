@@ -28,6 +28,10 @@ let package = Package(
             name: "EndymionRAG",
             targets: ["EndymionRAG"]
         ),
+        .library(
+            name: "EndymionCore",
+            targets: ["EndymionCore"]
+        ),
         .executable(
             name: "endymion-cli",
             targets: ["EndymionCLI"]
@@ -95,11 +99,25 @@ let package = Package(
                 .product(name: "Tokenizers", package: "swift-transformers")
             ]
         ),
+        .target(
+            name: "EndymionCore",
+            dependencies: [
+                "EndymionMemory",
+                "EndymionPedagogy",
+                "EndymionTools",
+                "EndymionRAG",
+                "EndymionInference"
+            ]
+        ),
         .executableTarget(
             name: "EndymionCLI",
             dependencies: [
+                "EndymionCore",
                 "EndymionInference",
-                "EndymionMemory"
+                "EndymionMemory",
+                "EndymionPedagogy",
+                "EndymionRAG",
+                "EndymionTools"
             ]
         ),
         .testTarget(
@@ -132,6 +150,17 @@ let package = Package(
                 "EndymionRAG",
                 "EndymionMemory",
                 "EndymionTools"
+            ]
+        ),
+        .testTarget(
+            name: "EndymionCoreTests",
+            dependencies: [
+                "EndymionCore",
+                "EndymionMemory",
+                "EndymionPedagogy",
+                "EndymionRAG",
+                "EndymionTools",
+                "EndymionInference"
             ]
         )
     ]
