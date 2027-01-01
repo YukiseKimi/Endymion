@@ -1,0 +1,70 @@
+# Endymion — Compact Qwen 3.5 4B BF16 LoRA Training Config (M1 Max 64 GB -> M4 Mini 16 GB)
+#
+# Hardware target: Trains on M1 Max 64 GB in full BF16 (~8 GB weights, ~14–20 GB peak Metal RAM)
+# -> fuses cleanly in BF16 -> re-quantizes to 4-bit (~2.5 GB, ~35–45 tok/s) for M4 Mac mini 16 GB.
+# Switch `fine_tune_type` to "dora" if DoRA wins the 200-step bake-off.
+#
+# Always verify target keys against your local checkpoint BEFORE launching:
+#   python3 inspect_qwen35_keys.py --model <local-qwen35-4b-dir> --config configs/qwen35_4b_m1max_bf16.yaml
+#
+# Run under caffeinate to prevent macOS sleep:
+#   caffeinate -dimsu uv run mlx_lm.lora --config configs/qwen35_4b_m1max_bf16.yaml
+
+model: "Qwen/Qwen3.5-4B"
+train: true
+fine_tune_type: "lora"
+optimizer: "adamw"
+
+data: "data/prepared"
+seed: 42
+
+# -1 adapts ALL decoder layers (both the 3/4 Gated DeltaNet and 1/4 full-attention blocks).
+num_layers: -1
+
+# Effective batch size = 4 (2 x 2) comfortably within ~14–20 GB peak RAM on M1 Max 64 GB.
+batch_size: 2
+grad_accumulation_steps: 2
+grad_checkpoint: true
+
+# Train assistant turns and tool calls only; never memorize system prompts or RAG chunks.
+mask_prompt: true
+max_seq_length: 4096
+
+iters: 1000
+val_batches: 25
+steps_per_report: 10
+steps_per_eval: 100
+save_every: 100
+
+learning_rate: 8.0e-5
+lr_schedule:
+  name: "cosine_decay"
+  warmup: 50                  # 5% of 1000 steps
+  warmup_init: 1.0e-7
+  arguments: [8.0e-5, 950, 8.0e-6]
+
+adapter_path: "runs/qwen35-4b-bf16-lora"
+
+lora_parameters:
+  rank: 16
+  # IMPORTANT: Explicitly set scale: 16.0 (avoid mlx-lm's unstable default scale: 20.0 on Qwen 3.5).
+  scale: 16.0
+  dropout: 0.05
+  # Verified against mlx-swift-lm/Qwen35.swift — re-verify on your local checkpoint with inspect_qwen35_keys.py!
+  # Covers ALL 4/4 decoder layer types: 3/4 Gated DeltaNet linear_attn + 1/4 full self_attn + all MLP layers.
+  keys:
+    # Gated DeltaNet linear-attention projections (3 out of 4 layers)
+    - "linear_attn.in_proj_qkv"
+    - "linear_attn.in_proj_z"
+    - "linear_attn.in_proj_a"
+    - "linear_attn.in_proj_b"
+    - "linear_attn.out_proj"
+    # Full softmax attention projections (1 out of 4 layers)
+    - "self_attn.q_proj"
+    - "self_attn.k_proj"
+    - "self_attn.v_proj"
+    - "self_attn.o_proj"
+    # Dense MLP projections (all layers)
+    - "mlp.gate_proj"
+    - "mlp.up_proj"
+    - "mlp.down_proj"
