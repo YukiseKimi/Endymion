@@ -2,7 +2,7 @@
 
 **Project Name:** Endymion  
 **Repository:** `/Users/yukisekimi/Developer/Endymion` · `https://github.com/YukiseKimi/Endymion.git`  
-**Status:** Approved — In Progress (Milestone 0 Complete · Ready for Milestone 1)  
+**Status:** Approved — In Progress (Milestone 1 Complete · Wave 1 Merged: Memory, Tools, Pedagogy · Starting Wave 2: Inference, Core, RAG)  
 **Primary Stack:** Swift 6 + SwiftUI + `mlx-swift-lm` + `Accelerate` (Runtime/App/RAG/Memory/Verifier) · Python `mlx-lm` (Offline LoRA/DoRA Training Only)  
 **Base Model Family:** Qwen 3.5 (Apache 2.0: `35B-A3B`, `27B`, `9B`, `4B`) + Custom Pedagogical Adapters  
 **Target Hardware:** M1 Max 64 GB (Deep Study, Fast MoE Synthesis & High-Precision Adapter Training) · M4 Mac mini 16 GB (Always-On Companion)  
@@ -442,7 +442,7 @@ Each milestone is independently buildable, testable, and proves real value befor
 
 - [x] **Decisions approved** (name: `Endymion` ✓; repo `/Users/yukisekimi/Developer/Endymion` ✓; v2 hardware/freshness upgrades merged ✓; Milestone 0 go-ahead ✓)
 - [x] **Milestone 0:** Repo scaffolding, `Package.swift`, open-source hygiene & MLX smoke test (`Qwen3.5-4B-MLX-4bit` live on M1 Max, 2,496 MiB peak Metal RAM)
-- [ ] **Milestone 1:** `EndymionMemory` (SQLite GRDB, `LearnerProfile`, Concept DAG, FSRS)
+- [x] **Milestone 1:** `EndymionMemory` (SQLite GRDB migrations + FTS5, `LearnerProfile`, Concept DAG with cycle check, FSRS-5, Gold JSONL export — 30/30 tests passing)
 - [ ] **Milestone 2:** `EndymionInference` (hybrid Gated DeltaNet cache, 512 MB mini cap, strict tools) & `EndymionTools` (`verify_code_snippet`)
 - [ ] **Milestone 3:** `EndymionPedagogy` (cognitive state machine, async bookkeeping, phase-gated `<think>`, `EndymionEval` baseline)
 - [ ] **Milestone 4:** `EndymionRAG` (`PDFKit`/DocC, `MLXEmbedders`, `Accelerate` `Int8` AMX search) & opt-in `fetch_latest_docs`
