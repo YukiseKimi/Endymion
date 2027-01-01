@@ -1462,7 +1462,7 @@ class TestFuseQuantizeVerify(unittest.TestCase):
         self.assertEqual(proc_9b.returncode, 0, f"stderr: {proc_9b.stderr}")
         plan_9b = json.loads(proc_9b.stdout)["plan"]
         self.assertTrue(plan_9b["dequantize_on_fuse"])
-        self.assertIn("--de-quantize", plan_9b["commands"]["stage1_fuse"])
+        self.assertIn("--dequantize", plan_9b["commands"]["stage1_fuse"])
         self.assertIn("--q-bits", plan_9b["commands"]["stage2_quantize"])
         self.assertIn("4", plan_9b["commands"]["stage2_quantize"])
         self.assertIn("--temp", plan_9b["commands"]["stage3_python_parity"])
@@ -1499,7 +1499,7 @@ class TestFuseQuantizeVerify(unittest.TestCase):
         self.assertEqual(proc_4b.returncode, 0, f"stderr: {proc_4b.stderr}")
         plan_4b = json.loads(proc_4b.stdout)["plan"]
         self.assertFalse(plan_4b["dequantize_on_fuse"])
-        self.assertNotIn("--de-quantize", plan_4b["commands"]["stage1_fuse"])
+        self.assertNotIn("--dequantize", plan_4b["commands"]["stage1_fuse"])
         self.assertIn("mixed_4_6", plan_4b["commands"]["stage2_quantize"])
 
     def test_refuses_all_4bit_variants_and_allows_explicit_override(self) -> None:

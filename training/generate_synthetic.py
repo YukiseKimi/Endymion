@@ -733,6 +733,8 @@ class DirectMLXLMClient:
             self._active_model_id = model_id
         return self._active_pair
 
+    supports_thinking_toggle = True
+
     def chat(
         self,
         *,
@@ -741,18 +743,44 @@ class DirectMLXLMClient:
         temperature: float = 0.7,
         max_tokens: int = 768,
         tools: Optional[Sequence[Dict[str, Any]]] = None,
+        enable_thinking: bool = False,
     ) -> Dict[str, Any]:
         from mlx_lm import generate as mlx_generate  # type: ignore
         from mlx_lm.sample_utils import make_sampler  # type: ignore
 
         mdl, tokenizer = self._get_model(model)
+        # Ensure tool_calls[].function.arguments are dicts before Qwen 3.5 chat_template.jinja `|items`.
+        normalized_messages: List[Dict[str, Any]] = []
+        for raw_msg in messages:
+            msg_copy = copy.deepcopy(raw_msg)
+            if isinstance(msg_copy.get("tool_calls"), list):
+                for tc in msg_copy["tool_calls"]:
+                    if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
+                        raw_args = tc["function"].get("arguments")
+                        if isinstance(raw_args, str):
+                            try:
+                                parsed = json.loads(raw_args)
+                                if isinstance(parsed, dict):
+                                    tc["function"]["arguments"] = parsed
+                            except json.JSONDecodeError:
+                                pass
+            normalized_messages.append(msg_copy)
+
         if hasattr(tokenizer, "apply_chat_template"):
-            kwargs: Dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
+            kwargs: Dict[str, Any] = {
+                "tokenize": False,
+                "add_generation_prompt": True,
+                "enable_thinking": enable_thinking,
+            }
             if tools:
                 kwargs["tools"] = list(tools)
-            prompt = tokenizer.apply_chat_template(messages, **kwargs)
+            try:
+                prompt = tokenizer.apply_chat_template(normalized_messages, **kwargs)
+            except TypeError:
+                kwargs.pop("enable_thinking", None)
+                prompt = tokenizer.apply_chat_template(normalized_messages, **kwargs)
         else:
-            prompt = "\n".join(f"{m['role']}: {m.get('content', '')}" for m in messages) + "\nassistant:"
+            prompt = "\n".join(f"{m['role']}: {m.get('content', '')}" for m in normalized_messages) + "\nassistant:"
 
         sampler = make_sampler(temp=temperature)
         text = mlx_generate(mdl, tokenizer, prompt=prompt, max_tokens=max_tokens, sampler=sampler)
@@ -868,13 +896,18 @@ def draft_roleplay_dialogue(
     tool_id_seq = 0
 
     for _ in range(exchanges):
-        learner_reply = client.chat(
-            model=generator_model,
-            messages=learner_messages,
-            temperature=0.8,
-            max_tokens=192,
-        )
+        learner_kwargs: Dict[str, Any] = {
+            "model": generator_model,
+            "messages": learner_messages,
+            "temperature": 0.8,
+            "max_tokens": 192,
+        }
+        if getattr(client, "supports_thinking_toggle", False):
+            learner_kwargs["enable_thinking"] = False
+        learner_reply = client.chat(**learner_kwargs)
         learner_text = str(learner_reply.get("content", "")).strip()
+        if "</think>" in learner_text:
+            learner_text = learner_text.split("</think>", 1)[1].strip()
         if not learner_text:
             return None
         tutor_messages.append({"role": "user", "content": learner_text})
@@ -884,13 +917,16 @@ def draft_roleplay_dialogue(
         final_tutor_text = ""
         for round_idx in range(max(1, max_tool_rounds) + 1):
             allow_more_tools = round_idx < max_tool_rounds
-            tutor_reply = client.chat(
-                model=generator_model,
-                messages=tutor_messages,
-                temperature=0.5,
-                max_tokens=640,
-                tools=ENDYMION_TOOL_SCHEMAS if allow_more_tools else None,
-            )
+            tutor_kwargs: Dict[str, Any] = {
+                "model": generator_model,
+                "messages": tutor_messages,
+                "temperature": 0.5,
+                "max_tokens": 896,
+                "tools": ENDYMION_TOOL_SCHEMAS if allow_more_tools else None,
+            }
+            if getattr(client, "supports_thinking_toggle", False):
+                tutor_kwargs["enable_thinking"] = False
+            tutor_reply = client.chat(**tutor_kwargs)
             raw_tool_calls = tutor_reply.get("tool_calls") if allow_more_tools else None
             tutor_content = str(tutor_reply.get("content") or "")
 
@@ -958,12 +994,15 @@ def judge_and_finalize_dialogue(
         pillar_or_domain=scenario.pillar_or_domain,
         dialogue_json=json.dumps(tutor_messages, ensure_ascii=False, indent=2),
     )
-    judge_reply = client.chat(
-        model=judge_model,
-        messages=[{"role": "user", "content": judge_prompt}],
-        temperature=0.0,
-        max_tokens=512,
-    )
+    judge_kwargs: Dict[str, Any] = {
+        "model": judge_model,
+        "messages": [{"role": "user", "content": judge_prompt}],
+        "temperature": 0.0,
+        "max_tokens": 512,
+    }
+    if getattr(client, "supports_thinking_toggle", False):
+        judge_kwargs["enable_thinking"] = False
+    judge_reply = client.chat(**judge_kwargs)
     try:
         rubric = _parse_judge_json(str(judge_reply.get("content") or ""))
     except (ValueError, json.JSONDecodeError):

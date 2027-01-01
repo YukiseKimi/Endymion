@@ -276,7 +276,8 @@ def build_pipeline_plan(
     fuse_cmd: List[str] = [
         python_bin,
         "-m",
-        "mlx_lm.fuse",
+        "mlx_lm",
+        "fuse",
         "--model",
         model,
         "--adapter-path",
@@ -285,7 +286,7 @@ def build_pipeline_plan(
         str(fused_dir),
     ]
     if dequantize:
-        fuse_cmd.append("--de-quantize")
+        fuse_cmd.append("--dequantize")
 
     quantize_cmd: Optional[List[str]] = None
     target_model_for_parity = str(fused_dir)
@@ -295,7 +296,8 @@ def build_pipeline_plan(
         quantize_cmd = [
             python_bin,
             "-m",
-            "mlx_lm.convert",
+            "mlx_lm",
+            "convert",
             "--hf-path",
             str(fused_dir),
             "--mlx-path",
@@ -316,7 +318,8 @@ def build_pipeline_plan(
         python_parity_cmd = [
             python_bin,
             "-m",
-            "mlx_lm.generate",
+            "mlx_lm",
+            "generate",
             "--model",
             target_model_for_parity,
             "--system-prompt",
@@ -329,7 +332,7 @@ def build_pipeline_plan(
             "0.0",
             "--seed",
             "42",
-            "--chat-template-args",
+            "--chat-template-config",
             json.dumps({"enable_thinking": False}),
         ]
         resolved_swift_cli = str(swift_cli) if swift_cli is not None else str(
