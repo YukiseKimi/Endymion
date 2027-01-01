@@ -24,6 +24,10 @@ let package = Package(
             name: "EndymionTools",
             targets: ["EndymionTools"]
         ),
+        .library(
+            name: "EndymionCore",
+            targets: ["EndymionCore"]
+        ),
         .executable(
             name: "endymion-cli",
             targets: ["EndymionCLI"]
@@ -78,11 +82,23 @@ let package = Package(
             name: "EndymionTools",
             dependencies: []
         ),
+        .target(
+            name: "EndymionCore",
+            dependencies: [
+                "EndymionMemory",
+                "EndymionPedagogy",
+                "EndymionTools",
+                "EndymionInference"
+            ]
+        ),
         .executableTarget(
             name: "EndymionCLI",
             dependencies: [
+                "EndymionCore",
                 "EndymionInference",
-                "EndymionMemory"
+                "EndymionMemory",
+                "EndymionPedagogy",
+                "EndymionTools"
             ]
         ),
         .testTarget(
@@ -107,6 +123,16 @@ let package = Package(
             name: "EndymionToolsTests",
             dependencies: [
                 "EndymionTools"
+            ]
+        ),
+        .testTarget(
+            name: "EndymionCoreTests",
+            dependencies: [
+                "EndymionCore",
+                "EndymionMemory",
+                "EndymionPedagogy",
+                "EndymionTools",
+                "EndymionInference"
             ]
         )
     ]
