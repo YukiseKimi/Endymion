@@ -865,6 +865,80 @@ def _execute_local_tool_call(
     }
 
 
+def _build_tutor_system_prompt(scenario: ScenarioSpec) -> str:
+    """Attach the Stable Learner Profile to the tutor system prompt, matching PromptCompiler.swift."""
+    anchors = ", ".join(scenario.anchor_domains) if scenario.anchor_domains else "General Systems"
+    profile = scenario.learner_profile
+    return (
+        MASTER_TUTOR_SYSTEM_PROMPT.strip()
+        + "\n8. Strict Tool & Word Discipline: On tool-call turns, emit the tool call directly with 0–20 words of preamble (never write a long essay alongside a tool call). Keep EVERY final visible prose reply strictly within the Turn Budget word ceiling (typically 90–160 words, NEVER over 200 words).\n\n"
+        + "## Stable Learner Profile\n"
+        + f"- Anchor Domains: {anchors}\n"
+        + f"- Abstraction Direction: {profile.get('abstraction_direction', 'bottom_up')}\n"
+        + f"- Pacing Mode: {profile.get('pacing_mode', 'socratic')}\n"
+        + f"- Depth Target: {profile.get('depth_target', 'engineering_implementation')}\n"
+        + f"- Cognitive Budget: {profile.get('cognitive_budget', 'deep_focus')}\n"
+    )
+
+
+def _build_runtime_turn_suffix(
+    scenario: ScenarioSpec,
+    turn_idx: int,
+    total_exchanges: int,
+    *,
+    max_words: int = 220,
+) -> str:
+    """Format a dynamic turn-end directive aligned with Swift's PromptCompiler.compileTurnSuffix."""
+    budget_name = str(scenario.learner_profile.get("cognitive_budget", "balanced"))
+    target_hi = min(max_words - 40, 120 if budget_name == "short" else 165)
+    target_lo = 60 if budget_name == "short" else 90
+
+    if scenario.slice_name == "tool_and_freshness" and "hint_ladder" in scenario.pillar_or_domain:
+        phases = [
+            ("intuition_and_anchor", "Plain Intuition & Anchor", 0, True, True),
+            ("hint_ladder", "Hint Ladder", 1, False, True),
+            ("hint_ladder", "Hint Ladder", 2, False, True),
+            ("transfer_challenge", "Transfer Challenge", 0, False, True),
+        ]
+    else:
+        phases = [
+            ("intuition_and_anchor", "Plain Intuition & Anchor", 0, True, True),
+            ("active_check", "Active Check", 0, False, True),
+            ("formalize_and_name", "Formalize & Name", 0, True, True),
+            ("consolidate", "Consolidate", 0, False, True),
+        ]
+    phase_id, phase_label, hint_rung, req_visual, req_check = phases[min(turn_idx, len(phases) - 1)]
+
+    lines = [
+        "\n---",
+        "### Pedagogical State",
+        f"phase: {phase_id} ({phase_label})",
+        f"concept_id: {scenario.scenario_id}",
+        f"hint_rung: {hint_rung}",
+        "",
+        "### Turn Budget",
+        f"max_new_ideas: {1 if budget_name == 'short' else 2}",
+        f"target_words: {target_lo}...{target_hi}",
+        f"requires_visual_artifact: {'true' if req_visual else 'false'}",
+        f"requires_check_in_question: {'true' if req_check else 'false'}",
+        f"tone_guidance: Keep visible prose strictly <= {target_hi} words; use anchor domains ({', '.join(scenario.anchor_domains)}) with an explicit analogy boundary."
+        + (
+            " MANDATORY: Call emit_visual_artifact (mermaid, memory_layout, trace_table, or comparison_table) BEFORE your final prose reply on this turn."
+            if req_visual
+            else ""
+        ),
+    ]
+    if phase_id == "hint_ladder" and 1 <= hint_rung <= 3:
+        lines.extend([
+            "",
+            "### Active Hint Ladder Constraints",
+            f"rung: {hint_rung}",
+            "allows_final_solution_reveal: false",
+            "instruction: Guide with a focused question or analogy only; NEVER reveal the final answer.",
+        ])
+    return "\n".join(lines)
+
+
 def draft_roleplay_dialogue(
     scenario: ScenarioSpec,
     client: Any,
@@ -872,10 +946,13 @@ def draft_roleplay_dialogue(
     generator_model: str,
     verify_code: bool = True,
     max_tool_rounds: int = MAX_TOOL_ROUNDS,
+    max_words: int = 220,
 ) -> Optional[List[Dict[str, Any]]]:
     """Run Master Tutor <-> Simulated Learner roleplay with multi-round tool execution."""
+    from validate_dataset import count_prose_words
+
     tutor_messages: List[Dict[str, Any]] = [
-        {"role": "system", "content": MASTER_TUTOR_SYSTEM_PROMPT},
+        {"role": "system", "content": _build_tutor_system_prompt(scenario)},
     ]
     learner_system = SIMULATED_LEARNER_PROMPT_TEMPLATE.format(
         topic=scenario.topic,
@@ -894,13 +971,15 @@ def draft_roleplay_dialogue(
 
     exchanges = max(2, scenario.target_turns // 2)
     tool_id_seq = 0
+    soft_word_limit = max(120, max_words - 25)
+    use_cs_thinking = scenario.slice_name in ("cs_core", "tool_and_freshness")
 
-    for _ in range(exchanges):
+    for turn_idx in range(exchanges):
         learner_kwargs: Dict[str, Any] = {
             "model": generator_model,
             "messages": learner_messages,
             "temperature": 0.8,
-            "max_tokens": 192,
+            "max_tokens": 160,
         }
         if getattr(client, "supports_thinking_toggle", False):
             learner_kwargs["enable_thinking"] = False
@@ -910,7 +989,13 @@ def draft_roleplay_dialogue(
             learner_text = learner_text.split("</think>", 1)[1].strip()
         if not learner_text:
             return None
-        tutor_messages.append({"role": "user", "content": learner_text})
+        turn_suffix = _build_runtime_turn_suffix(
+            scenario,
+            turn_idx,
+            exchanges,
+            max_words=max_words,
+        )
+        tutor_messages.append({"role": "user", "content": learner_text + turn_suffix})
         learner_messages.append({"role": "assistant", "content": learner_text})
 
         # Multi-round tool loop (up to `max_tool_rounds`) so fail -> fix -> re-verify works end-to-end.
@@ -920,15 +1005,28 @@ def draft_roleplay_dialogue(
             tutor_kwargs: Dict[str, Any] = {
                 "model": generator_model,
                 "messages": tutor_messages,
-                "temperature": 0.5,
-                "max_tokens": 896,
+                "temperature": 0.45,
+                "max_tokens": 1400 if (use_cs_thinking and getattr(client, "supports_thinking_toggle", False)) else 896,
                 "tools": ENDYMION_TOOL_SCHEMAS if allow_more_tools else None,
             }
             if getattr(client, "supports_thinking_toggle", False):
-                tutor_kwargs["enable_thinking"] = False
+                tutor_kwargs["enable_thinking"] = use_cs_thinking
             tutor_reply = client.chat(**tutor_kwargs)
             raw_tool_calls = tutor_reply.get("tool_calls") if allow_more_tools else None
             tutor_content = str(tutor_reply.get("content") or "")
+
+            # If thinking output was truncated before `</think>`, retry cleanly without thinking.
+            if (
+                "<think>" in tutor_content
+                and "</think>" not in tutor_content
+                and getattr(client, "supports_thinking_toggle", False)
+            ):
+                retry_kwargs = dict(tutor_kwargs)
+                retry_kwargs["enable_thinking"] = False
+                retry_kwargs["max_tokens"] = 768
+                tutor_reply = client.chat(**retry_kwargs)
+                raw_tool_calls = tutor_reply.get("tool_calls") if allow_more_tools else None
+                tutor_content = str(tutor_reply.get("content") or "")
 
             if isinstance(raw_tool_calls, list) and raw_tool_calls:
                 normalized_calls: List[Dict[str, Any]] = []
@@ -955,6 +1053,12 @@ def draft_roleplay_dialogue(
                     )
                 if not normalized_calls:
                     return None
+                # Keep tool-call turns free of duplicated visible prose (preserve optional <think> only).
+                if "</think>" in tutor_content:
+                    think_end = tutor_content.find("</think>") + len("</think>")
+                    tutor_content = tutor_content[:think_end].strip()
+                elif len(tutor_content.split()) > 20:
+                    tutor_content = ""
                 tutor_messages.append({
                     "role": "assistant",
                     "content": tutor_content,
@@ -965,13 +1069,44 @@ def draft_roleplay_dialogue(
 
             if not tutor_content.strip():
                 return None
+
+            # One fast concise-tightening pass if prose exceeded the working-memory ceiling.
+            if count_prose_words(tutor_content) > soft_word_limit:
+                tighten_messages = [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Tighten the following Endymion tutor reply so its visible prose "
+                            f"(excluding code fences) is strictly under {soft_word_limit - 25} words. "
+                            "Preserve all technical accuracy, anchor analogy + boundary, fenced code, "
+                            "and the closing active check question. Return ONLY the tightened reply."
+                        ),
+                    },
+                    {"role": "user", "content": tutor_content},
+                ]
+                tighten_kwargs: Dict[str, Any] = {
+                    "model": generator_model,
+                    "messages": tighten_messages,
+                    "temperature": 0.2,
+                    "max_tokens": 512,
+                }
+                if getattr(client, "supports_thinking_toggle", False):
+                    tighten_kwargs["enable_thinking"] = False
+                tightened = client.chat(**tighten_kwargs)
+                tightened_text = str(tightened.get("content") or "").strip()
+                if "</think>" in tightened_text:
+                    tightened_text = tightened_text.split("</think>", 1)[1].strip()
+                if tightened_text and count_prose_words(tightened_text) <= max_words:
+                    tutor_content = tightened_text
+
             tutor_messages.append({"role": "assistant", "content": tutor_content})
             final_tutor_text = tutor_content
             break
 
         if not final_tutor_text:
             return None
-        learner_messages.append({"role": "user", "content": final_tutor_text})
+        visible_for_learner = final_tutor_text.split("</think>", 1)[1].strip() if "</think>" in final_tutor_text else final_tutor_text
+        learner_messages.append({"role": "user", "content": visible_for_learner})
 
     return tutor_messages
 
@@ -986,8 +1121,47 @@ def judge_and_finalize_dialogue(
     min_judge_avg: float = 4.0,
     max_words: int = 220,
     verify_code: bool = True,
+    rejection_stats: Optional[Dict[str, int]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Score a drafted dialogue with Qwen3.5-27B judge and enforce validate_dataset gates."""
+    def _bump(reason: str) -> None:
+        if rejection_stats is not None:
+            rejection_stats[reason] = rejection_stats.get(reason, 0) + 1
+
+    # Fast deterministic pre-validation BEFORE spending 27B GPU time judging invalid drafts!
+    preliminary_record: Dict[str, Any] = {
+        "messages": tutor_messages,
+        "tools": copy.deepcopy(list(ENDYMION_TOOL_SCHEMAS)),
+        "metadata": {
+            "scenario_id": scenario.scenario_id,
+            "license": "Apache-2.0",
+            "source": "qwen35_selfplay",
+            "generator_model": generator_model,
+            "judge_model": judge_model,
+            "slice": scenario.slice_name,
+            "pillar_or_domain": scenario.pillar_or_domain,
+            "topic": scenario.topic,
+            "learner_profile": scenario.learner_profile,
+            "compiler_verified": bool(verify_code),
+        },
+    }
+    pre_loaded = LoadedRecord(split="synthetic", source_file="<generated>", line_number=1, raw=preliminary_record, is_gold=False)
+    pre_issues, _, _, _, pre_code_failed = validate_record(
+        pre_loaded,
+        max_words=max_words,
+        strict_provenance=True,
+        strict_tools=True,
+        verify_code=verify_code,
+    )
+    if pre_issues or pre_code_failed > 0:
+        if pre_code_failed > 0:
+            _bump("code_verify_failed")
+        elif any(i.code == "word_ceiling_exceeded" for i in pre_issues):
+            _bump("word_ceiling_exceeded")
+        else:
+            _bump(f"validation:{pre_issues[0].code}" if pre_issues else "validation_other")
+        return None
+
     judge_prompt = BLIND_JUDGE_PROMPT_TEMPLATE.format(
         topic=scenario.topic,
         slice_name=scenario.slice_name,
@@ -1006,6 +1180,7 @@ def judge_and_finalize_dialogue(
     try:
         rubric = _parse_judge_json(str(judge_reply.get("content") or ""))
     except (ValueError, json.JSONDecodeError):
+        _bump("judge_json_parse")
         return None
 
     score_keys = (
@@ -1019,39 +1194,13 @@ def judge_and_finalize_dialogue(
     scores = [float(rubric[k]) for k in score_keys if isinstance(rubric.get(k), (int, float))]
     avg_score = (sum(scores) / len(scores)) if scores else 0.0
     if not rubric.get("pass") or avg_score < min_judge_avg:
+        _bump("judge_rejected")
         return None
 
-    record: Dict[str, Any] = {
-        "messages": tutor_messages,
-        "tools": copy.deepcopy(list(ENDYMION_TOOL_SCHEMAS)),
-        "metadata": {
-            "scenario_id": scenario.scenario_id,
-            "license": "Apache-2.0",
-            "source": "qwen35_selfplay",
-            "generator_model": generator_model,
-            "judge_model": judge_model,
-            "slice": scenario.slice_name,
-            "pillar_or_domain": scenario.pillar_or_domain,
-            "topic": scenario.topic,
-            "learner_profile": scenario.learner_profile,
-            "judge_score": round(avg_score, 3),
-            "judge_rubric": rubric,
-            "compiler_verified": bool(verify_code),
-            "generated_at": datetime.now(timezone.utc).isoformat(),
-        },
-    }
-
-    loaded = LoadedRecord(split="synthetic", source_file="<generated>", line_number=1, raw=record, is_gold=False)
-    issues, _, _, _, code_failed = validate_record(
-        loaded,
-        max_words=max_words,
-        strict_provenance=True,
-        strict_tools=True,
-        verify_code=verify_code,
-    )
-    if issues or code_failed > 0:
-        return None
-
+    record = preliminary_record
+    record["metadata"]["judge_score"] = round(avg_score, 3)
+    record["metadata"]["judge_rubric"] = rubric
+    record["metadata"]["generated_at"] = datetime.now(timezone.utc).isoformat()
     return record
 
 
@@ -1236,6 +1385,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     accepted = 0
     rejected = 0
+    rejection_stats: Dict[str, int] = {}
 
     with args.output.open("w", encoding="utf-8") as fh:
         if use_two_pass:
@@ -1246,15 +1396,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     client,
                     generator_model=args.generator_model,
                     verify_code=not args.no_verify_code,
+                    max_words=args.max_words,
                 )
                 if msgs is None:
                     rejected += 1
+                    rejection_stats["draft_empty"] = rejection_stats.get("draft_empty", 0) + 1
                 else:
                     drafts.append((scenario, msgs))
-                if idx % 25 == 0 or idx == len(scenarios):
+                if idx % 5 == 0 or idx == len(scenarios):
                     print(
                         f"[generate_synthetic:draft] {idx}/{len(scenarios)} drafted (kept={len(drafts)})",
                         file=sys.stderr,
+                        flush=True,
                     )
             if hasattr(client, "evict"):
                 client.evict()
@@ -1268,6 +1421,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     min_judge_avg=args.min_judge_avg,
                     max_words=args.max_words,
                     verify_code=not args.no_verify_code,
+                    rejection_stats=rejection_stats,
                 )
                 if record is None:
                     rejected += 1
@@ -1275,11 +1429,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
                     fh.flush()
                     accepted += 1
-                if idx % 25 == 0 or idx == len(drafts):
+                if idx % 5 == 0 or idx == len(drafts):
                     print(
                         f"[generate_synthetic:judge] {idx}/{len(drafts)} judged "
-                        f"(accepted={accepted}, rejected={rejected})",
+                        f"(accepted={accepted}, rejected={rejected}, reasons={rejection_stats})",
                         file=sys.stderr,
+                        flush=True,
                     )
         else:
             for idx, scenario in enumerate(scenarios, start=1):
@@ -1298,11 +1453,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
                     fh.flush()
                     accepted += 1
-                if idx % 25 == 0 or idx == len(scenarios):
+                if idx % 5 == 0 or idx == len(scenarios):
                     print(
                         f"[generate_synthetic] {idx}/{len(scenarios)} processed "
                         f"(accepted={accepted}, rejected={rejected})",
                         file=sys.stderr,
+                        flush=True,
                     )
 
     result_summary = {
@@ -1311,11 +1467,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "planned": len(scenarios),
         "accepted": accepted,
         "rejected": rejected,
+        "rejection_stats": rejection_stats,
     }
     if args.json:
         print(json.dumps(result_summary, indent=2, sort_keys=True))
     else:
-        print(f"Wrote {accepted} verified Apache-2.0 dialogues to {args.output} ({rejected} filtered out).")
+        print(
+            f"Wrote {accepted} verified Apache-2.0 dialogues to {args.output} "
+            f"({rejected} filtered out; reasons={rejection_stats})."
+        )
     return 0 if accepted > 0 else 1
 
 
