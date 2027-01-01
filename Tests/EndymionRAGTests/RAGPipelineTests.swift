@@ -9,25 +9,35 @@ import Testing
 struct RAGPipelineTests {
     // MARK: - Local Test Doubles (Zero Network / Zero Metal)
 
-    /// Thread-safe spy wrapping any `TextEmbeddingProvider` to verify `embed` and `unload` lifecycle contracts.
+    /// Thread-safe spy wrapping any `TextEmbeddingProvider` to verify `embed`, concurrency, and `unload` contracts.
     private final class SpyEmbedder: TextEmbeddingProvider, Sendable {
         struct State {
             var embedCallCount = 0
             var unloadCallCount = 0
+            var activeEmbeds = 0
+            var maxConcurrentEmbeds = 0
+            var unloadWhileActiveCount = 0
             var shouldFailNextEmbed = false
         }
 
         private let inner: any TextEmbeddingProvider
+        private let embedDelay: Duration?
         private let state = Mutex(State())
 
         var dimension: Int { inner.dimension }
 
-        init(inner: any TextEmbeddingProvider = DeterministicHashEmbedder()) {
+        init(
+            inner: any TextEmbeddingProvider = DeterministicHashEmbedder(),
+            embedDelay: Duration? = nil
+        ) {
             self.inner = inner
+            self.embedDelay = embedDelay
         }
 
         var embedCallCount: Int { state.withLock { $0.embedCallCount } }
         var unloadCallCount: Int { state.withLock { $0.unloadCallCount } }
+        var maxConcurrentEmbeds: Int { state.withLock { $0.maxConcurrentEmbeds } }
+        var unloadWhileActiveCount: Int { state.withLock { $0.unloadWhileActiveCount } }
 
         func failNextEmbed() {
             state.withLock { $0.shouldFailNextEmbed = true }
@@ -36,11 +46,19 @@ struct RAGPipelineTests {
         func embed(texts: [String]) async throws -> [[Float]] {
             let shouldFail = state.withLock { s -> Bool in
                 s.embedCallCount += 1
+                s.activeEmbeds += 1
+                s.maxConcurrentEmbeds = max(s.maxConcurrentEmbeds, s.activeEmbeds)
                 if s.shouldFailNextEmbed {
                     s.shouldFailNextEmbed = false
                     return true
                 }
                 return false
+            }
+            defer {
+                state.withLock { $0.activeEmbeds -= 1 }
+            }
+            if let embedDelay {
+                try await Task.sleep(for: embedDelay)
             }
             if shouldFail {
                 throw EmbeddingError.emptyResult
@@ -49,7 +67,12 @@ struct RAGPipelineTests {
         }
 
         func unload() async {
-            state.withLock { $0.unloadCallCount += 1 }
+            state.withLock { s in
+                s.unloadCallCount += 1
+                if s.activeEmbeds > 0 {
+                    s.unloadWhileActiveCount += 1
+                }
+            }
             await inner.unload()
         }
     }
@@ -179,10 +202,23 @@ struct RAGPipelineTests {
         )
         #expect(t3Ms < 5.0, "Raft Figure 8 query took \(t3Ms) ms (expected < 5 ms)")
 
-        // 4. Domain filtering restricts search strictly to the requested topic area.
+        // 4. Domain filtering restricts search strictly to the requested topic area (token-exact).
         let raftOnly = try await pipeline.search(query: "commit majority", domain: "Raft", topK: 5)
         #expect(!raftOnly.isEmpty)
         #expect(raftOnly.allSatisfy { $0.documentTitle.contains("Raft") })
+
+        // Short token "os" must match ONLY os-virtual-memory.md, never "Across" in distributed-systems-raft.md.
+        let osOnly = try await pipeline.search(query: "page table TLB virtual memory", domain: "os", topK: 5)
+        #expect(!osOnly.isEmpty)
+        #expect(osOnly.allSatisfy { $0.documentTitle.contains("Virtual Memory") })
+
+        let raftAcrossWithOSFilter = try await pipeline.search(
+            query: "Replicating a State Machine Across Unreliable Nodes",
+            domain: "os",
+            topK: 5
+        )
+        #expect(raftAcrossWithOSFilter.allSatisfy { $0.documentTitle.contains("Virtual Memory") })
+        #expect(!raftAcrossWithOSFilter.contains { $0.documentTitle.contains("Raft") })
     }
 
     @Test("Re-indexing identical Markdown or directory is idempotent without duplicating chunks")
@@ -219,6 +255,61 @@ struct RAGPipelineTests {
         #expect(try store.listStudyDocuments().count == 1)
         #expect(try store.fetchChunks(forDocument: firstDoc.id).count == firstChunks.count)
         #expect(spy.embedCallCount == embedsAfterFirst)
+
+        // Calling indexDirectory twice on sample-library/ is idempotent with zero duplicate rows or extra embeds.
+        let dirStore = try Self.makeStore()
+        let dirSpy = SpyEmbedder()
+        let dirPipeline = RAGPipeline(store: dirStore, embedder: dirSpy, autoUnloadEmbedder: true)
+        let libraryURL = Self.sampleLibraryURL()
+
+        let firstPassDocs = try await dirPipeline.indexDirectory(at: libraryURL, licenseTag: "cc0")
+        let embedsAfterDirPass1 = dirSpy.embedCallCount
+        let unloadsAfterDirPass1 = dirSpy.unloadCallCount
+        let chunkCountAfterDirPass1 = try dirStore.fetchAllEmbeddedChunks().count
+
+        let secondPassDocs = try await dirPipeline.indexDirectory(at: libraryURL, licenseTag: "cc0")
+        #expect(secondPassDocs.map(\.id) == firstPassDocs.map(\.id))
+        #expect(try dirStore.listStudyDocuments().count == firstPassDocs.count)
+        #expect(try dirStore.fetchAllEmbeddedChunks().count == chunkCountAfterDirPass1)
+        #expect(dirSpy.embedCallCount == embedsAfterDirPass1)
+        #expect(dirSpy.unloadCallCount == unloadsAfterDirPass1)
+    }
+
+    @Test("Concurrent search and indexMarkdown share embedder leases without spurious cancellation or premature unload")
+    func concurrentSearchAndIndexEmbedderLeasing() async throws {
+        let store = try Self.makeStore()
+        let spy = SpyEmbedder(embedDelay: .milliseconds(15))
+        let pipeline = RAGPipeline(store: store, embedder: spy, autoUnloadEmbedder: true)
+
+        // Seed one initial document so concurrent searches exercise the embedder too.
+        _ = try await pipeline.indexMarkdown(
+            content: "# Seed\n\nApple Silicon AMX accelerates matrix-vector operations.",
+            title: "Seed"
+        )
+        let unloadsBeforeBurst = spy.unloadCallCount
+        #expect(unloadsBeforeBurst == 1)
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for idx in 0..<4 {
+                group.addTask {
+                    let hits = try await pipeline.search(query: "Apple Silicon AMX \(idx)", topK: 3)
+                    #expect(!hits.isEmpty)
+                }
+                group.addTask {
+                    _ = try await pipeline.indexMarkdown(
+                        content: "# Concurrent Note \(idx)\n\nUnique concurrent passage number \(idx) about memory models.",
+                        title: "Concurrent Note \(idx)"
+                    )
+                }
+            }
+            try await group.waitForAll()
+        }
+
+        // Overlap really occurred, unload NEVER ran while any embed was active, and embedder unloaded once idle.
+        #expect(spy.maxConcurrentEmbeds >= 2)
+        #expect(spy.unloadWhileActiveCount == 0)
+        #expect(spy.unloadCallCount > unloadsBeforeBurst)
+        #expect(try store.listStudyDocuments().count == 5)
     }
 
     @Test("Respects autoUnloadEmbedder lifecycle on indexing, search, and embedding errors")
@@ -404,7 +495,7 @@ struct RAGPipelineTests {
         )
         #expect(transport.callCount == 1)
         #expect(cachedDoc.title == "Swift 6.2 Release Notes")
-        #expect(cachedDoc.toolVersion == "6.2")
+        #expect(cachedDoc.toolVersion == "Swift 6.2")
         #expect(cachedDoc.fetchedAt != nil)
         #expect(cachedDoc.sourceURL == releaseNoteURL.absoluteString)
 
@@ -427,10 +518,32 @@ struct RAGPipelineTests {
         )
         let hit = try #require(versionMatchedHits.first)
         #expect(hit.documentTitle == "Swift 6.2 Release Notes")
-        #expect(hit.toolVersion == "6.2")
+        #expect(hit.toolVersion == "Swift 6.2")
         #expect(hit.sourceURL == releaseNoteURL.absoluteString)
         #expect(hit.content.contains("InlineArray"))
-        #expect(hit.citationHeader.contains("[6.2]"))
+        #expect(hit.citationHeader.contains("[Swift 6.2]"))
+
+        // Hyphenated and tool-qualified version queries match while different tools/versions are excluded.
+        let hyphenVersionHits = try await offlinePipeline.search(
+            query: "InlineArray stack-allocated buffers",
+            toolVersion: "swift-6.2",
+            topK: 3
+        )
+        #expect(hyphenVersionHits.first?.documentID == cachedDoc.id)
+
+        let fullNameVersionHits = try await offlinePipeline.search(
+            query: "InlineArray stack-allocated buffers",
+            toolVersion: "Swift 6.2",
+            topK: 3
+        )
+        #expect(fullNameVersionHits.first?.documentID == cachedDoc.id)
+
+        let otherToolSameVersionHits = try await offlinePipeline.search(
+            query: "InlineArray stack-allocated buffers",
+            toolVersion: "Python 6.2",
+            topK: 3
+        )
+        #expect(otherToolSameVersionHits.isEmpty)
 
         // Querying an older tool version excludes the 6.2 release note.
         let wrongVersionHits = try await offlinePipeline.search(
@@ -443,7 +556,7 @@ struct RAGPipelineTests {
         // Typed SearchStudySourcesArguments tool overload works identically offline.
         let toolArgs = SearchStudySourcesArguments(
             query: "InlineArray",
-            toolVersion: "6.2",
+            toolVersion: "swift-6.2",
             topK: 3
         )
         let toolHits = try await offlinePipeline.search(toolArgs)

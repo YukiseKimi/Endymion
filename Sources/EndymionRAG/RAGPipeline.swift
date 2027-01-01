@@ -86,6 +86,8 @@ public actor RAGPipeline {
         let indexedAt: TimeInterval
         let toolVersion: String?
         let title: String
+        let sourceURL: String?
+        let licenseTag: String?
     }
 
     private var cachedVectorIndex: AccelerateVectorIndex = .empty
@@ -93,6 +95,7 @@ public actor RAGPipeline {
     private var cachedChunksByID: [String: DocumentChunk] = [:]
     private var cachedFingerprints: [DocumentFingerprint] = []
     private var hasLoadedCache = false
+    private var activeEmbedderUsers: Int = 0
 
     public init(
         store: MemoryStore,
@@ -139,9 +142,9 @@ public actor RAGPipeline {
             licenseTag: licenseTag,
             fetchedAt: fetchedAt,
             indexedAt: indexedAt,
-            unloadEmbedderAfter: autoUnloadEmbedder,
+            manageEmbedderLease: true,
             rebuildIndexAfter: true
-        )
+        ).document
     }
 
     /// Indexes a single `.md`, `.markdown`, `.txt`, `.docc`, or `.pdf` file into `MemoryStore`.
@@ -159,9 +162,9 @@ public actor RAGPipeline {
             toolVersion: toolVersion,
             licenseTag: licenseTag,
             indexedAt: indexedAt,
-            unloadEmbedderAfter: autoUnloadEmbedder,
+            manageEmbedderLease: true,
             rebuildIndexAfter: true
-        )
+        ).document
     }
 
     /// Recursively indexes all supported study documents inside `url` (such as `sample-library/`).
@@ -189,7 +192,8 @@ public actor RAGPipeline {
 
         var indexedDocuments: [StudyDocument] = []
         indexedDocuments.reserveCapacity(fileURLs.count)
-        var didInvokeEmbedder = false
+        var acquiredBatchLease = false
+        var didSaveNewDocument = false
 
         do {
             for fileURL in fileURLs {
@@ -199,27 +203,38 @@ public actor RAGPipeline {
                     indexedDocuments.append(existing)
                     continue
                 }
-                didInvokeEmbedder = true
-                let doc = try await indexFileInternal(
+                if !acquiredBatchLease {
+                    activeEmbedderUsers += 1
+                    acquiredBatchLease = true
+                }
+                let result = try await indexFileInternal(
                     at: fileURL,
                     precomputedFileHash: fileHash,
                     toolVersion: toolVersion,
                     licenseTag: licenseTag,
                     indexedAt: indexedAt,
-                    unloadEmbedderAfter: false,
+                    manageEmbedderLease: false,
                     rebuildIndexAfter: false
                 )
-                indexedDocuments.append(doc)
+                indexedDocuments.append(result.document)
+                if result.didInsert {
+                    didSaveNewDocument = true
+                }
             }
 
-            try rebuildIndex()
-            if autoUnloadEmbedder && didInvokeEmbedder {
-                await embedder.unload()
+            if didSaveNewDocument {
+                try rebuildIndex()
+            }
+            if acquiredBatchLease {
+                await releaseEmbedderLease()
             }
             return indexedDocuments
         } catch {
-            if autoUnloadEmbedder && didInvokeEmbedder {
-                await embedder.unload()
+            if didSaveNewDocument {
+                try? rebuildIndex()
+            }
+            if acquiredBatchLease {
+                await releaseEmbedderLease()
             }
             throw error
         }
@@ -309,20 +324,12 @@ public actor RAGPipeline {
         // Embed the query only when there are candidate indexed vectors to search.
         let queryVector: [Float]?
         if shouldRunVectorSearchInitially {
-            do {
+            queryVector = try await withEmbedderLease {
                 let vectors = try await embedder.embed(texts: [trimmedQuery])
-                if autoUnloadEmbedder {
-                    await embedder.unload()
-                }
                 guard let first = vectors.first else {
                     throw EmbeddingError.emptyResult
                 }
-                queryVector = first
-            } catch {
-                if autoUnloadEmbedder {
-                    await embedder.unload()
-                }
-                throw error
+                return first
             }
         } else {
             queryVector = nil
@@ -435,7 +442,7 @@ public actor RAGPipeline {
         }
 
         hits.sort { lhs, rhs in
-            if abs(lhs.rrfScore - rhs.rrfScore) > 1e-12 {
+            if lhs.rrfScore != rhs.rrfScore {
                 return lhs.rrfScore > rhs.rrfScore
             }
             let lhsBM25 = lhs.bm25Rank ?? Int.max
@@ -482,6 +489,25 @@ public actor RAGPipeline {
 
     // MARK: - Internal Indexing Helpers
 
+    private func withEmbedderLease<T>(_ operation: () async throws -> T) async throws -> T {
+        activeEmbedderUsers += 1
+        do {
+            let result = try await operation()
+            await releaseEmbedderLease()
+            return result
+        } catch {
+            await releaseEmbedderLease()
+            throw error
+        }
+    }
+
+    private func releaseEmbedderLease() async {
+        activeEmbedderUsers = max(0, activeEmbedderUsers - 1)
+        if autoUnloadEmbedder && activeEmbedderUsers == 0 {
+            await embedder.unload()
+        }
+    }
+
     private func indexFetchedPayload(
         _ payload: FetchedDocPayload,
         licenseTag: String?,
@@ -498,7 +524,10 @@ public actor RAGPipeline {
             title = combined.isEmpty ? payload.finalURL.lastPathComponent : combined
         }
 
-        let effectiveToolVersion = payload.toolVersion.isEmpty ? nil : payload.toolVersion
+        let effectiveToolVersion = Self.composeToolVersion(
+            toolName: payload.toolName,
+            toolVersion: payload.toolVersion
+        )
 
         return try await indexMarkdownInternal(
             content: payload.content,
@@ -509,9 +538,9 @@ public actor RAGPipeline {
             licenseTag: licenseTag,
             fetchedAt: payload.fetchedAt,
             indexedAt: indexedAt,
-            unloadEmbedderAfter: autoUnloadEmbedder,
+            manageEmbedderLease: true,
             rebuildIndexAfter: true
-        )
+        ).document
     }
 
     private func indexFileInternal(
@@ -520,9 +549,9 @@ public actor RAGPipeline {
         toolVersion: String?,
         licenseTag: String?,
         indexedAt: Date,
-        unloadEmbedderAfter: Bool,
+        manageEmbedderLease: Bool,
         rebuildIndexAfter: Bool
-    ) async throws -> StudyDocument {
+    ) async throws -> (document: StudyDocument, didInsert: Bool) {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
               !isDirectory.boolValue
@@ -537,7 +566,7 @@ public actor RAGPipeline {
 
         let fileHash = try precomputedFileHash ?? DocumentChunker.sha256Hex(forFileAt: url)
         if let existing = try findExistingDocument(fileHash: fileHash) {
-            return existing
+            return (existing, false)
         }
 
         let fallbackTitle = url.deletingPathExtension().lastPathComponent
@@ -553,7 +582,7 @@ public actor RAGPipeline {
                 licenseTag: licenseTag,
                 fetchedAt: nil,
                 indexedAt: indexedAt,
-                unloadEmbedderAfter: unloadEmbedderAfter,
+                manageEmbedderLease: manageEmbedderLease,
                 rebuildIndexAfter: rebuildIndexAfter
             )
         }
@@ -575,7 +604,7 @@ public actor RAGPipeline {
             licenseTag: licenseTag,
             fetchedAt: nil,
             indexedAt: indexedAt,
-            unloadEmbedderAfter: unloadEmbedderAfter,
+            manageEmbedderLease: manageEmbedderLease,
             rebuildIndexAfter: rebuildIndexAfter
         )
     }
@@ -589,12 +618,12 @@ public actor RAGPipeline {
         licenseTag: String?,
         fetchedAt: Date?,
         indexedAt: Date,
-        unloadEmbedderAfter: Bool,
+        manageEmbedderLease: Bool,
         rebuildIndexAfter: Bool
-    ) async throws -> StudyDocument {
+    ) async throws -> (document: StudyDocument, didInsert: Bool) {
         let resolvedHash = fileHash ?? DocumentChunker.sha256Hex(of: content)
         if let existing = try findExistingDocument(fileHash: resolvedHash) {
-            return existing
+            return (existing, false)
         }
 
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -616,7 +645,7 @@ public actor RAGPipeline {
             licenseTag: licenseTag,
             fetchedAt: fetchedAt,
             indexedAt: indexedAt,
-            unloadEmbedderAfter: unloadEmbedderAfter,
+            manageEmbedderLease: manageEmbedderLease,
             rebuildIndexAfter: rebuildIndexAfter
         )
     }
@@ -630,25 +659,21 @@ public actor RAGPipeline {
         licenseTag: String?,
         fetchedAt: Date?,
         indexedAt: Date,
-        unloadEmbedderAfter: Bool,
+        manageEmbedderLease: Bool,
         rebuildIndexAfter: Bool
-    ) async throws -> StudyDocument {
+    ) async throws -> (document: StudyDocument, didInsert: Bool) {
         guard !drafts.isEmpty else {
             throw DocumentExtractionError.emptyDocument(title)
         }
 
         let textsToEmbed = drafts.map(\.embeddingInputText)
         let rawVectors: [[Float]]
-        do {
+        if manageEmbedderLease {
+            rawVectors = try await withEmbedderLease {
+                try await embedder.embed(texts: textsToEmbed)
+            }
+        } else {
             rawVectors = try await embedder.embed(texts: textsToEmbed)
-            if unloadEmbedderAfter {
-                await embedder.unload()
-            }
-        } catch {
-            if unloadEmbedderAfter {
-                await embedder.unload()
-            }
-            throw error
         }
 
         guard rawVectors.count == drafts.count else {
@@ -662,7 +687,7 @@ public actor RAGPipeline {
 
         // Re-check idempotency after awaiting the embedder to stay race-free under actor reentrancy.
         if let existing = try findExistingDocument(fileHash: fileHash) {
-            return existing
+            return (existing, false)
         }
 
         let document = StudyDocument(
@@ -688,7 +713,7 @@ public actor RAGPipeline {
             hasLoadedCache = false
         }
 
-        return document
+        return (document, true)
     }
 
     // MARK: - Cache & Filtering Helpers
@@ -697,17 +722,23 @@ public actor RAGPipeline {
         try store.listStudyDocuments().first(where: { $0.fileHash == fileHash })
     }
 
-    private func ensureIndexUpToDate() throws {
-        let documents = try store.listStudyDocuments()
-        let fingerprints = documents.map { doc in
+    private static func makeFingerprints(from documents: [StudyDocument]) -> [DocumentFingerprint] {
+        documents.map { doc in
             DocumentFingerprint(
                 id: doc.id,
                 fileHash: doc.fileHash,
                 indexedAt: doc.indexedAt.timeIntervalSinceReferenceDate,
                 toolVersion: doc.toolVersion,
-                title: doc.title
+                title: doc.title,
+                sourceURL: doc.sourceURL,
+                licenseTag: doc.licenseTag
             )
         }
+    }
+
+    private func ensureIndexUpToDate() throws {
+        let documents = try store.listStudyDocuments()
+        let fingerprints = Self.makeFingerprints(from: documents)
         if hasLoadedCache && fingerprints == cachedFingerprints {
             return
         }
@@ -716,15 +747,7 @@ public actor RAGPipeline {
 
     private func rebuildIndex() throws {
         let documents = try store.listStudyDocuments()
-        let fingerprints = documents.map { doc in
-            DocumentFingerprint(
-                id: doc.id,
-                fileHash: doc.fileHash,
-                indexedAt: doc.indexedAt.timeIntervalSinceReferenceDate,
-                toolVersion: doc.toolVersion,
-                title: doc.title
-            )
-        }
+        let fingerprints = Self.makeFingerprints(from: documents)
         try rebuildIndex(using: documents, fingerprints: fingerprints)
     }
 
@@ -782,14 +805,20 @@ public actor RAGPipeline {
         if let domain {
             let filterTokens = Self.normalizedSearchTokens(domain)
             guard !filterTokens.isEmpty else { return true }
-            let metadataHaystack = [
+
+            var metadataParts: [String] = [
                 document.title,
                 document.licenseTag ?? "",
-                document.sourceURL ?? "",
                 chunk.headingPath
-            ].joined(separator: " ").lowercased()
+            ]
+            if let sourceURL = document.sourceURL {
+                metadataParts.append(Self.domainMetadataFragment(fromSourceURL: sourceURL))
+            }
 
-            for token in filterTokens where !metadataHaystack.contains(token) {
+            let metadataTokens = Set(
+                Self.normalizedSearchTokens(metadataParts.joined(separator: " "))
+            )
+            for token in filterTokens where !metadataTokens.contains(token) {
                 return false
             }
         }
@@ -797,8 +826,36 @@ public actor RAGPipeline {
         return true
     }
 
-    /// Matches exact case-insensitive version strings or token-delimited versions (e.g. `"Swift 6.2"` matches `"6.2"`,
-    /// while `"6.20"` does not match `"6.2"`).
+    private static let toolVersionDelimiters = CharacterSet.whitespacesAndNewlines
+        .union(CharacterSet(charactersIn: "/,:;()[]-_"))
+
+    private static func toolVersionTokens(_ raw: String) -> [String] {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .components(separatedBy: toolVersionDelimiters)
+            .filter { !$0.isEmpty }
+    }
+
+    private static func composeToolVersion(toolName: String, toolVersion: String) -> String? {
+        let cleanName = toolName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanVersion = toolVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanVersion.isEmpty else {
+            return cleanName.isEmpty ? nil : cleanName
+        }
+        guard !cleanName.isEmpty else {
+            return cleanVersion
+        }
+        let versionTokens = Set(toolVersionTokens(cleanVersion))
+        let nameTokens = toolVersionTokens(cleanName)
+        if !nameTokens.isEmpty && nameTokens.allSatisfy({ versionTokens.contains($0) }) {
+            return cleanVersion
+        }
+        return "\(cleanName) \(cleanVersion)"
+    }
+
+    /// Matches exact case-insensitive version strings or token-delimited versions
+    /// (e.g. `"Swift 6.2"` matches `"6.2"`, `"Swift 6.2"`, and `"swift-6.2"`, while rejecting
+    /// `"Python 6.2"` and `"6.20"`).
     private static func matchesToolVersion(_ docVersion: String, filter: String) -> Bool {
         let normalizedDoc = docVersion.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let normalizedFilter = filter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -808,9 +865,8 @@ public actor RAGPipeline {
             return true
         }
 
-        let delimiters = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "/,:;()[]"))
-        let docTokens = normalizedDoc.components(separatedBy: delimiters).filter { !$0.isEmpty }
-        let filterTokens = normalizedFilter.components(separatedBy: delimiters).filter { !$0.isEmpty }
+        let docTokens = Set(toolVersionTokens(normalizedDoc))
+        let filterTokens = toolVersionTokens(normalizedFilter)
         guard !filterTokens.isEmpty else { return false }
 
         return filterTokens.allSatisfy { token in
@@ -818,9 +874,22 @@ public actor RAGPipeline {
         }
     }
 
+    private static func domainMetadataFragment(fromSourceURL rawURL: String) -> String {
+        guard let url = URL(string: rawURL) else {
+            return rawURL
+        }
+        if url.isFileURL {
+            // Only inspect the filename stem so parent directory names never pollute domain filters.
+            return url.deletingPathExtension().lastPathComponent
+        }
+        let host = url.host ?? ""
+        let path = url.path
+        return "\(host) \(path)"
+    }
+
     private static func normalizedSearchTokens(_ text: String) -> [String] {
         text.lowercased()
-            .split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "_" && $0 != "." })
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
             .map(String.init)
             .filter { !$0.isEmpty }
     }

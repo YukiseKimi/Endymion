@@ -202,6 +202,128 @@ struct AccelerateVectorIndexTests {
         }
     }
 
+    @Test("Rejects partial-NaN vectors, handles extreme valid scales (1e20 / 1e-25), and guards huge persisted scales")
+    func numericalStabilityEdgeCases() throws {
+        // 1. Partial-NaN vector must be rejected cleanly (not sanitized into [0, 1, 0, 0]).
+        let partialNaN: [Float] = [Float.nan, 1.0, 0.0, 0.0]
+        let partialNaNQuantized = AccelerateVectorIndex.quantize(partialNaN)
+        #expect(partialNaNQuantized.isZero)
+        #expect(partialNaNQuantized.scale == 0.0)
+        #expect(AccelerateVectorIndex.fp32CosineSimilarity(partialNaN, [0.0, 1.0, 0.0, 0.0]) == 0.0)
+
+        // 2. Extreme valid magnitudes (1e20 overflows Float^2, 1e-25 underflows Float^2) must normalize accurately.
+        let hugeVec: [Float] = [1e20, 0.0, 0.0, 0.0]
+        let tinyVec: [Float] = [1e-25, 0.0, 0.0, 0.0]
+        let unitX: [Float] = [1.0, 0.0, 0.0, 0.0]
+
+        #expect(abs(AccelerateVectorIndex.fp32CosineSimilarity(hugeVec, unitX) - 1.0) < 1e-5)
+        #expect(abs(AccelerateVectorIndex.fp32CosineSimilarity(tinyVec, unitX) - 1.0) < 1e-5)
+
+        let hugeQuantized = AccelerateVectorIndex.quantize(hugeVec)
+        let tinyQuantized = AccelerateVectorIndex.quantize(tinyVec)
+        #expect(!hugeQuantized.isZero)
+        #expect(!tinyQuantized.isZero)
+
+        // 3. Huge persisted Double scales must never produce NaN, Infinity, or spurious +1.0 cosine scores.
+        let rawBytes = Data([127, 0, 0, 0])
+        let doubleMaxDequantized = AccelerateVectorIndex.dequantize(
+            QuantizedVector(int8Data: rawBytes, scale: Double.greatestFiniteMagnitude)
+        )
+        #expect(doubleMaxDequantized == [0, 0, 0, 0])
+
+        let hugeChunk = DocumentChunk(
+            id: "huge-valid",
+            documentID: "doc",
+            content: "huge valid",
+            embeddingInt8: hugeQuantized.int8Data,
+            embeddingScale: hugeQuantized.scale
+        )
+        let tinyChunk = DocumentChunk(
+            id: "tiny-valid",
+            documentID: "doc",
+            content: "tiny valid",
+            embeddingInt8: tinyQuantized.int8Data,
+            embeddingScale: tinyQuantized.scale
+        )
+        let doubleOverflowChunk = DocumentChunk(
+            id: "double-overflow-scale",
+            documentID: "doc",
+            content: "double overflow",
+            embeddingInt8: rawBytes,
+            embeddingScale: Double.greatestFiniteMagnitude
+        )
+        let floatOverflowProductChunk = DocumentChunk(
+            id: "float-overflow-product",
+            documentID: "doc",
+            content: "float overflow product",
+            embeddingInt8: rawBytes,
+            embeddingScale: Double(Float.greatestFiniteMagnitude)
+        )
+
+        let index = try AccelerateVectorIndex.build(
+            from: [hugeChunk, tinyChunk, doubleOverflowChunk, floatOverflowProductChunk]
+        )
+
+        // `double-overflow-scale` is skipped during build; `float-overflow-product` overflows dot*scale to Inf -> scored 0.0 (never +1.0).
+        let denseHits = index.search(queryVector: unitX, topK: 10)
+        #expect(!denseHits.contains { $0.chunkID == "double-overflow-scale" })
+        #expect(denseHits.first(where: { $0.chunkID == "huge-valid" })?.score ?? 0 > 0.99)
+        #expect(denseHits.first(where: { $0.chunkID == "tiny-valid" })?.score ?? 0 > 0.99)
+        #expect(denseHits.first(where: { $0.chunkID == "float-overflow-product" })?.score == 0.0)
+
+        // Sparse path with overflow product must also clamp non-finite raw products to 0.0 (never +1.0).
+        let sparseHits = index.search(
+            queryVector: unitX,
+            topK: 5,
+            allowedChunkIDs: ["float-overflow-product"]
+        )
+        #expect(sparseHits.count == 1)
+        #expect(sparseHits[0].score == 0.0)
+
+        // Partial-NaN query returns empty cleanly.
+        #expect(index.search(queryVector: partialNaN, topK: 5).isEmpty)
+    }
+
+    @Test("Multi-tile (>1,024 rows) sparse and dense allowedChunkIDs paths match exact scores")
+    func multiTileFilteredSearchParity() throws {
+        var rng = SeededGenerator(seed: 0x711E_1500)
+        let dimension = 64
+        let totalRows = 1_500
+        let query = rng.randomVector(dimension: dimension)
+
+        var chunks: [DocumentChunk] = []
+        chunks.reserveCapacity(totalRows)
+        for idx in 0..<totalRows {
+            let vector = rng.randomVector(dimension: dimension)
+            let q = AccelerateVectorIndex.quantize(vector)
+            chunks.append(
+                DocumentChunk(
+                    id: "row-\(idx)",
+                    documentID: "doc",
+                    content: "row \(idx)",
+                    embeddingInt8: q.int8Data,
+                    embeddingScale: q.scale
+                )
+            )
+        }
+
+        let index = try AccelerateVectorIndex.build(from: chunks)
+
+        // Pick 20 IDs spanning both tile 0 (< 1024) and tile 1 (>= 1024) -> triggers sparse path.
+        let sparseIDs = Set((0..<10).map { "row-\($0 * 7)" } + (0..<10).map { "row-\(1_100 + $0 * 13)" })
+        let sparseHits = index.search(queryVector: query, topK: 20, allowedChunkIDs: sparseIDs)
+        #expect(sparseHits.count == 20)
+
+        // Compare against unfiltered multi-tile dense BLAS search restricted to the same IDs.
+        let allDenseHits = index.search(queryVector: query, topK: totalRows)
+        let denseSubset = allDenseHits.filter { sparseIDs.contains($0.chunkID) }
+
+        #expect(sparseHits.map(\.chunkID) == denseSubset.map(\.chunkID))
+        for (sparse, dense) in zip(sparseHits, denseSubset) {
+            #expect(abs(sparse.score - dense.score) < 1e-5)
+        }
+    }
+
     @Test("Searches 2,000 384-dim Int8 vectors on CPU/AMX in under 20 ms")
     func searchPerformanceTwoThousandVectors() throws {
         var rng = SeededGenerator(seed: 0x5EED_2000)

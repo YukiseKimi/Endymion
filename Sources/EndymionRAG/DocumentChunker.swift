@@ -466,17 +466,21 @@ public struct DocumentChunker: Sendable {
 
         var emitted: [String] = []
         var currentText = ""
-        var currentEndedWithProse = false
+        var currentTrailingProse: String?
         var lastFlushedProseText: String?
 
         func flushCurrent() {
             let trimmed = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 emitted.append(trimmed)
-                lastFlushedProseText = currentEndedWithProse ? trimmed : nil
+                let cleanedTrailingProse = currentTrailingProse?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                lastFlushedProseText = (cleanedTrailingProse?.isEmpty == false)
+                    ? cleanedTrailingProse
+                    : nil
             }
             currentText = ""
-            currentEndedWithProse = false
+            currentTrailingProse = nil
         }
 
         for block in blocks {
@@ -484,17 +488,17 @@ public struct DocumentChunker: Sendable {
             case .atomic(let atomicText):
                 if currentText.isEmpty {
                     currentText = atomicText
-                    currentEndedWithProse = false
+                    currentTrailingProse = nil
                     if currentText.count >= target {
                         flushCurrent()
                     }
                 } else if currentText.count + 2 + atomicText.count <= target {
                     currentText += "\n\n" + atomicText
-                    currentEndedWithProse = false
+                    currentTrailingProse = nil
                 } else {
                     flushCurrent()
                     currentText = atomicText
-                    currentEndedWithProse = false
+                    currentTrailingProse = nil
                     if currentText.count >= target {
                         flushCurrent()
                     }
@@ -512,10 +516,10 @@ public struct DocumentChunker: Sendable {
                         } else {
                             currentText = proseText
                         }
-                        currentEndedWithProse = true
+                        currentTrailingProse = proseText
                     } else if currentText.count + 2 + proseText.count <= target {
                         currentText += "\n\n" + proseText
-                        currentEndedWithProse = true
+                        currentTrailingProse = currentTrailingProse.map { $0 + "\n\n" + proseText } ?? proseText
                     } else {
                         flushCurrent()
                         if overlap > 0,
@@ -527,7 +531,7 @@ public struct DocumentChunker: Sendable {
                         } else {
                             currentText = proseText
                         }
-                        currentEndedWithProse = true
+                        currentTrailingProse = proseText
                     }
                 } else {
                     // Oversized prose paragraph: flush prior buffer and split cleanly on sentence/word boundaries.
@@ -548,7 +552,7 @@ public struct DocumentChunker: Sendable {
                         } else if pieceOffset == pieces.count - 1 {
                             // Keep the final piece in `currentText` so a small subsequent block can coalesce if it fits.
                             currentText = piece
-                            currentEndedWithProse = true
+                            currentTrailingProse = piece
                         } else {
                             emitted.append(piece)
                         }
@@ -568,22 +572,33 @@ public struct DocumentChunker: Sendable {
         overlapCharacters: Int
     ) -> [String] {
         let sentences = Self.splitIntoSentences(paragraph)
+        // Reserve room for `overlapCharacters + 1` space on segments after the first so chunks
+        // stay strictly within `targetCharacters`.
+        let subsequentBudget = overlapCharacters > 0
+            ? max(1, targetCharacters - overlapCharacters - 1)
+            : targetCharacters
+
         var baseSegments: [String] = []
         var active = ""
 
+        func currentLimit() -> Int {
+            baseSegments.isEmpty ? targetCharacters : subsequentBudget
+        }
+
         for sentence in sentences {
-            if sentence.count > targetCharacters {
+            if sentence.count > currentLimit() {
                 if !active.isEmpty {
                     baseSegments.append(active)
                     active = ""
                 }
-                baseSegments.append(contentsOf: Self.splitByWordBoundaries(sentence, maxLength: targetCharacters))
+                let splitLimit = min(currentLimit(), subsequentBudget)
+                baseSegments.append(contentsOf: Self.splitByWordBoundaries(sentence, maxLength: splitLimit))
                 continue
             }
 
             if active.isEmpty {
                 active = sentence
-            } else if active.count + 1 + sentence.count <= targetCharacters {
+            } else if active.count + 1 + sentence.count <= currentLimit() {
                 active += " " + sentence
             } else {
                 baseSegments.append(active)
@@ -604,7 +619,9 @@ public struct DocumentChunker: Sendable {
         for idx in 1..<baseSegments.count {
             let previous = baseSegments[idx - 1]
             let current = baseSegments[idx]
-            if let prefix = Self.trailingOverlap(from: previous, maxCharacters: overlapCharacters),
+            let availableForOverlap = min(overlapCharacters, max(0, targetCharacters - current.count - 1))
+            if availableForOverlap > 0,
+               let prefix = Self.trailingOverlap(from: previous, maxCharacters: availableForOverlap),
                !prefix.isEmpty,
                !current.hasPrefix(prefix)
             {
@@ -730,7 +747,7 @@ public struct DocumentChunker: Sendable {
         return count
     }
 
-    private static func parseATXHeading(_ line: String) -> (level: Int, title: String)? {
+    static func parseATXHeading(_ line: String) -> (level: Int, title: String)? {
         var index = line.startIndex
         var leadingSpaces = 0
         while index < line.endIndex, line[index] == " ", leadingSpaces < 3 {
@@ -811,12 +828,13 @@ public struct DocumentChunker: Sendable {
         return true
     }
 
-    /// Splits prose into sentences while never breaking inside inline `` `...` `` or `$$...$$` spans.
+    /// Splits prose into sentences while never breaking inside CommonMark inline code spans
+    /// (single or multi-backtick `` ``...`` ``) or `$$...$$` spans.
     private static func splitIntoSentences(_ text: String) -> [String] {
         let chars = Array(text)
         var sentences: [String] = []
         var start = 0
-        var inInlineCode = false
+        var inlineCodeTickCount = 0
         var inDoubleDollar = false
         var escaped = false
 
@@ -828,23 +846,35 @@ public struct DocumentChunker: Sendable {
                 i += 1
                 continue
             }
+            if ch == "`" {
+                var ticks = 0
+                while i < chars.count && chars[i] == "`" {
+                    ticks += 1
+                    i += 1
+                }
+                if inlineCodeTickCount == 0 {
+                    inlineCodeTickCount = ticks
+                } else if inlineCodeTickCount == ticks {
+                    inlineCodeTickCount = 0
+                }
+                continue
+            }
+            if inlineCodeTickCount > 0 {
+                i += 1
+                continue
+            }
             if ch == "\\" {
                 escaped = true
                 i += 1
                 continue
             }
-            if ch == "`" {
-                inInlineCode.toggle()
-                i += 1
-                continue
-            }
-            if !inInlineCode, ch == "$", i + 1 < chars.count, chars[i + 1] == "$" {
+            if ch == "$", i + 1 < chars.count, chars[i + 1] == "$" {
                 inDoubleDollar.toggle()
                 i += 2
                 continue
             }
 
-            if !inInlineCode && !inDoubleDollar {
+            if !inDoubleDollar {
                 if ch == "\n" {
                     let segment = String(chars[start..<i]).trimmingCharacters(in: .whitespacesAndNewlines)
                     if !segment.isEmpty {
@@ -1127,13 +1157,10 @@ public struct PDFDocumentExtractor: Sendable {
                 continue
             }
 
-            // Already formatted with Markdown heading prefix.
-            if trimmed.hasPrefix("#") {
+            // Already formatted with a valid CommonMark ATX heading (`# Title`, never `#include <stdio.h>`).
+            if let heading = DocumentChunker.parseATXHeading(trimmed) {
                 outputLines.append(trimmed)
-                let cleaned = trimmed.drop(while: { $0 == "#" }).trimmingCharacters(in: .whitespaces)
-                if !cleaned.isEmpty {
-                    inferredHeadings.append(cleaned)
-                }
+                inferredHeadings.append(heading.title)
                 continue
             }
 
@@ -1251,7 +1278,7 @@ public struct PDFDocumentExtractor: Sendable {
         if text.hasSuffix(".") || text.hasSuffix(",") || text.hasSuffix(";") {
             return nil
         }
-        if text.hasPrefix("- ") || text.hasPrefix("* ") || text.hasPrefix("• ") {
+        if text.hasPrefix("- ") || text.hasPrefix("* ") || text.hasPrefix("• ") || text.hasPrefix("#") {
             return nil
         }
 

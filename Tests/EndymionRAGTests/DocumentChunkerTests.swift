@@ -145,6 +145,7 @@ struct DocumentChunkerTests {
 
         #expect(chunks.count >= 4)
         #expect(chunks.allSatisfy { $0.headingPath == "Store Buffers" })
+        #expect(chunks.allSatisfy { $0.content.count <= 280 })
         #expect(chunks.first?.content.contains("Sentence 1 ") == true)
         #expect(chunks.last?.content.contains("Sentence 14 ") == true)
 
@@ -154,6 +155,41 @@ struct DocumentChunkerTests {
             let lastWords = Array(priorWords.suffix(3)).joined(separator: " ")
             #expect(pair.1.content.contains(lastWords))
         }
+    }
+
+    @Test("Prose overlap never slices backward into a preceding atomic code block and preserves double-backtick spans")
+    func overlapNeverSlicesAtomicBlocksAndPreservesDoubleBackticks() throws {
+        let markdown = """
+        # Memory Alignment
+
+        ```c
+        struct CachePadded {
+            alignas(128) uint64_t a;
+        };
+        ```
+
+        Short tail note.
+
+        A subsequent explanation mentions ``foo. bar`` as a single inline code span and discusses how cache coherence protocols keep independent lines isolated across cores without splitting inside the double-backtick expression.
+        """
+
+        let chunker = DocumentChunker(configuration: .init(targetChunkCharacters: 160, overlapCharacters: 80))
+        let chunks = chunker.chunkMarkdown(markdown)
+        #expect(chunks.count >= 2)
+
+        // Chunk 0 holds the fenced C block + short tail note; subsequent chunks MUST NOT contain any fragment of the fence or C struct.
+        let codeChunkIndex = try #require(chunks.firstIndex { $0.content.contains("struct CachePadded") })
+        #expect(chunks[codeChunkIndex].content.contains("```c"))
+        #expect(chunks[codeChunkIndex].content.contains("```"))
+
+        for trailingChunk in chunks.dropFirst(codeChunkIndex + 1) {
+            #expect(!trailingChunk.content.contains("```"))
+            #expect(!trailingChunk.content.contains("CachePadded"))
+            #expect(!trailingChunk.content.contains("alignas(128)"))
+        }
+
+        // Double-backtick inline span ``foo. bar`` must stay intact inside a single chunk.
+        #expect(chunks.contains { $0.content.contains("``foo. bar``") })
     }
 
     @Test("Computes stable SHA-256 hashes matching CryptoKit across strings and streamed files")
@@ -210,6 +246,52 @@ struct DocumentChunkerTests {
         #expect(throws: DocumentExtractionError.unreadablePDF(corruptURL)) {
             _ = try extractor.extract(from: corruptURL)
         }
+    }
+
+    @Test("PDFDocumentExtractor does not treat C preprocessor directives like #include as Markdown headings or titles")
+    func pdfPreprocessorDirectivesNotTreatedAsHeadings() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("endymion-pdf-c-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pdfURL = tempDir.appendingPathComponent("c-snippet.pdf")
+        try Self.writeSinglePageUniformFontPDF(
+            to: pdfURL,
+            lines: [
+                "#include <stdio.h>",
+                "#define CACHE_LINE 128",
+                "int main(void) { printf(\"hello\\n\"); return 0; }"
+            ]
+        )
+
+        let extractor = PDFDocumentExtractor()
+        let extracted = try extractor.extract(from: pdfURL)
+        let page = try #require(extracted.pages.first)
+
+        #expect(!page.inferredHeadings.contains(where: { $0.contains("include") || $0.contains("define") }))
+        #expect(extracted.title == "c-snippet")
+        #expect(page.text.contains("#include <stdio.h>"))
+    }
+
+    static func writeSinglePageUniformFontPDF(to url: URL, lines: [String]) throws {
+        var mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+        guard let context = CGContext(url as CFURL, mediaBox: &mediaBox, nil) else {
+            throw DocumentExtractionError.unreadablePDF(url)
+        }
+
+        let bodyFont = CTFontCreateWithName("Helvetica" as CFString, 12.0, nil)
+        context.beginPDFPage(nil)
+        let attributed = NSAttributedString(
+            string: lines.joined(separator: "\n"),
+            attributes: [NSAttributedString.Key(kCTFontAttributeName as String): bodyFont]
+        )
+        let framesetter = CTFramesetterCreateWithAttributedString(attributed as CFAttributedString)
+        let path = CGPath(rect: CGRect(x: 54, y: 54, width: 504, height: 684), transform: nil)
+        let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), path, nil)
+        CTFrameDraw(frame, context)
+        context.endPDFPage()
+        context.closePDF()
     }
 
     // MARK: - Headless CoreGraphics + CoreText PDF Fixture Builder

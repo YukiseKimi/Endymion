@@ -180,7 +180,8 @@ public actor MLXTextEmbedder: TextEmbeddingProvider {
 
     private var container: EmbedderModelContainer?
     private var inFlightLoad: Task<EmbedderModelContainer, Error>?
-    private var loadGeneration: UInt64 = 0
+    private var activeEmbedCount: Int = 0
+    private var pendingUnload = false
     private var hasTouchedMetalState = false
 
     /// Creates an on-demand `MLXTextEmbedder` backed by Hugging Face Hub download/cache.
@@ -242,6 +243,39 @@ public actor MLXTextEmbedder: TextEmbeddingProvider {
         guard !texts.isEmpty else { return [] }
         try Task.checkCancellation()
 
+        activeEmbedCount += 1
+        pendingUnload = false
+
+        let result: Result<[[Float]], Error>
+        do {
+            let vectors = try await runBatchedEmbedding(texts: texts)
+            result = .success(vectors)
+        } catch {
+            result = .failure(error)
+        }
+
+        // `runBatchedEmbedding` has exited and dropped its local container reference before any release.
+        activeEmbedCount -= 1
+        if pendingUnload && activeEmbedCount == 0 {
+            performUnloadRelease()
+        }
+
+        return try result.get()
+    }
+
+    /// Drops the resident `EmbedderModelContainer` and immediately calls `MLX.Memory.clearCache()`
+    /// once all active `embed()` calls complete, keeping Metal unified RAM free on 16 GB Macs.
+    public func unload() async {
+        if activeEmbedCount > 0 {
+            pendingUnload = true
+            return
+        }
+        performUnloadRelease()
+    }
+
+    // MARK: - On-Demand Container Loading & Batched Execution
+
+    private func runBatchedEmbedding(texts: [String]) async throws -> [[Float]] {
         let activeContainer = try await ensureLoaded()
         let expectedDimension = dimension
         let shouldNormalize = normalize
@@ -256,6 +290,7 @@ public actor MLXTextEmbedder: TextEmbeddingProvider {
             let batchEnd = min(batchStart + batchSize, texts.count)
             let slice = Array(texts[batchStart..<batchEnd])
 
+            hasTouchedMetalState = true
             let batchVectors: [[Float]] = try await activeContainer.perform { context in
                 let maxPositions = context.model.maxPositionEmbeddings
                 let padToken = context.tokenizer.eosTokenId ?? 0
@@ -338,34 +373,13 @@ public actor MLXTextEmbedder: TextEmbeddingProvider {
         return allEmbeddings
     }
 
-    /// Drops the resident `EmbedderModelContainer` and immediately calls `MLX.Memory.clearCache()`
-    /// so Metal unified RAM stays free for Qwen 3.5 inference on 16 GB Apple Silicon Macs.
-    public func unload() async {
-        loadGeneration &+= 1
-        inFlightLoad?.cancel()
-        inFlightLoad = nil
-        container = nil
-        if hasTouchedMetalState {
-            hasTouchedMetalState = false
-            MLX.Memory.clearCache()
-        }
-    }
-
-    // MARK: - On-Demand Container Loading
-
     private func ensureLoaded() async throws -> EmbedderModelContainer {
         if let container {
             return container
         }
 
-        let generation = loadGeneration
-
         if let existingTask = inFlightLoad {
-            let loaded = try await existingTask.value
-            guard loadGeneration == generation else {
-                throw CancellationError()
-            }
-            return loaded
+            return try await existingTask.value
         }
 
         hasTouchedMetalState = true
@@ -398,19 +412,31 @@ public actor MLXTextEmbedder: TextEmbeddingProvider {
 
         do {
             let loaded = try await loadTask.value
-            guard loadGeneration == generation else {
-                // `unload()` ran while weights were finishing load; discard without caching.
-                MLX.Memory.clearCache()
-                throw CancellationError()
-            }
             inFlightLoad = nil
             container = loaded
             return loaded
         } catch {
-            if loadGeneration == generation {
-                inFlightLoad = nil
-            }
+            inFlightLoad = nil
             throw error
+        }
+    }
+
+    private func performUnloadRelease() {
+        pendingUnload = false
+        let shouldClearCache: Bool
+        do {
+            let droppedLoad = inFlightLoad
+            let droppedContainer = container
+            inFlightLoad = nil
+            container = nil
+            droppedLoad?.cancel()
+            shouldClearCache = hasTouchedMetalState || droppedContainer != nil || droppedLoad != nil
+            hasTouchedMetalState = false
+            _ = droppedContainer
+        }
+        // All container and task references have exited scope strictly before clearing MLX's Metal cache.
+        if shouldClearCache {
+            MLX.Memory.clearCache()
         }
     }
 }

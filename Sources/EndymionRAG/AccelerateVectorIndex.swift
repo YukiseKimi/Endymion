@@ -136,7 +136,8 @@ public struct AccelerateVectorIndex: Sendable, Equatable {
     public static func dequantize(_ quantized: QuantizedVector) -> [Float] {
         let count = quantized.dimension
         guard count > 0 else { return [] }
-        guard quantized.scale.isFinite, quantized.scale > 0.0 else {
+        var scaleFloat = Float(quantized.scale)
+        guard quantized.scale.isFinite, scaleFloat.isFinite, scaleFloat > 0.0 else {
             return [Float](repeating: 0.0, count: count)
         }
 
@@ -147,7 +148,6 @@ public struct AccelerateVectorIndex: Sendable, Equatable {
             vDSP_vflt8(base, 1, &floats, 1, vDSP_Length(count))
         }
 
-        var scaleFloat = Float(quantized.scale)
         var result = [Float](repeating: 0.0, count: count)
         vDSP_vsmul(floats, 1, &scaleFloat, &result, 1, vDSP_Length(count))
         return result
@@ -190,6 +190,10 @@ public struct AccelerateVectorIndex: Sendable, Equatable {
             else {
                 continue
             }
+            let scaleFloat = Float(scale)
+            guard scaleFloat.isFinite, scale == 0.0 || scaleFloat > 0.0 else {
+                continue
+            }
 
             if let expected = resolvedDimension {
                 guard data.count == expected else {
@@ -203,7 +207,7 @@ public struct AccelerateVectorIndex: Sendable, Equatable {
                 resolvedDimension = data.count
             }
 
-            validEntries.append((chunk.id, chunk.documentID, data, Float(scale)))
+            validEntries.append((chunk.id, chunk.documentID, data, scaleFloat))
         }
 
         guard let dimension = resolvedDimension, !validEntries.isEmpty else {
@@ -335,8 +339,9 @@ public struct AccelerateVectorIndex: Sendable, Equatable {
                 )
                 var dot: Float = 0.0
                 vDSP_dotpr(rowFloatBuffer, 1, normalizedQuery, 1, &dot, vDSP_Length(dim))
-                let cosine = max(-1.0, min(1.0, dot * rowScale))
-                results.append((row, cosine.isFinite ? cosine : 0.0))
+                let raw = dot * rowScale
+                let cosine: Float = raw.isFinite ? max(-1.0, min(1.0, raw)) : 0.0
+                results.append((row, cosine))
             }
         }
 
@@ -435,25 +440,20 @@ public struct AccelerateVectorIndex: Sendable, Equatable {
     private static func l2Normalize(_ vector: [Float]) -> [Float]? {
         let count = vector.count
         guard count > 0 else { return nil }
+        guard vector.allSatisfy(\.isFinite) else { return nil }
+
+        // Pre-scale by maxAbs before squaring so valid extreme magnitudes (e.g. 1e20 or 1e-25)
+        // never overflow or underflow in FP32 `vDSP_svesq`.
+        var maxAbs: Float = 0.0
+        vDSP_maxmgv(vector, 1, &maxAbs, vDSP_Length(count))
+        guard maxAbs.isFinite, maxAbs > 0.0 else { return nil }
+
+        var maxAbsDivisor = maxAbs
+        var prescaled = [Float](repeating: 0.0, count: count)
+        vDSP_vsdiv(vector, 1, &maxAbsDivisor, &prescaled, 1, vDSP_Length(count))
 
         var sumSquares: Float = 0.0
-        vDSP_svesq(vector, 1, &sumSquares, vDSP_Length(count))
-
-        let working: [Float]
-        if !sumSquares.isFinite {
-            // Sanitize any NaN / Infinity entries to 0.0 so corrupt inputs never poison scoring.
-            var sanitized = [Float](repeating: 0.0, count: count)
-            for i in 0..<count {
-                let value = vector[i]
-                sanitized[i] = value.isFinite ? value : 0.0
-            }
-            vDSP_svesq(sanitized, 1, &sumSquares, vDSP_Length(count))
-            guard sumSquares.isFinite else { return nil }
-            working = sanitized
-        } else {
-            working = vector
-        }
-
+        vDSP_svesq(prescaled, 1, &sumSquares, vDSP_Length(count))
         let norm = sqrt(sumSquares)
         guard norm.isFinite, norm > zeroNormEpsilon else {
             return nil
@@ -461,7 +461,8 @@ public struct AccelerateVectorIndex: Sendable, Equatable {
 
         var divisor = norm
         var normalized = [Float](repeating: 0.0, count: count)
-        vDSP_vsdiv(working, 1, &divisor, &normalized, 1, vDSP_Length(count))
+        vDSP_vsdiv(prescaled, 1, &divisor, &normalized, 1, vDSP_Length(count))
+        guard normalized.allSatisfy(\.isFinite) else { return nil }
         return normalized
     }
 }
