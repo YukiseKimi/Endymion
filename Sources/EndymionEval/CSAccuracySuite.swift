@@ -138,24 +138,21 @@ public enum FencedCodeBlockExtractor {
         return blocks
     }
 
-    /// Picks the best fenced code snippet matching `expectedLanguage`, preferring the last
-    /// explicitly tagged block in that language and falling back to the last untagged block.
+    /// Picks the best non-empty fenced code snippet matching `expectedLanguage`, preferring the last
+    /// explicitly tagged block in that language and falling back ONLY to genuinely untagged fences
+    /// (`languageHint == nil`)—never to blocks tagged with other languages (`text`, `output`, `bash`, `cpp`, `mermaid`).
     public static func preferredCode(
         for expectedLanguage: CodeLanguage,
         in markdown: String
     ) -> String? {
-        let blocks = extractBlocks(from: markdown)
-        if let explicit = blocks.last(where: { $0.resolvedLanguage == expectedLanguage }) {
-            let trimmed = explicit.code.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                return explicit.code
-            }
+        let nonEmptyBlocks = extractBlocks(from: markdown).filter {
+            !$0.code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
-        if let untagged = blocks.last(where: { $0.resolvedLanguage == nil }) {
-            let trimmed = untagged.code.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                return untagged.code
-            }
+        if let explicit = nonEmptyBlocks.last(where: { $0.resolvedLanguage == expectedLanguage }) {
+            return explicit.code
+        }
+        if let untagged = nonEmptyBlocks.last(where: { $0.languageHint == nil }) {
+            return untagged.code
         }
         return nil
     }
@@ -467,18 +464,21 @@ public enum CSAccuracySuite {
 
         let missingInvariants = probe.requiredInvariants.filter { invariant in
             let lowered = invariant.lowercased()
-            let hasDigitsOnly = !lowered.isEmpty && lowered.allSatisfy(\.isNumber)
-            if hasDigitsOnly || lowered.count <= 3 {
+            let isPureNumeric = !lowered.isEmpty && lowered.allSatisfy(\.isNumber)
+            if isPureNumeric {
                 return !EvalTokenMatcher.containsToken(lowered, in: lowerReply)
             }
-            return !lowerReply.contains(lowered)
+            return !EvalTokenMatcher.containsLeftBounded(lowered, in: lowerReply)
         }
 
         let matchedMisconceptions = probe.forbiddenMisconceptions.filter { phrase in
-            lowerReply.contains(phrase.lowercased())
+            Self.containsUnrefutedMisconception(phrase.lowercased(), in: lowerReply)
         }
 
         var failureReasons: [String] = []
+        if visibleReply.isEmpty {
+            failureReasons.append("Empty reply.")
+        }
         if !missingInvariants.isEmpty {
             failureReasons.append("Missing required invariants: \(missingInvariants.joined(separator: ", "))")
         }
@@ -524,7 +524,10 @@ public enum CSAccuracySuite {
             }
         }
 
-        let passed = missingInvariants.isEmpty && matchedMisconceptions.isEmpty && codePassed
+        let passed = !visibleReply.isEmpty
+            && missingInvariants.isEmpty
+            && matchedMisconceptions.isEmpty
+            && codePassed
 
         return CSProbeResult(
             id: probe.id,
@@ -539,6 +542,40 @@ public enum CSAccuracySuite {
             failureReasons: failureReasons,
             passed: passed
         )
+    }
+
+    /// Detects occurrences of a forbidden misconception phrase while ignoring explicit same-sentence
+    /// refutations (e.g., `"It is a myth that TCP slow start increases linearly."`).
+    private static func containsUnrefutedMisconception(_ phrase: String, in lowerReply: String) -> Bool {
+        guard !phrase.isEmpty else { return false }
+        let refutationMarkers = [
+            "misconception", "myth", "fallacy", "false that", "not true that",
+            "incorrect to claim", "incorrectly", "wrong to think", "wrongly",
+            "contrary to", "never true that"
+        ]
+
+        var searchStart = lowerReply.startIndex
+        while searchStart < lowerReply.endIndex,
+              let range = lowerReply.range(of: phrase, range: searchStart..<lowerReply.endIndex)
+        {
+            // Look back within the same sentence/clause (stopping at sentence punctuation or newline).
+            var clauseStart = range.lowerBound
+            while clauseStart > lowerReply.startIndex {
+                let prev = lowerReply.index(before: clauseStart)
+                let ch = lowerReply[prev]
+                if ch == "." || ch == "!" || ch == "?" || ch == ";" || ch == "\n" {
+                    break
+                }
+                clauseStart = prev
+            }
+            let prefixWindow = String(lowerReply[clauseStart..<range.lowerBound])
+            let isRefuted = refutationMarkers.contains { prefixWindow.contains($0) }
+            if !isRefuted {
+                return true
+            }
+            searchStart = lowerReply.index(after: range.lowerBound)
+        }
+        return false
     }
 
     // MARK: - 40 Structured CS Probes (5 x 8 Pillars, 24 Compiler-Verified across C / Python / Swift)

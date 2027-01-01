@@ -302,6 +302,9 @@ public struct EvalComparison: Sendable, Codable, Equatable {
     public let candidateAntiForgettingAccuracy: Double?
     public let antiForgettingDelta: Double?
 
+    public let baselinePersonalizationPassed: Bool?
+    public let candidatePersonalizationPassed: Bool?
+
     public let baselinePeakMemoryMiB: Double
     public let candidatePeakMemoryMiB: Double
     public let peakMemoryMiBDelta: Double
@@ -310,6 +313,7 @@ public struct EvalComparison: Sendable, Codable, Equatable {
     public let candidateDecodeTokPerSec: Double
     public let decodeTokPerSecDelta: Double
 
+    public let comparabilityGatePassed: Bool
     public let pedagogicalGainGatePassed: Bool
     public let antiForgettingGatePassed: Bool
     public let companionBudgetGatePassed: Bool
@@ -317,7 +321,8 @@ public struct EvalComparison: Sendable, Codable, Equatable {
     public let allGatesPassed: Bool
     public let gateFailures: [String]
 
-    /// Compares `baseline` against `candidate` and evaluates Milestone 6 release gates.
+    /// Compares `baseline` against `candidate` and evaluates Milestone 6 release gates,
+    /// enforcing comparability (matching judge model & non-empty equal scenario/probe counts).
     public static func compare(
         baseline: EvalScorecard,
         candidate: EvalScorecard,
@@ -343,18 +348,53 @@ public struct EvalComparison: Sendable, Codable, Equatable {
         let decodeDelta = candidate.telemetrySummary.averageDecodeTokPerSec - baseline.telemetrySummary.averageDecodeTokPerSec
 
         var failures: [String] = []
+        var comparabilityPassed = true
+
+        // Comparability checks: judge model & CS probe count parity.
+        if baseline.judgeModelID != candidate.judgeModelID {
+            comparabilityPassed = false
+            failures.append(
+                "Judge model mismatch: baseline used '\(baseline.judgeModelID)' vs candidate '\(candidate.judgeModelID)'."
+            )
+        }
+
+        if let bCS = baseCS, let cCS = candCS {
+            if bCS.totalProbes == 0 || cCS.totalProbes == 0 {
+                comparabilityPassed = false
+                failures.append(
+                    "CS accuracy summary contains zero probes (baseline=\(bCS.totalProbes), candidate=\(cCS.totalProbes))."
+                )
+            } else if bCS.totalProbes != cCS.totalProbes {
+                comparabilityPassed = false
+                failures.append(
+                    "CS accuracy probe count mismatch (baseline=\(bCS.totalProbes), candidate=\(cCS.totalProbes))."
+                )
+            }
+        }
 
         let pedGatePassed: Bool
-        if let delta = pedDelta {
-            pedGatePassed = (delta + eps) >= minPedagogicalGain
-            if !pedGatePassed {
+        if let bPed = basePed, let cPed = candPed, let delta = pedDelta {
+            if bPed.totalScenarios == 0 || cPed.totalScenarios == 0 {
+                pedGatePassed = false
                 failures.append(
-                    String(
-                        format: "Pedagogical fidelity gain %+.1f%% is below required minimum %+.1f%%.",
-                        delta * 100.0,
-                        minPedagogicalGain * 100.0
-                    )
+                    "Pedagogical summary contains zero evaluated scenarios (baseline=\(bPed.totalScenarios), candidate=\(cPed.totalScenarios))."
                 )
+            } else if bPed.totalScenarios != cPed.totalScenarios {
+                pedGatePassed = false
+                failures.append(
+                    "Pedagogical scenario count mismatch (baseline=\(bPed.totalScenarios), candidate=\(cPed.totalScenarios))."
+                )
+            } else {
+                pedGatePassed = (delta + eps) >= minPedagogicalGain
+                if !pedGatePassed {
+                    failures.append(
+                        String(
+                            format: "Pedagogical fidelity gain %+.1f%% is below required minimum %+.1f%%.",
+                            delta * 100.0,
+                            minPedagogicalGain * 100.0
+                        )
+                    )
+                }
             }
         } else {
             pedGatePassed = false
@@ -362,17 +402,29 @@ public struct EvalComparison: Sendable, Codable, Equatable {
         }
 
         let afGatePassed: Bool
-        if let baseAcc = baseAF?.accuracy, let candAcc = candAF?.accuracy {
-            let drop = baseAcc - candAcc
-            afGatePassed = drop <= (maxAntiForgettingDrop + eps)
-            if !afGatePassed {
+        if let bAF = baseAF, let cAF = candAF {
+            if bAF.totalProbes == 0 || cAF.totalProbes == 0 {
+                afGatePassed = false
                 failures.append(
-                    String(
-                        format: "Anti-forgetting regression -%.1f%% exceeds maximum allowed drop %.1f%%.",
-                        drop * 100.0,
-                        maxAntiForgettingDrop * 100.0
-                    )
+                    "Anti-forgetting summary contains zero evaluated probes (baseline=\(bAF.totalProbes), candidate=\(cAF.totalProbes))."
                 )
+            } else if bAF.totalProbes != cAF.totalProbes {
+                afGatePassed = false
+                failures.append(
+                    "Anti-forgetting probe count mismatch (baseline=\(bAF.totalProbes), candidate=\(cAF.totalProbes))."
+                )
+            } else {
+                let drop = bAF.accuracy - cAF.accuracy
+                afGatePassed = drop <= (maxAntiForgettingDrop + eps)
+                if !afGatePassed {
+                    failures.append(
+                        String(
+                            format: "Anti-forgetting regression -%.1f%% exceeds maximum allowed drop %.1f%%.",
+                            drop * 100.0,
+                            maxAntiForgettingDrop * 100.0
+                        )
+                    )
+                }
             }
         } else {
             afGatePassed = false
@@ -405,7 +457,8 @@ public struct EvalComparison: Sendable, Codable, Equatable {
             personalizationGatePassed = true
         }
 
-        let allPassed = pedGatePassed
+        let allPassed = comparabilityPassed
+            && pedGatePassed
             && afGatePassed
             && companionGatePassed
             && personalizationGatePassed
@@ -449,12 +502,15 @@ public struct EvalComparison: Sendable, Codable, Equatable {
             baselineAntiForgettingAccuracy: baseAF?.accuracy,
             candidateAntiForgettingAccuracy: candAF?.accuracy,
             antiForgettingDelta: afDelta,
+            baselinePersonalizationPassed: baseline.personalizationSummary?.passed,
+            candidatePersonalizationPassed: candidate.personalizationSummary?.passed,
             baselinePeakMemoryMiB: baseline.telemetrySummary.peakMemoryMiB,
             candidatePeakMemoryMiB: candidate.telemetrySummary.peakMemoryMiB,
             peakMemoryMiBDelta: peakDelta,
             baselineDecodeTokPerSec: baseline.telemetrySummary.averageDecodeTokPerSec,
             candidateDecodeTokPerSec: candidate.telemetrySummary.averageDecodeTokPerSec,
             decodeTokPerSecDelta: decodeDelta,
+            comparabilityGatePassed: comparabilityPassed,
             pedagogicalGainGatePassed: pedGatePassed,
             antiForgettingGatePassed: afGatePassed,
             companionBudgetGatePassed: companionGatePassed,
@@ -477,9 +533,10 @@ public struct EvalComparison: Sendable, Codable, Equatable {
             "| :--- | :---: | :---: | :---: | :---: |"
         ]
 
+        let minGainStr = String(format: "%.1f%%", minPedagogicalGain * 100.0)
         let pedGateLabel = pedagogicalGainGatePassed
-            ? "PASS (>= +\(Int((minPedagogicalGain * 100).rounded()))%)"
-            : "FAIL (< +\(Int((minPedagogicalGain * 100).rounded()))%)"
+            ? "PASS (>= +\(minGainStr))"
+            : "FAIL (< +\(minGainStr))"
         lines.append(
             "| **Pedagogical Fidelity** | \(fmtPct(baselinePedagogicalFidelity)) | \(fmtPct(candidatePedagogicalFidelity)) | \(fmtDeltaPct(pedagogicalFidelityDelta)) | \(pedGateLabel) |"
         )
@@ -510,9 +567,19 @@ public struct EvalComparison: Sendable, Codable, Equatable {
             lines.append("| CS Compiler Verification | \(fmtPct(baselineCSCodeVerificationRate)) | \(fmtPct(candidateCSCodeVerificationRate)) | \(fmtDeltaPct(codeDelta)) | Info |")
         }
 
+        if baselinePersonalizationPassed != nil || candidatePersonalizationPassed != nil {
+            let basePersLabel = baselinePersonalizationPassed.map { $0 ? "PASS" : "FAIL" } ?? "n/a"
+            let candPersLabel = candidatePersonalizationPassed.map { $0 ? "PASS" : "FAIL" } ?? "n/a"
+            let persGateLabel = personalizationGatePassed ? "PASS" : "FAIL"
+            lines.append(
+                "| **Personalization & Memory** | \(basePersLabel) | \(candPersLabel) | — | \(persGateLabel) |"
+            )
+        }
+
+        let maxDropStr = String(format: "%.1f%%", maxAntiForgettingDrop * 100.0)
         let afGateLabel = antiForgettingGatePassed
-            ? "PASS (drop <= \(Int((maxAntiForgettingDrop * 100).rounded()))%)"
-            : "FAIL (drop > \(Int((maxAntiForgettingDrop * 100).rounded()))%)"
+            ? "PASS (drop <= \(maxDropStr))"
+            : "FAIL (drop > \(maxDropStr))"
         lines.append(
             "| **Anti-Forgetting** | \(fmtPct(baselineAntiForgettingAccuracy)) | \(fmtPct(candidateAntiForgettingAccuracy)) | \(fmtDeltaPct(antiForgettingDelta)) | \(afGateLabel) |"
         )
@@ -573,6 +640,11 @@ public struct EvalRunConfiguration: Sendable {
     public let hardwareProfile: HardwareProfile
     public let maxTokensPerTurn: Int
     public let temperature: Float
+    /// Unloads the candidate model after Phase 1 generation (before Phase 2 blind judging)
+    /// so candidate and judge weights never coexist in unified RAM or skew candidate telemetry.
+    public let unloadCandidateBeforeJudging: Bool
+    /// Unloads the judge model once Phase 2 batch scoring finishes.
+    public let unloadJudgeAfterScoring: Bool
     public let progressHandler: (@Sendable (String) -> Void)?
 
     public init(
@@ -582,6 +654,8 @@ public struct EvalRunConfiguration: Sendable {
         hardwareProfile: HardwareProfile = .detect(),
         maxTokensPerTurn: Int = 768,
         temperature: Float = 0.2,
+        unloadCandidateBeforeJudging: Bool = true,
+        unloadJudgeAfterScoring: Bool = true,
         progressHandler: (@Sendable (String) -> Void)? = nil
     ) {
         self.suites = suites.isEmpty ? Set(EvalSuiteKind.allCases) : suites
@@ -590,11 +664,13 @@ public struct EvalRunConfiguration: Sendable {
         self.hardwareProfile = hardwareProfile
         self.maxTokensPerTurn = max(64, maxTokensPerTurn)
         self.temperature = temperature
+        self.unloadCandidateBeforeJudging = unloadCandidateBeforeJudging
+        self.unloadJudgeAfterScoring = unloadJudgeAfterScoring
         self.progressHandler = progressHandler
     }
 }
 
-/// Transparent decorator recording live `InferenceTelemetry` across every turn of an eval run.
+/// Transparent decorator recording live `InferenceTelemetry` across every candidate turn of an eval run.
 private actor EvalTelemetryInterceptorEngine: InferenceEngine {
     private let underlying: any InferenceEngine
     private var peakMemoryBytes: Int = 0
@@ -640,6 +716,10 @@ private actor EvalTelemetryInterceptorEngine: InferenceEngine {
         await underlying.handleMemoryPressure(level)
     }
 
+    func unload() async {
+        await underlying.unload()
+    }
+
     func summary() -> TelemetrySummary {
         let avgDecode = decodeSpeeds.isEmpty
             ? 0.0
@@ -681,25 +761,31 @@ public struct EvalRunner: Sendable {
         self.configuration = configuration
     }
 
-    /// Executes all configured suites and returns a complete ``EvalScorecard``.
+    /// Executes all configured suites in two memory-safe phases and returns a complete ``EvalScorecard``:
+    /// - Phase 1 runs all candidate-model suites (pedagogical generation, CS accuracy, personalization,
+    ///   and anti-forgetting), snapshots candidate Metal telemetry, and unloads the candidate model
+    ///   when `configuration.unloadCandidateBeforeJudging` is enabled.
+    /// - Phase 2 batch-judges all collected pedagogical turns with `judge` (maximizing judge prefix
+    ///   cache reuse without sharing unified RAM with candidate weights) and then unloads `judge`.
     public func run(now: Date = Date()) async throws -> EvalScorecard {
         let recorder = EvalTelemetryInterceptorEngine(underlying: engine)
         let orderedSuites = EvalSuiteKind.allCases.filter { configuration.suites.contains($0) }
 
+        var generatedPedagogicalTurns: [PedagogicalFidelitySuite.GeneratedTurn]? = nil
         var pedagogicalSummary: PedagogicalSummary? = nil
         var csAccuracySummary: CSAccuracySummary? = nil
         var personalizationSummary: PersonalizationSummary? = nil
         var antiForgettingSummary: AntiForgettingSummary? = nil
 
+        // Phase 1: Execute all candidate-engine generation suites while candidate is resident.
         for suite in orderedSuites {
             try Task.checkCancellation()
             switch suite {
             case .pedagogy:
                 let scenarios = Self.limited(PedagogicalFidelitySuite.scenarios, to: configuration.maxPerSuite)
-                pedagogicalSummary = try await PedagogicalFidelitySuite.evaluate(
+                generatedPedagogicalTurns = try await PedagogicalFidelitySuite.generateTurns(
                     scenarios: scenarios,
                     engine: recorder,
-                    judge: judge,
                     hardwareProfile: configuration.hardwareProfile,
                     codeVerifier: codeVerifier,
                     maxTokensPerTurn: configuration.maxTokensPerTurn,
@@ -740,7 +826,33 @@ public struct EvalRunner: Sendable {
             }
         }
 
+        // Snapshot true candidate-only Metal telemetry BEFORE judge weights are ever loaded.
         let telemetry = await recorder.summary()
+
+        // Unload candidate model before Phase 2 blind judging so large models (e.g., 35B-A3B & 27B)
+        // never occupy unified RAM simultaneously.
+        if configuration.unloadCandidateBeforeJudging {
+            await engine.unload()
+        }
+
+        // Phase 2: Batch-score all generated pedagogical turns with the blind judge.
+        if let turns = generatedPedagogicalTurns {
+            do {
+                pedagogicalSummary = try await PedagogicalFidelitySuite.scoreTurns(
+                    turns,
+                    judge: judge,
+                    progress: configuration.progressHandler
+                )
+                if configuration.unloadJudgeAfterScoring {
+                    await judge.unload()
+                }
+            } catch {
+                if configuration.unloadJudgeAfterScoring {
+                    await judge.unload()
+                }
+                throw error
+            }
+        }
 
         return EvalScorecard(
             schemaVersion: EvalScorecard.currentSchemaVersion,

@@ -44,6 +44,7 @@ private enum EvalCLIError: LocalizedError {
     case invalidUnitFloat(flag: String, value: String)
     case unknownFlag(String)
     case missingCompareArguments
+    case mutuallyExclusiveFlags(String)
     case missingRequiredAction
 
     var errorDescription: String? {
@@ -64,8 +65,10 @@ private enum EvalCLIError: LocalizedError {
             return "Unknown argument '\(flag)'. Run 'endymion-eval --help' for usage."
         case .missingCompareArguments:
             return "'--compare' requires two paths: '--compare <baseline.json> <candidate.json>'."
+        case .mutuallyExclusiveFlags(let detail):
+            return "Mutually exclusive flags: \(detail)"
         case .missingRequiredAction:
-            return "Specify '--mode mock', '--mode live --model <hf-id>', or '--compare <baseline.json> <candidate.json>'. Run 'endymion-eval --help' for usage."
+            return "Specify '--mode mock', '--model <hf-id>' (or '--mode live --model <hf-id>'), or '--compare <baseline.json> <candidate.json>'. Run 'endymion-eval --help' for usage."
         }
     }
 }
@@ -138,6 +141,7 @@ private enum EndymionEvalCLIRunner {
         var limit: Int? = nil
         var outPath: String? = nil
         var maxTokens = 768
+        var hasMaxTokens = false
         var compareBaseline: String? = nil
         var compareCandidate: String? = nil
         var minGain = 0.15
@@ -187,6 +191,7 @@ private enum EndymionEvalCLIRunner {
                     throw EvalCLIError.invalidPositiveInteger(flag: arg, value: arguments[index])
                 }
                 maxTokens = parsed
+                hasMaxTokens = true
 
             case "--out":
                 index += 1
@@ -227,6 +232,11 @@ private enum EndymionEvalCLIRunner {
         }
 
         if let baseline = compareBaseline, let candidate = compareCandidate {
+            if mode != nil || modelID != nil || judgeID != nil || suites != nil || limit != nil || outPath != nil || hasMaxTokens {
+                throw EvalCLIError.mutuallyExclusiveFlags(
+                    "'--compare' cannot be combined with '--mode', '--model', '--judge', '--suite', '--limit', '--max-tokens', or '--out'."
+                )
+            }
             return .compare(
                 CompareOptions(
                     baselinePath: baseline,
@@ -238,9 +248,23 @@ private enum EndymionEvalCLIRunner {
         }
 
         let resolvedSuites = suites ?? Set(EvalSuiteKind.allCases)
+        let effectiveMode: String?
+        if let explicitMode = mode {
+            effectiveMode = explicitMode
+        } else if modelID != nil {
+            // Infer live mode when `--model <hf-id>` is passed directly (e.g. `endymion-eval --model X --judge Y`).
+            effectiveMode = "live"
+        } else {
+            effectiveMode = nil
+        }
 
-        switch mode {
+        switch effectiveMode {
         case "mock":
+            if modelID != nil || judgeID != nil {
+                throw EvalCLIError.mutuallyExclusiveFlags(
+                    "'--mode mock' cannot be combined with '--model' or '--judge'."
+                )
+            }
             return .runMock(
                 MockRunOptions(
                     suites: resolvedSuites,
@@ -273,6 +297,7 @@ private enum EndymionEvalCLIRunner {
         var result = Set<EvalSuiteKind>()
         for part in raw.split(separator: ",") {
             let token = part.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !token.isEmpty else { continue }
             switch token {
             case "all":
                 result.formUnion(EvalSuiteKind.allCases)
@@ -287,6 +312,9 @@ private enum EndymionEvalCLIRunner {
             default:
                 throw EvalCLIError.invalidSuite(token)
             }
+        }
+        guard !result.isEmpty else {
+            throw EvalCLIError.invalidSuite(raw)
         }
         return result
     }
@@ -374,7 +402,9 @@ private enum EndymionEvalCLIRunner {
             judge = HeuristicPedagogicalJudge()
         }
 
-        fputs("[endymion-eval] Running LIVE evaluation: model=\(options.modelID), judge=\(judge.judgeModelID), tier=\(profile.tier.rawValue)\n", stderr)
+        let sharesEngineWithJudge = (options.judgeModelID == options.modelID)
+
+        fputs("[endymion-eval] Running LIVE evaluation: model=\(options.modelID), judge=\(judge.judgeModelID), tier=\(profile.tier.rawValue), two_phase_unload=\(!sharesEngineWithJudge)\n", stderr)
         fflush(stderr)
 
         let config = EvalRunConfiguration(
@@ -384,6 +414,8 @@ private enum EndymionEvalCLIRunner {
             hardwareProfile: profile,
             maxTokensPerTurn: options.maxTokens,
             temperature: 0.2,
+            unloadCandidateBeforeJudging: !sharesEngineWithJudge,
+            unloadJudgeAfterScoring: true,
             progressHandler: { line in
                 fputs("[endymion-eval] \(line)\n", stderr)
                 fflush(stderr)
@@ -397,7 +429,17 @@ private enum EndymionEvalCLIRunner {
             configuration: config
         )
 
-        let scorecard = try await runner.run()
+        let scorecard: EvalScorecard
+        do {
+            scorecard = try await runner.run()
+        } catch {
+            await engine.unload()
+            await judge.unload()
+            throw error
+        }
+        await engine.unload()
+        await judge.unload()
+
         print(scorecard.renderSummary())
 
         if let outPath = options.outPath {
@@ -439,7 +481,7 @@ private enum EndymionEvalCLIRunner {
 
         Usage:
           endymion-eval --mode mock [--suite <spec>] [--limit <n>] [--out <path.json>]
-          endymion-eval --mode live --model <hf-id> [--judge <hf-id>] [--suite <spec>] [--limit <n>] [--out <path.json>]
+          endymion-eval [--mode live] --model <hf-id> [--judge <hf-id>] [--suite <spec>] [--limit <n>] [--out <path.json>]
           endymion-eval --compare <baseline.json> <candidate.json> [--min-pedagogical-gain <float>] [--max-anti-forgetting-drop <float>]
           endymion-eval --help
 

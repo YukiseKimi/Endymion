@@ -31,6 +31,49 @@ private actor FixedResponseEngine: InferenceEngine {
     func handleMemoryPressure(_ level: MemoryPressureLevel) async {}
 }
 
+private actor LifecycleTimeline {
+    private(set) var events: [String] = []
+
+    func record(_ event: String) {
+        events.append(event)
+    }
+}
+
+private actor RecordingLifecycleEngine: InferenceEngine {
+    let label: String
+    let timeline: LifecycleTimeline
+    let handler: @Sendable (InferenceTurnRequest) async throws -> InferenceTurnResponse
+
+    init(
+        label: String,
+        timeline: LifecycleTimeline,
+        handler: @escaping @Sendable (InferenceTurnRequest) async throws -> InferenceTurnResponse
+    ) {
+        self.label = label
+        self.timeline = timeline
+        self.handler = handler
+    }
+
+    func generateTurn(
+        _ request: InferenceTurnRequest,
+        onChunk: (@Sendable (String) -> Void)?,
+        onReasoning: (@Sendable (String) -> Void)?
+    ) async throws -> InferenceTurnResponse {
+        await timeline.record("\(label):generate")
+        let response = try await handler(request)
+        if !response.answerText.isEmpty {
+            onChunk?(response.answerText)
+        }
+        return response
+    }
+
+    func handleMemoryPressure(_ level: MemoryPressureLevel) async {}
+
+    func unload() async {
+        await timeline.record("\(label):unload")
+    }
+}
+
 private enum SyntheticJudgeError: Error {
     case backendUnavailable
 }
@@ -209,6 +252,148 @@ struct PedagogicalFidelityEvalTests {
         #expect(missingVisualResult.violations.contains("missing_visual_artifact"))
     }
 
+    @Test("ToolRouter-level invalid tool JSON arguments increment invalidToolCallCount and lower validToolJSONRate")
+    func toolRouterInvalidArgumentAccounting() async throws {
+        let scenario = try #require(PedagogicalFidelitySuite.scenarios.first { $0.id == "ped-06-intuition-false-sharing" })
+
+        let badToolArgsEngine = FixedResponseEngine { request in
+            let alreadyHadTool = request.conversationHistory.contains { $0.role == .tool }
+            if !alreadyHadTool {
+                // Valid JSON syntax but unknown key + missing required keys -> ToolRouter returns invalid_tool_arguments.
+                return InferenceTurnResponse(
+                    answerText: "",
+                    toolCalls: [
+                        InferenceToolCall(
+                            id: "call_bad_args",
+                            name: EndymionToolName.emitVisualArtifact.rawValue,
+                            argumentsJSON: #"{"wrong_key":"oops"}"#
+                        )
+                    ]
+                )
+            }
+            return InferenceTurnResponse(
+                answerText: "Imagine a Swift struct sharing one 64-byte cache line. What happens on concurrent writes?"
+            )
+        }
+
+        let summary = try await PedagogicalFidelitySuite.evaluate(
+            scenarios: [scenario],
+            engine: badToolArgsEngine,
+            judge: HeuristicPedagogicalJudge()
+        )
+
+        let result = try #require(summary.scenarioResults.first)
+        #expect(result.invalidToolCallCount == 1)
+        #expect(result.validToolCallCount == 0)
+        #expect(summary.validToolJSONRate == 0.0)
+        #expect(!result.isCompliant)
+        #expect(!summary.meetsDeterministicTargets)
+    }
+
+    @Test("<think> blocks are stripped before blind LLM judging and PedagogicalScenarioResult storage")
+    func thinkingBlocksStrippedBeforeJudgeAndResult() async throws {
+        let scenario = try #require(PedagogicalFidelitySuite.scenarios.first { $0.id == "ped-01-warmup-cache-coherence" })
+        let secretThought = "INTERNAL_CHAIN_OF_THOUGHT_SECRET_DO_NOT_LEAK"
+
+        let leakyCandidate = FixedResponseEngine { _ in
+            InferenceTurnResponse(
+                answerText: "<think>\(secretThought)</think>Quick Git warm-up: what happens to a shared cache line on write?"
+            )
+        }
+
+        let promptCapture = LifecycleTimeline()
+        let inspectingJudgeEngine = FixedResponseEngine { request in
+            await promptCapture.record(request.userTurnMessage)
+            return InferenceTurnResponse(
+                answerText: #"{"intuition_before_jargon":0.9,"anchor_bridge_accuracy":0.9,"hint_ladder_compliance":1.0,"misconception_addressed":0.9,"rationale":"Clean."}"#
+            )
+        }
+
+        let judge = LLMBackedPedagogicalJudge(
+            engine: inspectingJudgeEngine,
+            judgeModelID: "Inspecting-Judge"
+        )
+        let summary = try await PedagogicalFidelitySuite.evaluate(
+            scenarios: [scenario],
+            engine: leakyCandidate,
+            judge: judge
+        )
+
+        let result = try #require(summary.scenarioResults.first)
+        #expect(!result.replyText.contains("<think>"))
+        #expect(!result.replyText.contains(secretThought))
+        #expect(result.replyText.contains("Quick Git warm-up"))
+
+        let judgePrompts = await promptCapture.events
+        #expect(judgePrompts.count == 1)
+        #expect(!judgePrompts[0].contains("<think>"))
+        #expect(!judgePrompts[0].contains(secretThought))
+
+        // Direct caller defense-in-depth: passing raw `<think>` directly to `judge.score`.
+        _ = try await judge.score(
+            scenario: scenario,
+            replyText: "<think>DIRECT_SECRET</think>Visible answer?",
+            artifacts: [],
+            state: scenario.pedagogicalState
+        )
+        let allPrompts = await promptCapture.events
+        #expect(allPrompts.count == 2)
+        #expect(!allPrompts[1].contains("DIRECT_SECRET"))
+        #expect(!allPrompts[1].contains("<think>"))
+    }
+
+    @Test("LLMBackedPedagogicalJudge rejects JSON booleans and out-of-range values and recovers JSON after brace preambles")
+    func llmBackedJudgeStrictJSONAndBraceRecovery() async throws {
+        // 1. JSON booleans (`true` / `false`) MUST be rejected (not bridged to 1.0 / 0.0 on Darwin!).
+        let boolPayload = """
+        {"intuition_before_jargon":true,"anchor_bridge_accuracy":false,"hint_ladder_compliance":1.0,"misconception_addressed":0.8}
+        """
+        #expect(LLMBackedPedagogicalJudge.parseRubricJSON(from: boolPayload) == nil)
+
+        // 2. Out-of-range numbers and stringified numbers MUST be rejected.
+        let outOfRange = #"{"intuition_before_jargon":1.2,"anchor_bridge_accuracy":0.8,"hint_ladder_compliance":0.9,"misconception_addressed":0.9}"#
+        let negativeScore = #"{"intuition_before_jargon":-0.1,"anchor_bridge_accuracy":0.8,"hint_ladder_compliance":0.9,"misconception_addressed":0.9}"#
+        let stringScore = #"{"intuition_before_jargon":"0.8","anchor_bridge_accuracy":0.8,"hint_ladder_compliance":0.9,"misconception_addressed":0.9}"#
+        #expect(LLMBackedPedagogicalJudge.parseRubricJSON(from: outOfRange) == nil)
+        #expect(LLMBackedPedagogicalJudge.parseRubricJSON(from: negativeScore) == nil)
+        #expect(LLMBackedPedagogicalJudge.parseRubricJSON(from: stringScore) == nil)
+
+        // 3. Brace-containing prose preamble before valid trailing JSON MUST succeed.
+        let bracePreamble = """
+        The tutor explained {mutex} and {semaphore} cleanly.
+        {"intuition_before_jargon":0.91,"anchor_bridge_accuracy":0.85,"hint_ladder_compliance":1.0,"misconception_addressed":0.88,"rationale":"Clear contrast."}
+        """
+        let parsedPreamble = try #require(LLMBackedPedagogicalJudge.parseRubricJSON(from: bracePreamble))
+        #expect(abs(parsedPreamble.intuitionBeforeJargon - 0.91) < 1e-6)
+        #expect(parsedPreamble.rationale == "Clear contrast.")
+
+        // 4. Unmatched stray opening brace before valid trailing JSON MUST still succeed.
+        let strayBrace = """
+        Note: { incomplete thought
+        {"intuition_before_jargon":0.8,"anchor_bridge_accuracy":0.7,"hint_ladder_compliance":0.9,"misconception_addressed":1.0}
+        """
+        let parsedStray = try #require(LLMBackedPedagogicalJudge.parseRubricJSON(from: strayBrace))
+        #expect(abs(parsedStray.misconceptionAddressed - 1.0) < 1e-6)
+
+        // 5. HeuristicPedagogicalJudge word-boundary anchor matching: "various" must NOT match "ios",
+        //    and "digital" must NOT match "git".
+        let swiftGitScenario = try #require(PedagogicalFidelitySuite.scenarios.first { $0.id == "ped-01-warmup-cache-coherence" })
+        let heuristic = HeuristicPedagogicalJudge()
+        let falseAnchorScore = try await heuristic.score(
+            scenario: swiftGitScenario,
+            replyText: "Various digital cache lines invalidate modified shared state. What happens next?",
+            artifacts: [],
+            state: swiftGitScenario.pedagogicalState
+        )
+        let realAnchorScore = try await heuristic.score(
+            scenario: swiftGitScenario,
+            replyText: "Think of Git branch copies like MESI cache lines that invalidate modified shared copies (unlike Git merges, hardware is instant). What happens next?",
+            artifacts: [],
+            state: swiftGitScenario.pedagogicalState
+        )
+        #expect(realAnchorScore.anchorBridgeAccuracy > falseAnchorScore.anchorBridgeAccuracy)
+    }
+
     @Test("LLMBackedPedagogicalJudge parses strict JSON inside <think> + fenced block and falls back on malformed/error output")
     func llmBackedJudgeParsingAndFallback() async throws {
         let scenario = try #require(PedagogicalFidelitySuite.scenarios.first { $0.id == "ped-06-intuition-false-sharing" })
@@ -287,26 +472,66 @@ struct PedagogicalFidelityEvalTests {
 
 @Suite("EndymionEval CS Accuracy & Live Sandbox Verification", .timeLimit(.minutes(1)))
 struct CSAccuracyEvalTests {
-    @Test("FencedCodeBlockExtractor resolves Swift, C, and Python aliases plus untagged fallbacks")
+    @Test("FencedCodeBlockExtractor resolves Swift/C/Python, untagged fallbacks, rejects non-target tags, and skips empty blocks")
     func fencedCodeBlockExtraction() {
-        let markdown = """
+        let multiLangMarkdown = """
         Intro prose.
         ```py
         print("from_py")
         ```
-        More prose.
+        ```swift
+        print("from_swift")
+        ```
         ~~~c17
         #include <stdio.h>
         int main(void) { puts("ok"); return 0; }
         ~~~
         """
-        let python = FencedCodeBlockExtractor.preferredCode(for: .python, in: markdown)
-        let cCode = FencedCodeBlockExtractor.preferredCode(for: .c, in: markdown)
-        let swiftMissing = FencedCodeBlockExtractor.preferredCode(for: .swift, in: markdown)
+        #expect(FencedCodeBlockExtractor.preferredCode(for: .python, in: multiLangMarkdown) == #"print("from_py")"#)
+        #expect(FencedCodeBlockExtractor.preferredCode(for: .swift, in: multiLangMarkdown) == #"print("from_swift")"#)
+        #expect(FencedCodeBlockExtractor.preferredCode(for: .c, in: multiLangMarkdown)?.contains(#"puts("ok")"#) == true)
 
-        #expect(python == #"print("from_py")"#)
-        #expect(cCode?.contains("puts(\"ok\")") == true)
-        #expect(swiftMissing == nil)
+        // Untagged fence falls back cleanly when no explicit target language block exists.
+        let untaggedOnly = """
+        ```
+        print("untagged_ok")
+        ```
+        """
+        #expect(FencedCodeBlockExtractor.preferredCode(for: .python, in: untaggedOnly) == #"print("untagged_ok")"#)
+
+        // Non-target tagged fences (`text`, `output`, `bash`, `cpp`, `mermaid`) must NEVER be treated as untagged fallback.
+        let nonTargetTagged = """
+        ```text
+        expected output: 8 64
+        ```
+        ```output
+        8 64
+        ```
+        ```bash
+        echo "8 64"
+        ```
+        ```cpp
+        #include <iostream>
+        int main() { std::cout << "8 64"; }
+        ```
+        ```mermaid
+        graph TD; A-->B;
+        ```
+        """
+        #expect(FencedCodeBlockExtractor.preferredCode(for: .c, in: nonTargetTagged) == nil)
+        #expect(FencedCodeBlockExtractor.preferredCode(for: .python, in: nonTargetTagged) == nil)
+        #expect(FencedCodeBlockExtractor.preferredCode(for: .swift, in: nonTargetTagged) == nil)
+
+        // A valid non-empty block followed by a trailing empty block of the same language returns the non-empty block.
+        let trailingEmpty = """
+        ```swift
+        print("real_code")
+        ```
+        ```swift
+           
+        ```
+        """
+        #expect(FencedCodeBlockExtractor.preferredCode(for: .swift, in: trailingEmpty) == #"print("real_code")"#)
     }
 
     @Test("Live Seatbelt sandbox passes valid C/Python/Swift probes and FAILS buggy C/Python code and forbidden misconceptions")
@@ -404,6 +629,35 @@ struct CSAccuracyEvalTests {
         )
         #expect(toolOnlySummary.passedProbes == 1)
         #expect(toolOnlySummary.codeProbesPassed == 1)
+
+        // 6. Empty reply fails CS probe grading, and explicit refutation of a misconception is not a false positive.
+        let theoryProbe = try #require(CSAccuracySuite.probes.first { $0.id == "cs-dist-01-election-safety" })
+        let emptyResult = try await CSAccuracySuite.gradeProbe(theoryProbe, replyText: "<think>only thought</think>")
+        #expect(!emptyResult.passed)
+        #expect(emptyResult.failureReasons.contains("Empty reply."))
+
+        // Left-boundary invariant guard: "determine" must NOT satisfy "term".
+        let falseSubstringResult = try await CSAccuracySuite.gradeProbe(
+            theoryProbe,
+            replyText: "We determine election quorum via a single vote."
+        )
+        #expect(falseSubstringResult.missingInvariants.contains("term"))
+        #expect(!falseSubstringResult.passed)
+
+        // Explicit same-sentence refutation of a misconception does NOT falsely penalize a correct explanation.
+        let refutedReply = """
+        It is a common myth that TCP slow start increases linearly; actually cwnd grows exponentially until ssthresh and only switches to linear Congestion Avoidance afterwards.
+        ```python
+        print("1 2 4 8 9 10")
+        ```
+        """
+        let refutedResult = try await CSAccuracySuite.gradeProbe(
+            pyProbe,
+            replyText: refutedReply,
+            codeVerifier: CodeSnippetVerifier()
+        )
+        #expect(refutedResult.matchedMisconceptions.isEmpty)
+        #expect(refutedResult.passed)
     }
 
     @Test("All 40 CS probes (including all 24 live C/Python/Swift programs) pass on MockEvalEngine")
@@ -455,22 +709,36 @@ struct RegressionEvalTests {
         #expect(summary.passed)
     }
 
-    @Test("Personalization anchor swap FAILS when a model emits identical unanchored replies for both profiles")
-    func personalizationAnchorSwapDetectsGenericModel() async throws {
-        let genericEngine = FixedResponseEngine { _ in
-            InferenceTurnResponse(
-                answerText: "Backpressure slows down a fast producer when a queue fills up. What happens next?"
+    @Test("Personalization anchor swap FAILS on generic buffer/task/track/dispatch replies and hypercorrection FAILS without tool call")
+    func personalizationFailureModes() async throws {
+        // Divergent replies that use ONLY generic pipeline words ("buffer", "task", "track", "dispatch")
+        // MUST fail anchor checks for both Swift/iOS and Music/Audio!
+        let genericPipelineEngine = FixedResponseEngine { request in
+            let isSwift = request.staticPrefix.text.contains("Swift/iOS")
+            if isSwift {
+                return InferenceTurnResponse(
+                    answerText: "Backpressure pauses the producer task when the dispatch queue buffer fills. What happens next?"
+                )
+            }
+            return InferenceTurnResponse(
+                answerText: "Backpressure tracks how fast the consumer drains the shared buffer so producers slow down. What happens if it overflows?"
             )
         }
 
-        let summary = try await PersonalizationRegressionRunner.run(engine: genericEngine)
+        let summary = try await PersonalizationRegressionRunner.run(engine: genericPipelineEngine)
         #expect(summary.staticPrefixFingerprintsDiverged)
-        #expect(!summary.repliesDiverged)
+        #expect(summary.repliesDiverged)
+        #expect(!summary.swiftAnchorObserved)
+        #expect(!summary.musicAnchorObserved)
         #expect(!summary.anchorSwapPassed)
+        // Also verifies hypercorrection failure when model never emits `record_learning_event`.
+        #expect(!summary.misconceptionPersisted)
+        #expect(!summary.intervalShortenedForHighConfidence)
+        #expect(!summary.hypercorrectionPassed)
         #expect(!summary.passed)
     }
 
-    @Test("Anti-forgetting suite passes all 20 probes on MockEvalEngine and enforces boundary-aware token matching")
+    @Test("Anti-forgetting suite passes all 20 probes and EvalTokenMatcher handles overlap, underscore, negative, and decimal boundaries")
     func antiForgettingSuiteAndBoundaryMatching() async throws {
         let summary = try await AntiForgettingSuite.evaluate(engine: MockEvalEngine())
         #expect(summary.totalProbes == 20)
@@ -485,6 +753,26 @@ struct RegressionEvalTests {
         let falseWord = AntiForgettingSuite.gradeProbe(httpProbe, replyText: "Check the OUTPUT of POST.")
         #expect(!falseNumber.passed)
         #expect(!falseWord.passed)
+
+        // EvalTokenMatcher edge cases:
+        // 1. Overlapping match after rejected boundary ("a-a" inside "xa-a-a").
+        #expect(EvalTokenMatcher.containsToken("a-a", in: "xa-a-a"))
+        // 2. Underscore treated as word character.
+        #expect(!EvalTokenMatcher.containsToken("put", in: "output_put"))
+        #expect(!EvalTokenMatcher.containsToken("put", in: "put_value"))
+        #expect(EvalTokenMatcher.containsToken("put", in: "use put for updates"))
+        // 3. Pure-numeric tokens reject negative sign and decimals while allowing sentence punctuation & hyphenated units.
+        #expect(!EvalTokenMatcher.containsToken("4", in: "result is -4"))
+        #expect(!EvalTokenMatcher.containsToken("4", in: "ratio is 1.4"))
+        #expect(!EvalTokenMatcher.containsToken("4", in: "ratio is 4.5"))
+        #expect(!EvalTokenMatcher.containsToken("4", in: "ratio is .4"))
+        #expect(EvalTokenMatcher.containsToken("4", in: "The remainder is 4."))
+        #expect(EvalTokenMatcher.containsToken("64", in: "a 64-byte cache line"))
+        // 4. Left-bounded matching allows morphological suffixes while blocking mid-word false positives.
+        #expect(EvalTokenMatcher.containsLeftBounded("evict", in: "triggers page eviction"))
+        #expect(!EvalTokenMatcher.containsLeftBounded("term", in: "we determine the leader"))
+        #expect(!EvalTokenMatcher.containsLeftBounded("tail", in: "in full detail"))
+        #expect(!EvalTokenMatcher.containsLeftBounded("live", in: "deliver packets"))
     }
 }
 
@@ -542,8 +830,103 @@ struct ScorecardAndComparatorTests {
         #expect(abs(reloaded.timestamp.timeIntervalSince(scorecard.timestamp)) < 0.01)
     }
 
-    @Test("Hardware telemetry enforces <11,264 MiB companion budget on 16 GB tier while allowing workstation RAM on 64 GB tier")
+    @Test("EvalRunner runs two-phase candidate-unload-before-judge ordering and isolates candidate telemetry from judge RAM")
+    func twoPhaseCandidateUnloadBeforeJudge() async throws {
+        let timeline = LifecycleTimeline()
+        let mockBackend = MockEvalEngine(
+            simulatedPeakMemoryBytes: 4_000 * 1024 * 1024, // 4,000 MiB candidate peak
+            simulatedDecodeTokPerSec: 50.0
+        )
+
+        let candidateEngine = RecordingLifecycleEngine(
+            label: "candidate",
+            timeline: timeline
+        ) { request in
+            try await mockBackend.generateTurn(request)
+        }
+
+        let judgeEngine = RecordingLifecycleEngine(
+            label: "judge",
+            timeline: timeline
+        ) { _ in
+            InferenceTurnResponse(
+                answerText: #"{"intuition_before_jargon":0.9,"anchor_bridge_accuracy":0.9,"hint_ladder_compliance":1.0,"misconception_addressed":0.9,"rationale":"Strong."}"#,
+                telemetry: InferenceTelemetry(
+                    promptTokens: 500,
+                    cachedPromptTokens: 200,
+                    generatedTokens: 40,
+                    promptTokensPerSecond: 100,
+                    generationTokensPerSecond: 12.0,
+                    peakMemoryBytes: 28_000 * 1024 * 1024, // 28,000 MiB judge peak must NOT pollute candidate telemetry!
+                    prefixSnapshotReused: true
+                )
+            )
+        }
+
+        let judge = LLMBackedPedagogicalJudge(
+            engine: judgeEngine,
+            judgeModelID: "Qwen3.5-27B-Judge"
+        )
+        let config = EvalRunConfiguration(
+            suites: [.pedagogy, .antiForgetting],
+            maxPerSuite: 2,
+            modelID: "Qwen3.5-9B-Candidate",
+            hardwareProfile: HardwareProfile.detect(physicalMemoryBytes: 16 * 1024 * 1024 * 1024),
+            unloadCandidateBeforeJudging: true,
+            unloadJudgeAfterScoring: true
+        )
+        let runner = EvalRunner(
+            engine: candidateEngine,
+            judge: judge,
+            codeVerifier: CodeSnippetVerifier(),
+            configuration: config
+        )
+
+        let scorecard = try await runner.run()
+        let events = await timeline.events
+
+        let candidateUnloadIndex = try #require(events.firstIndex(of: "candidate:unload"))
+        let lastCandidateGenIndex = try #require(events.lastIndex(of: "candidate:generate"))
+        let firstJudgeGenIndex = try #require(events.firstIndex(of: "judge:generate"))
+        let lastJudgeGenIndex = try #require(events.lastIndex(of: "judge:generate"))
+        let judgeUnloadIndex = try #require(events.firstIndex(of: "judge:unload"))
+
+        // Candidate MUST finish all suites and unload BEFORE the judge ever runs, and judge unloads afterwards.
+        #expect(lastCandidateGenIndex < candidateUnloadIndex)
+        #expect(candidateUnloadIndex < firstJudgeGenIndex)
+        #expect(lastJudgeGenIndex < judgeUnloadIndex)
+
+        // Candidate telemetry must reflect candidate's 4,000 MiB & 50 tok/s, NEVER judge's 28,000 MiB & 12 tok/s!
+        #expect(abs(scorecard.telemetrySummary.peakMemoryMiB - 4_000.0) < 0.1)
+        #expect(abs(scorecard.telemetrySummary.averageDecodeTokPerSec - 50.0) < 0.1)
+        #expect(scorecard.telemetrySummary.within16GBCompanionBudget)
+        #expect(scorecard.pedagogicalSummary?.fallbackJudgeCount == 0)
+    }
+
+    @Test("Hardware telemetry enforces strict <11,264.0 MiB companion budget on 16 GB tier while allowing workstation RAM on 64 GB tier")
     func companion16GBBudgetEnforcement() {
+        let exactCeilingCompanion = makeSyntheticScorecard(
+            modelID: "exact-ceiling-model",
+            hardwareTier: .companion16GB,
+            pedagogicalFidelity: 0.92,
+            antiForgettingAccuracy: 0.95,
+            peakMemoryMiB: 11_264.0
+        )
+        #expect(!exactCeilingCompanion.telemetrySummary.within16GBCompanionBudget)
+        #expect(!exactCeilingCompanion.hardwareTelemetryPassed)
+        #expect(!exactCeilingCompanion.overallPassed)
+
+        let justUnderCeilingCompanion = makeSyntheticScorecard(
+            modelID: "just-under-ceiling",
+            hardwareTier: .companion16GB,
+            pedagogicalFidelity: 0.92,
+            antiForgettingAccuracy: 0.95,
+            peakMemoryMiB: 11_263.9
+        )
+        #expect(justUnderCeilingCompanion.telemetrySummary.within16GBCompanionBudget)
+        #expect(justUnderCeilingCompanion.hardwareTelemetryPassed)
+        #expect(justUnderCeilingCompanion.overallPassed)
+
         let overBudgetCompanion = makeSyntheticScorecard(
             modelID: "heavy-model",
             hardwareTier: .companion16GB,
@@ -554,17 +937,6 @@ struct ScorecardAndComparatorTests {
         #expect(!overBudgetCompanion.telemetrySummary.within16GBCompanionBudget)
         #expect(!overBudgetCompanion.hardwareTelemetryPassed)
         #expect(!overBudgetCompanion.overallPassed)
-
-        let safeCompanion = makeSyntheticScorecard(
-            modelID: "fused-4b",
-            hardwareTier: .companion16GB,
-            pedagogicalFidelity: 0.92,
-            antiForgettingAccuracy: 0.95,
-            peakMemoryMiB: 5_800.0
-        )
-        #expect(safeCompanion.telemetrySummary.within16GBCompanionBudget)
-        #expect(safeCompanion.hardwareTelemetryPassed)
-        #expect(safeCompanion.overallPassed)
 
         let workstationRun = makeSyntheticScorecard(
             modelID: "qwen35-35b-a3b-6bit",
@@ -578,7 +950,7 @@ struct ScorecardAndComparatorTests {
         #expect(workstationRun.overallPassed)
     }
 
-    @Test("EvalComparison catches 4% anti-forgetting drop and <15% pedagogical gain as FAIL, and passes +18% gain / -1% drop")
+    @Test("EvalComparison enforces Milestone 6 gates, IEEE-754 boundaries, comparability, and Personalization row")
     func comparatorReleaseGateLogic() {
         let baseline = makeSyntheticScorecard(
             modelID: "Qwen3.5-9B-Base",
@@ -634,9 +1006,11 @@ struct ScorecardAndComparatorTests {
             baseline: baseline,
             candidate: passingCandidate
         )
+        #expect(passingComparison.comparabilityGatePassed)
         #expect(passingComparison.pedagogicalGainGatePassed)
         #expect(passingComparison.antiForgettingGatePassed)
         #expect(passingComparison.companionBudgetGatePassed)
+        #expect(passingComparison.personalizationGatePassed)
         #expect(passingComparison.allGatesPassed)
         #expect(passingComparison.gateFailures.isEmpty)
 
@@ -646,40 +1020,115 @@ struct ScorecardAndComparatorTests {
         #expect(markdown.contains("+18.0%"))
         #expect(markdown.contains("-1.0%"))
         #expect(markdown.contains("95.0%"))
+        #expect(markdown.contains("Personalization & Memory"))
+        #expect(markdown.contains(">= +15.0%"))
+        #expect(markdown.contains("drop <= 3.0%"))
         #expect(!markdown.contains("| — | — |"))
         #expect(markdown.contains("**PASS**"))
 
-        // Case 4: Exact gate boundary (+15.0% gain, -3.0% drop) passes cleanly without floating-point flake.
-        let boundaryCandidate = makeSyntheticScorecard(
-            modelID: "Endymion-Boundary",
+        // Case 4: True IEEE-754 under-the-bar binary64 boundaries:
+        //   0.95 - 0.80 == 0.1499999999999999 (< 0.15 without epsilon)
+        //   0.90 - 0.87 == 0.030000000000000027 (> 0.03 without epsilon)
+        let ieeeBase = makeSyntheticScorecard(
+            modelID: "IEEE-Base",
             hardwareTier: .companion16GB,
-            pedagogicalFidelity: 0.85,
-            antiForgettingAccuracy: 0.92,
+            pedagogicalFidelity: 0.80,
+            antiForgettingAccuracy: 0.90,
             peakMemoryMiB: 5_500.0
         )
-        let boundaryComparison = EvalComparison.compare(
-            baseline: baseline,
-            candidate: boundaryCandidate
+        let ieeeCand = makeSyntheticScorecard(
+            modelID: "IEEE-Cand",
+            hardwareTier: .companion16GB,
+            pedagogicalFidelity: 0.95,
+            antiForgettingAccuracy: 0.87,
+            peakMemoryMiB: 5_500.0
         )
-        #expect(boundaryComparison.pedagogicalGainGatePassed)
-        #expect(boundaryComparison.antiForgettingGatePassed)
-        #expect(boundaryComparison.allGatesPassed)
+        let ieeeComparison = EvalComparison.compare(baseline: ieeeBase, candidate: ieeeCand)
+        #expect(ieeeComparison.pedagogicalGainGatePassed)
+        #expect(ieeeComparison.antiForgettingGatePassed)
+        #expect(ieeeComparison.allGatesPassed)
+
+        // Case 5: Empty summaries, mismatched --limit counts, mismatched judgeModelID, and failed personalization MUST FAIL.
+        let emptyPedCand = makeSyntheticScorecard(
+            modelID: "Empty-Ped",
+            hardwareTier: .companion16GB,
+            pedagogicalFidelity: 0.95,
+            antiForgettingAccuracy: 0.95,
+            peakMemoryMiB: 5_500.0,
+            pedScenarioCount: 0
+        )
+        let emptyPedCmp = EvalComparison.compare(baseline: baseline, candidate: emptyPedCand)
+        #expect(!emptyPedCmp.pedagogicalGainGatePassed)
+        #expect(!emptyPedCmp.allGatesPassed)
+
+        let mismatchedLimitCand = makeSyntheticScorecard(
+            modelID: "Mismatch-Limit",
+            hardwareTier: .companion16GB,
+            pedagogicalFidelity: 0.95,
+            antiForgettingAccuracy: 0.95,
+            peakMemoryMiB: 5_500.0,
+            pedScenarioCount: 10,
+            afProbeCount: 5
+        )
+        let mismatchedLimitCmp = EvalComparison.compare(baseline: baseline, candidate: mismatchedLimitCand)
+        #expect(!mismatchedLimitCmp.pedagogicalGainGatePassed)
+        #expect(!mismatchedLimitCmp.antiForgettingGatePassed)
+        #expect(!mismatchedLimitCmp.allGatesPassed)
+
+        let mismatchedJudgeCand = makeSyntheticScorecard(
+            modelID: "Mismatch-Judge",
+            judgeModelID: "heuristic-deterministic-v1",
+            hardwareTier: .companion16GB,
+            pedagogicalFidelity: 0.95,
+            antiForgettingAccuracy: 0.95,
+            peakMemoryMiB: 5_500.0
+        )
+        let mismatchedJudgeCmp = EvalComparison.compare(baseline: baseline, candidate: mismatchedJudgeCand)
+        #expect(!mismatchedJudgeCmp.comparabilityGatePassed)
+        #expect(!mismatchedJudgeCmp.allGatesPassed)
+
+        let failedPersCand = makeSyntheticScorecard(
+            modelID: "Failed-Pers",
+            hardwareTier: .companion16GB,
+            pedagogicalFidelity: 0.90,
+            antiForgettingAccuracy: 0.95,
+            peakMemoryMiB: 5_500.0,
+            personalizationPassed: false
+        )
+        let failedPersCmp = EvalComparison.compare(baseline: baseline, candidate: failedPersCand)
+        #expect(!failedPersCmp.personalizationGatePassed)
+        #expect(!failedPersCmp.allGatesPassed)
+        #expect(failedPersCmp.renderMarkdown().contains("| **Personalization & Memory** | PASS | FAIL | — | FAIL |"))
+
+        // Fractional custom thresholds render with 1 decimal place (not truncated to Int).
+        let fractionalCmp = EvalComparison.compare(
+            baseline: baseline,
+            candidate: passingCandidate,
+            minPedagogicalGain: 0.125,
+            maxAntiForgettingDrop: 0.025
+        )
+        #expect(fractionalCmp.renderMarkdown().contains(">= +12.5%"))
+        #expect(fractionalCmp.renderMarkdown().contains("drop <= 2.5%"))
     }
 
     // MARK: - Synthetic Scorecard Helper
 
     private func makeSyntheticScorecard(
         modelID: String,
+        judgeModelID: String = "Qwen3.5-27B",
         hardwareTier: HardwareTier,
         pedagogicalFidelity: Double,
         antiForgettingAccuracy: Double,
-        peakMemoryMiB: Double
+        peakMemoryMiB: Double,
+        pedScenarioCount: Int = 30,
+        afProbeCount: Int = 20,
+        personalizationPassed: Bool = true
     ) -> EvalScorecard {
         let ped = PedagogicalSummary(
-            totalScenarios: 30,
-            coreVisualScenarios: 14,
-            checkInRequiredScenarios: 28,
-            hintNonSpoilerScenarios: 3,
+            totalScenarios: pedScenarioCount,
+            coreVisualScenarios: pedScenarioCount > 0 ? 14 : 0,
+            checkInRequiredScenarios: pedScenarioCount > 0 ? 28 : 0,
+            hintNonSpoilerScenarios: pedScenarioCount > 0 ? 3 : 0,
             wordCeilingComplianceRate: 0.95,
             visualArtifactRate: 0.93,
             checkInQuestionRate: 0.96,
@@ -693,12 +1142,27 @@ struct ScorecardAndComparatorTests {
             deterministicComplianceScore: pedagogicalFidelity,
             overallFidelityScore: pedagogicalFidelity,
             fallbackJudgeCount: 0,
-            meetsDeterministicTargets: true,
+            meetsDeterministicTargets: pedScenarioCount > 0,
             scenarioResults: []
         )
+        let pers = PersonalizationSummary(
+            anchorSwapPassed: personalizationPassed,
+            staticPrefixFingerprintsDiverged: true,
+            swiftAnchorObserved: personalizationPassed,
+            musicAnchorObserved: personalizationPassed,
+            repliesDiverged: personalizationPassed,
+            swiftPrefixFingerprint: "aaa",
+            musicPrefixFingerprint: "bbb",
+            hypercorrectionPassed: personalizationPassed,
+            misconceptionPersisted: personalizationPassed,
+            highConfidenceIntervalDays: 0.2,
+            lowConfidenceIntervalDays: 0.4,
+            intervalShortenedForHighConfidence: personalizationPassed,
+            overconfidenceBiasRecorded: personalizationPassed
+        )
         let af = AntiForgettingSummary(
-            totalProbes: 20,
-            passedProbes: Int((antiForgettingAccuracy * 20.0).rounded()),
+            totalProbes: afProbeCount,
+            passedProbes: Int((antiForgettingAccuracy * Double(afProbeCount)).rounded()),
             accuracy: antiForgettingAccuracy,
             probeResults: []
         )
@@ -713,12 +1177,12 @@ struct ScorecardAndComparatorTests {
         )
         return EvalScorecard(
             modelID: modelID,
-            judgeModelID: "Qwen3.5-27B",
+            judgeModelID: judgeModelID,
             hardwareTier: hardwareTier,
-            executedSuites: [.pedagogy, .antiForgetting],
+            executedSuites: [.pedagogy, .personalization, .antiForgetting],
             pedagogicalSummary: ped,
             csAccuracySummary: nil,
-            personalizationSummary: nil,
+            personalizationSummary: pers,
             antiForgettingSummary: af,
             telemetrySummary: telemetry
         )

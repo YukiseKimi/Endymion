@@ -105,8 +105,31 @@ public actor Qwen35Engine: InferenceEngine {
     private var pressureEpoch: UInt64 = 0
 
     // FIFO serialization gate preventing overlapping GPU decodes on the same ModelContext.
+    private enum GenerationWaiterContinuation {
+        case throwing(CheckedContinuation<Void, Error>)
+        case nonThrowing(CheckedContinuation<Void, Never>)
+
+        func resume() {
+            switch self {
+            case .throwing(let continuation):
+                continuation.resume()
+            case .nonThrowing(let continuation):
+                continuation.resume()
+            }
+        }
+
+        func cancel() {
+            switch self {
+            case .throwing(let continuation):
+                continuation.resume(throwing: CancellationError())
+            case .nonThrowing(let continuation):
+                continuation.resume()
+            }
+        }
+    }
+
     private var isGenerating: Bool = false
-    private var generationWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+    private var generationWaiters: [(id: UUID, continuation: GenerationWaiterContinuation)] = []
     private var pendingGenerationWaiters: Set<UUID> = []
     private var cancelledGenerationWaiters: Set<UUID> = []
 
@@ -177,6 +200,26 @@ public actor Qwen35Engine: InferenceEngine {
     public func clearInMemoryPrefixCache() {
         pressureEpoch &+= 1
         inMemoryPrefix = nil
+    }
+
+    /// Waits for any in-flight generation to complete, cancels any pending model load,
+    /// releases loaded weights and in-memory prefix caches, and clears MLX Metal caches.
+    public func unload() async {
+        await acquireGenerationSlotForUnload()
+        defer { releaseGenerationSlot() }
+
+        pressureEpoch &+= 1
+        inMemoryPrefix = nil
+
+        if let pendingLoad = loadingTask {
+            pendingLoad.cancel()
+            loadingTask = nil
+            _ = try? await pendingLoad.value
+        }
+
+        container = nil
+        inMemoryPrefix = nil
+        Memory.clearCache()
     }
 
     public func handleMemoryPressure(_ level: MemoryPressureLevel) async {
@@ -448,6 +491,22 @@ public actor Qwen35Engine: InferenceEngine {
         }
     }
 
+    private func acquireGenerationSlotForUnload() async {
+        if !isGenerating {
+            isGenerating = true
+            return
+        }
+        let waiterID = UUID()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            if !isGenerating {
+                isGenerating = true
+                continuation.resume()
+            } else {
+                generationWaiters.append((id: waiterID, continuation: .nonThrowing(continuation)))
+            }
+        }
+    }
+
     private func waitForGenerationSlot(id waiterID: UUID) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             if cancelledGenerationWaiters.remove(waiterID) != nil || Task.isCancelled {
@@ -460,7 +519,7 @@ public actor Qwen35Engine: InferenceEngine {
                 pendingGenerationWaiters.remove(waiterID)
                 continuation.resume()
             } else {
-                generationWaiters.append((id: waiterID, continuation: continuation))
+                generationWaiters.append((id: waiterID, continuation: .throwing(continuation)))
             }
         }
     }
@@ -469,7 +528,7 @@ public actor Qwen35Engine: InferenceEngine {
         if let index = generationWaiters.firstIndex(where: { $0.id == waiterID }) {
             let waiter = generationWaiters.remove(at: index)
             pendingGenerationWaiters.remove(waiterID)
-            waiter.continuation.resume(throwing: CancellationError())
+            waiter.continuation.cancel()
         } else if pendingGenerationWaiters.contains(waiterID) {
             cancelledGenerationWaiters.insert(waiterID)
         }
@@ -529,10 +588,13 @@ public actor Qwen35Engine: InferenceEngine {
             }
         }
 
+        let loadEpoch = self.pressureEpoch
         self.loadingTask = task
         do {
             let loaded = try await task.value
-            self.container = loaded
+            if self.pressureEpoch == loadEpoch {
+                self.container = loaded
+            }
             if self.loadingTask == task {
                 self.loadingTask = nil
             }

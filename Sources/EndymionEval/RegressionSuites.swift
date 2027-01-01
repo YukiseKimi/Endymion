@@ -68,12 +68,12 @@ public enum PersonalizationRegressionRunner {
     public static let lowConfidenceConceptID = "raft-split-brain-low-conf"
 
     public static let swiftAnchorTokens: [String] = [
-        "swift", "ios", "actor", "task", "dispatch", "asyncstream", "combine", "mainactor", "gcd"
+        "swift", "ios", "swiftui", "actor", "asyncstream", "combine", "mainactor", "gcd", "dispatchqueue", "xcode"
     ]
 
     public static let musicAnchorTokens: [String] = [
         "music", "audio", "tempo", "orchestra", "conductor", "mixer", "rhythm",
-        "metronome", "track", "studio", "buffer", "daw", "reverb", "beat", "chord"
+        "metronome", "studio", "daw", "reverb", "beat", "chord", "musician", "melody", "soundboard"
     ]
 
     /// Runs both the anchor-domain swap check (`["Swift/iOS"]` vs `["Music/Audio"]`)
@@ -700,39 +700,106 @@ public enum AntiForgettingSuite {
 
 // MARK: - Boundary-Aware Token Matcher
 
-/// Matches expected answer tokens while preventing alphanumeric substring false positives
-/// (e.g., `"36"` will NOT falsely match inside `"136"`, and `"put"` will NOT match `"output"`).
+/// Matches expected answer tokens while preventing substring false positives:
+/// - Treats letters, digits, and `_` as word characters (`"put"` won't match `"output_put"`).
+/// - For pure-numeric tokens, also rejects negative signs (`"-4"`) and decimal parts (`"1.4"`, `"4.5"`),
+///   while allowing sentence-ending punctuation (`"36."`) and hyphenated units (`"64-byte"`).
+/// - Advances by a single scalar on rejected boundaries so overlapping spans (`"a-a"` in `"xa-a-a"`) match.
 public enum EvalTokenMatcher {
     public static func containsToken(_ token: String, in haystack: String) -> Bool {
         guard !token.isEmpty else { return false }
-        let startsAlphaNum = token.first.map(isAlphaNumeric) ?? false
-        let endsAlphaNum = token.last.map(isAlphaNumeric) ?? false
+        let startsWord = token.first.map(isWordCharacter) ?? false
+        let endsWord = token.last.map(isWordCharacter) ?? false
+        let isPureNumeric = token.allSatisfy(\.isNumber)
 
         var searchStart = haystack.startIndex
-        while let range = haystack.range(of: token, range: searchStart..<haystack.endIndex) {
-            let leftOK: Bool
-            if !startsAlphaNum || range.lowerBound == haystack.startIndex {
-                leftOK = true
-            } else {
-                leftOK = !isAlphaNumeric(haystack[haystack.index(before: range.lowerBound)])
-            }
-
-            let rightOK: Bool
-            if !endsAlphaNum || range.upperBound == haystack.endIndex {
-                rightOK = true
-            } else {
-                rightOK = !isAlphaNumeric(haystack[range.upperBound])
-            }
+        while searchStart < haystack.endIndex,
+              let range = haystack.range(of: token, range: searchStart..<haystack.endIndex)
+        {
+            let leftOK = checkLeftBoundary(
+                in: haystack,
+                lowerBound: range.lowerBound,
+                startsWord: startsWord,
+                isPureNumeric: isPureNumeric
+            )
+            let rightOK = checkRightBoundary(
+                in: haystack,
+                upperBound: range.upperBound,
+                endsWord: endsWord,
+                isPureNumeric: isPureNumeric
+            )
 
             if leftOK && rightOK {
                 return true
             }
-            searchStart = range.upperBound
+            searchStart = haystack.index(after: range.lowerBound)
         }
         return false
     }
 
-    private static func isAlphaNumeric(_ character: Character) -> Bool {
-        character.isLetter || character.isNumber
+    /// Matches `token` requiring a clean left word boundary while allowing morphological suffixes
+    /// on the right (e.g., `"evict"` matches `"eviction"`, while `"term"` won't match `"determine"`).
+    public static func containsLeftBounded(_ token: String, in haystack: String) -> Bool {
+        guard !token.isEmpty else { return false }
+        let startsWord = token.first.map(isWordCharacter) ?? false
+        let isPureNumeric = token.allSatisfy(\.isNumber)
+
+        var searchStart = haystack.startIndex
+        while searchStart < haystack.endIndex,
+              let range = haystack.range(of: token, range: searchStart..<haystack.endIndex)
+        {
+            let leftOK = checkLeftBoundary(
+                in: haystack,
+                lowerBound: range.lowerBound,
+                startsWord: startsWord,
+                isPureNumeric: isPureNumeric
+            )
+            if leftOK {
+                return true
+            }
+            searchStart = haystack.index(after: range.lowerBound)
+        }
+        return false
+    }
+
+    private static func checkLeftBoundary(
+        in haystack: String,
+        lowerBound: String.Index,
+        startsWord: Bool,
+        isPureNumeric: Bool
+    ) -> Bool {
+        guard lowerBound != haystack.startIndex else { return true }
+        let prev = haystack[haystack.index(before: lowerBound)]
+        if startsWord && isWordCharacter(prev) {
+            return false
+        }
+        if isPureNumeric && (prev == "-" || prev == ".") {
+            return false
+        }
+        return true
+    }
+
+    private static func checkRightBoundary(
+        in haystack: String,
+        upperBound: String.Index,
+        endsWord: Bool,
+        isPureNumeric: Bool
+    ) -> Bool {
+        guard upperBound != haystack.endIndex else { return true }
+        let next = haystack[upperBound]
+        if endsWord && isWordCharacter(next) {
+            return false
+        }
+        if isPureNumeric && next == "." {
+            let afterDot = haystack.index(after: upperBound)
+            if afterDot < haystack.endIndex && haystack[afterDot].isNumber {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func isWordCharacter(_ character: Character) -> Bool {
+        character.isLetter || character.isNumber || character == "_"
     }
 }

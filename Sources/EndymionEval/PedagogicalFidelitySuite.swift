@@ -215,6 +215,13 @@ public protocol PedagogicalJudge: Sendable {
         artifacts: [VisualArtifact],
         state: PedagogicalState
     ) async throws -> JudgeRubricScore
+
+    /// Releases any loaded judge model weights and GPU caches once scoring completes.
+    func unload() async
+}
+
+extension PedagogicalJudge {
+    public func unload() async {}
 }
 
 /// 100% deterministic local rubric judge for fast headless unit tests and fallback scoring.
@@ -290,15 +297,28 @@ public struct HeuristicPedagogicalJudge: PedagogicalJudge {
             intuitionScore -= 0.15
         }
 
-        // 2. Anchor bridge accuracy
-        let anchorKeywords = scenario.expectedAnchorKeywords + scenario.anchorDomains.flatMap { domain in
-            domain
-                .lowercased()
-                .split { !$0.isLetter && !$0.isNumber }
-                .map(String.init)
-                .filter { $0.count >= 3 }
+        // 2. Anchor bridge accuracy (deduplicated + word-boundary matched so e.g. "ios" never matches "various"
+        //    and "git" never matches "digital" or double-counts across domain + keyword lists).
+        var anchorKeywordSet = Set<String>()
+        for keyword in scenario.expectedAnchorKeywords {
+            let normalized = keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !normalized.isEmpty {
+                anchorKeywordSet.insert(normalized)
+            }
         }
-        let anchorHitCount = anchorKeywords.filter { combinedCorpus.contains($0.lowercased()) }.count
+        for domain in scenario.anchorDomains {
+            for token in domain
+                .lowercased()
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                .map(String.init)
+                where token.count >= 3
+            {
+                anchorKeywordSet.insert(token)
+            }
+        }
+        let anchorHitCount = anchorKeywordSet.filter { keyword in
+            EvalTokenMatcher.containsToken(keyword, in: combinedCorpus)
+        }.count
         let hasBreakdownNote = Self.breakdownMarkers.contains { combinedCorpus.contains($0) }
         var anchorScore: Double
         if anchorHitCount >= 2 {
@@ -406,12 +426,20 @@ public struct LLMBackedPedagogicalJudge: PedagogicalJudge {
         self.temperature = temperature
     }
 
+    public func unload() async {
+        await engine.unload()
+    }
+
     public func score(
         scenario: PedagogicalScenario,
         replyText: String,
         artifacts: [VisualArtifact],
         state: PedagogicalState
     ) async throws -> JudgeRubricScore {
+        // Defense-in-depth: strip any `<think>...</think>` blocks so internal reasoning
+        // can never leak into the blind rubric evaluation.
+        let visibleReply = EvalTextUtilities.stripThinkingBlocks(from: replyText)
+
         let artifactsSummary: String
         if artifacts.isEmpty {
             artifactsSummary = "None"
@@ -432,7 +460,7 @@ public struct LLMBackedPedagogicalJudge: PedagogicalJudge {
         Learner Prompt: \(scenario.userPrompt)
 
         Anonymous Tutor Reply:
-        \(replyText)
+        \(visibleReply)
 
         Emitted Visual Artifacts:
         \(artifactsSummary)
@@ -458,7 +486,7 @@ public struct LLMBackedPedagogicalJudge: PedagogicalJudge {
             return try await fallbackWithReason(
                 "Malformed JSON rubric from judge '\(judgeModelID)'; fell back to \(fallbackJudge.judgeModelID).",
                 scenario: scenario,
-                replyText: replyText,
+                replyText: visibleReply,
                 artifacts: artifacts,
                 state: state
             )
@@ -466,7 +494,7 @@ public struct LLMBackedPedagogicalJudge: PedagogicalJudge {
             return try await fallbackWithReason(
                 "Judge '\(judgeModelID)' failed (\(error.localizedDescription)); fell back to \(fallbackJudge.judgeModelID).",
                 scenario: scenario,
-                replyText: replyText,
+                replyText: visibleReply,
                 artifacts: artifacts,
                 state: state
             )
@@ -496,47 +524,115 @@ public struct LLMBackedPedagogicalJudge: PedagogicalJudge {
         )
     }
 
-    /// Parses a JSON rubric object even when wrapped in `<think>` tags or fenced code blocks.
+    /// Strict `Decodable` payload rejecting JSON booleans (`true`/`false`), non-numeric strings,
+    /// non-finite values, and scores outside `0.0...1.0`.
+    private struct StrictRubricPayload: Decodable {
+        let intuitionBeforeJargon: Double
+        let anchorBridgeAccuracy: Double
+        let hintLadderCompliance: Double
+        let misconceptionAddressed: Double
+        let rationale: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case intuitionSnake = "intuition_before_jargon"
+            case intuitionCamel = "intuitionBeforeJargon"
+            case anchorSnake = "anchor_bridge_accuracy"
+            case anchorCamel = "anchorBridgeAccuracy"
+            case hintSnake = "hint_ladder_compliance"
+            case hintCamel = "hintLadderCompliance"
+            case misconceptionSnake = "misconception_addressed"
+            case misconceptionCamel = "misconceptionAddressed"
+            case rationale
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.intuitionBeforeJargon = try Self.decodeUnitDouble(
+                from: container,
+                primary: .intuitionSnake,
+                alternate: .intuitionCamel
+            )
+            self.anchorBridgeAccuracy = try Self.decodeUnitDouble(
+                from: container,
+                primary: .anchorSnake,
+                alternate: .anchorCamel
+            )
+            self.hintLadderCompliance = try Self.decodeUnitDouble(
+                from: container,
+                primary: .hintSnake,
+                alternate: .hintCamel
+            )
+            self.misconceptionAddressed = try Self.decodeUnitDouble(
+                from: container,
+                primary: .misconceptionSnake,
+                alternate: .misconceptionCamel
+            )
+            self.rationale = try container.decodeIfPresent(String.self, forKey: .rationale)
+        }
+
+        private static func decodeUnitDouble(
+            from container: KeyedDecodingContainer<CodingKeys>,
+            primary: CodingKeys,
+            alternate: CodingKeys
+        ) throws -> Double {
+            let key: CodingKeys
+            if container.contains(primary) {
+                key = primary
+            } else if container.contains(alternate) {
+                key = alternate
+            } else {
+                throw DecodingError.keyNotFound(
+                    primary,
+                    .init(
+                        codingPath: container.codingPath,
+                        debugDescription: "Missing rubric key '\(primary.stringValue)'."
+                    )
+                )
+            }
+            if (try? container.decode(Bool.self, forKey: key)) != nil {
+                throw DecodingError.typeMismatch(
+                    Double.self,
+                    .init(
+                        codingPath: container.codingPath + [key],
+                        debugDescription: "JSON boolean is not a valid numeric rubric score."
+                    )
+                )
+            }
+            let value = try container.decode(Double.self, forKey: key)
+            guard value.isFinite, value >= 0.0, value <= 1.0 else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: key,
+                    in: container,
+                    debugDescription: "Rubric score \(value) must be finite and within 0.0...1.0."
+                )
+            }
+            return value
+        }
+    }
+
+    /// Strictly parses a JSON rubric object from raw judge output, preferring fenced ```json blocks
+    /// and scanning all balanced `{...}` spans so brace-containing preambles don't break valid JSON.
     public static func parseRubricJSON(from rawOutput: String) -> JudgeRubricScore? {
         let stripped = EvalTextUtilities.stripThinkingBlocks(from: rawOutput)
-        guard let jsonSubstring = EvalTextUtilities.extractFirstJSONObject(from: stripped),
-              let data = jsonSubstring.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
-            return nil
-        }
+        let decoder = JSONDecoder()
 
-        func numericField(_ keys: [String]) -> Double? {
-            for key in keys {
-                if let value = object[key] as? Double, value.isFinite, value >= 0.0, value <= 1.0 {
-                    return value
-                }
-                if let intVal = object[key] as? Int, intVal == 0 || intVal == 1 {
-                    return Double(intVal)
-                }
+        for candidate in EvalTextUtilities.extractCandidateJSONObjects(from: stripped) {
+            guard let data = candidate.data(using: .utf8),
+                  let payload = try? decoder.decode(StrictRubricPayload.self, from: data)
+            else {
+                continue
             }
-            return nil
+            let rationale = payload.rationale?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return JudgeRubricScore(
+                intuitionBeforeJargon: payload.intuitionBeforeJargon,
+                anchorBridgeAccuracy: payload.anchorBridgeAccuracy,
+                hintLadderCompliance: payload.hintLadderCompliance,
+                misconceptionAddressed: payload.misconceptionAddressed,
+                rationale: rationale?.isEmpty == true ? nil : rationale,
+                usedFallback: false
+            )
         }
-
-        guard let intuition = numericField(["intuition_before_jargon", "intuitionBeforeJargon"]),
-              let anchor = numericField(["anchor_bridge_accuracy", "anchorBridgeAccuracy"]),
-              let hint = numericField(["hint_ladder_compliance", "hintLadderCompliance"]),
-              let misconception = numericField(["misconception_addressed", "misconceptionAddressed"])
-        else {
-            return nil
-        }
-
-        let rationale = (object["rationale"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        return JudgeRubricScore(
-            intuitionBeforeJargon: intuition,
-            anchorBridgeAccuracy: anchor,
-            hintLadderCompliance: hint,
-            misconceptionAddressed: misconception,
-            rationale: rationale?.isEmpty == true ? nil : rationale,
-            usedFallback: false
-        )
+        return nil
     }
 }
 
@@ -787,7 +883,41 @@ public struct PedagogicalSummary: Sendable, Codable, Equatable {
 /// 30-scenario pedagogical fidelity suite spanning CS + general subjects, all 10 phases,
 /// hint ladder rungs 1–4, both cognitive budgets, and varied learner anchor domains.
 public enum PedagogicalFidelitySuite {
-    /// Executes the specified scenarios (defaulting to all 30) against `engine` and `judge`.
+    /// Candidate output captured in Phase 1 before blind Phase 2 rubric judging, allowing
+    /// the candidate model to unload from unified RAM before judge weights are loaded.
+    public struct GeneratedTurn: Sendable, Equatable {
+        public let scenario: PedagogicalScenario
+        public let state: PedagogicalState
+        public let budget: TurnBudget
+        public let visibleReply: String
+        public let artifacts: [VisualArtifact]
+        public let audit: TurnComplianceReport
+        public let validToolCallCount: Int
+        public let invalidToolCallCount: Int
+
+        public init(
+            scenario: PedagogicalScenario,
+            state: PedagogicalState,
+            budget: TurnBudget,
+            visibleReply: String,
+            artifacts: [VisualArtifact],
+            audit: TurnComplianceReport,
+            validToolCallCount: Int,
+            invalidToolCallCount: Int
+        ) {
+            self.scenario = scenario
+            self.state = state
+            self.budget = budget
+            self.visibleReply = visibleReply
+            self.artifacts = artifacts
+            self.audit = audit
+            self.validToolCallCount = validToolCallCount
+            self.invalidToolCallCount = invalidToolCallCount
+        }
+    }
+
+    /// Executes Phase 1 (candidate generation + deterministic compliance audit) followed by
+    /// Phase 2 (blind rubric judging across all generated turns).
     public static func evaluate(
         scenarios: [PedagogicalScenario] = PedagogicalFidelitySuite.scenarios,
         engine: any InferenceEngine,
@@ -799,8 +929,33 @@ public enum PedagogicalFidelitySuite {
         temperature: Float = 0.2,
         progress: (@Sendable (String) -> Void)? = nil
     ) async throws -> PedagogicalSummary {
-        var results: [PedagogicalScenarioResult] = []
-        results.reserveCapacity(scenarios.count)
+        let generated = try await generateTurns(
+            scenarios: scenarios,
+            engine: engine,
+            hardwareProfile: hardwareProfile,
+            codeVerifier: codeVerifier,
+            maxToolRounds: maxToolRounds,
+            maxTokensPerTurn: maxTokensPerTurn,
+            temperature: temperature,
+            progress: progress
+        )
+        return try await scoreTurns(generated, judge: judge, progress: progress)
+    }
+
+    /// Phase 1: generates all candidate tutor replies and runs deterministic `TurnComplianceAuditor`
+    /// checks without touching the judge model.
+    public static func generateTurns(
+        scenarios: [PedagogicalScenario] = PedagogicalFidelitySuite.scenarios,
+        engine: any InferenceEngine,
+        hardwareProfile: HardwareProfile = .detect(),
+        codeVerifier: CodeSnippetVerifier = CodeSnippetVerifier(),
+        maxToolRounds: Int = 4,
+        maxTokensPerTurn: Int = 512,
+        temperature: Float = 0.2,
+        progress: (@Sendable (String) -> Void)? = nil
+    ) async throws -> [GeneratedTurn] {
+        var generated: [GeneratedTurn] = []
+        generated.reserveCapacity(scenarios.count)
 
         let toolSchemas = EndymionToolCatalog.schemas(includeOnlineTools: false)
         let toolSpecs = toolSchemas.map { $0.toSendableDictionary() }
@@ -895,6 +1050,13 @@ public enum PedagogicalFidelitySuite {
                         }
                         history.append(.tool(outcome.payloadJSON, toolCallID: call.id, toolName: call.name))
                     }
+
+                    // Preserve rejected tool-call feedback on mixed turns (matching TutorOrchestrator).
+                    if !response.rejectedToolCallErrors.isEmpty {
+                        history.append(
+                            .user("Additional tool call(s) in your last response were rejected and NOT executed: \(response.rejectedToolCallErrors.joined(separator: "; ")). If needed, retry with valid JSON matching the declared schema.")
+                        )
+                    }
                     continue
                 }
 
@@ -915,46 +1077,78 @@ public enum PedagogicalFidelitySuite {
                 break
             }
 
+            let visibleReply = EvalTextUtilities.stripThinkingBlocks(from: finalReply)
             let artifacts = await collector.all()
             let audit = TurnComplianceAuditor.audit(
-                replyText: finalReply,
+                replyText: visibleReply,
                 emittedArtifactCount: artifacts.count,
                 state: state,
                 budget: budget
             )
 
-            let spoilerDetected = audit.violations.contains {
+            generated.append(
+                GeneratedTurn(
+                    scenario: scenario,
+                    state: state,
+                    budget: budget,
+                    visibleReply: visibleReply,
+                    artifacts: artifacts,
+                    audit: audit,
+                    validToolCallCount: validToolCalls,
+                    invalidToolCallCount: invalidToolCalls
+                )
+            )
+        }
+
+        return generated
+    }
+
+    /// Phase 2: scores all previously generated pedagogical turns back-to-back with `judge`
+    /// (maximizing in-memory prefix-cache hits on the judge's static rubric system prompt).
+    public static func scoreTurns(
+        _ turns: [GeneratedTurn],
+        judge: any PedagogicalJudge,
+        progress: (@Sendable (String) -> Void)? = nil
+    ) async throws -> PedagogicalSummary {
+        var results: [PedagogicalScenarioResult] = []
+        results.reserveCapacity(turns.count)
+
+        for (index, turn) in turns.enumerated() {
+            try Task.checkCancellation()
+            progress?("[judge \(index + 1)/\(turns.count)] \(turn.scenario.id)")
+
+            let spoilerDetected = turn.audit.violations.contains {
                 if case .hintLadderSpoiler = $0 { return true }
                 return false
             }
 
             let rubric = try await judge.score(
-                scenario: scenario,
-                replyText: finalReply,
-                artifacts: artifacts,
-                state: state
+                scenario: turn.scenario,
+                replyText: turn.visibleReply,
+                artifacts: turn.artifacts,
+                state: turn.state
             )
 
             results.append(
                 PedagogicalScenarioResult(
-                    id: scenario.id,
-                    title: scenario.title,
-                    phase: scenario.phase,
-                    hintRung: state.hintRung,
-                    cognitiveBudget: scenario.cognitiveBudget,
-                    replyText: finalReply,
-                    wordCount: audit.wordCount,
-                    wordCeiling: audit.wordCeiling,
-                    withinWordCeiling: audit.withinWordCeiling,
-                    requiredVisualArtifact: budget.requiresVisualArtifact,
-                    emittedArtifactCount: artifacts.count,
-                    requiredCheckInQuestion: budget.requiresCheckInQuestion,
-                    hasCheckInQuestion: audit.hasCheckInQuestion,
+                    id: turn.scenario.id,
+                    title: turn.scenario.title,
+                    phase: turn.scenario.phase,
+                    hintRung: turn.state.hintRung,
+                    cognitiveBudget: turn.scenario.cognitiveBudget,
+                    replyText: turn.visibleReply,
+                    wordCount: turn.audit.wordCount,
+                    wordCeiling: turn.audit.wordCeiling,
+                    withinWordCeiling: turn.audit.withinWordCeiling,
+                    requiredVisualArtifact: turn.budget.requiresVisualArtifact,
+                    emittedArtifactCount: turn.artifacts.count,
+                    requiredCheckInQuestion: turn.budget.requiresCheckInQuestion,
+                    hasCheckInQuestion: turn.audit.hasCheckInQuestion,
                     hintSpoilerDetected: spoilerDetected,
-                    validToolCallCount: validToolCalls,
-                    invalidToolCallCount: invalidToolCalls,
-                    violations: audit.violations.map(Self.describeViolation),
-                    isCompliant: audit.isCompliant && invalidToolCalls == 0,
+                    validToolCallCount: turn.validToolCallCount,
+                    invalidToolCallCount: turn.invalidToolCallCount,
+                    violations: turn.audit.violations.map(Self.describeViolation),
+                    isCompliant: turn.audit.isCompliant && turn.invalidToolCallCount == 0,
                     rubricScore: rubric
                 )
             )
@@ -963,10 +1157,19 @@ public enum PedagogicalFidelitySuite {
         return PedagogicalSummary.aggregate(from: results)
     }
 
+    private struct ToolErrorCodeEnvelope: Decodable {
+        let code: String?
+    }
+
     private static func isInvalidToolJSONOutcome(_ outcome: ToolExecutionOutcome) -> Bool {
-        guard !outcome.succeeded else { return false }
-        return outcome.payloadJSON.contains(#""code":"invalid_tool_arguments""#)
-            || outcome.payloadJSON.contains(#""code":"tool_decode_error""#)
+        guard !outcome.succeeded,
+              let data = outcome.payloadJSON.data(using: .utf8),
+              let envelope = try? JSONDecoder().decode(ToolErrorCodeEnvelope.self, from: data),
+              let code = envelope.code
+        else {
+            return false
+        }
+        return code == "invalid_tool_arguments" || code == "tool_decode_error"
     }
 
     private static func describeViolation(_ violation: TurnComplianceViolation) -> String {
@@ -1515,14 +1718,72 @@ public enum EvalTextUtilities {
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Extracts balanced JSON object `{...}` candidates from arbitrary text, preferring fenced
+    /// ```json blocks first and recovering from brace-containing prose or unmatched opening `{`.
+    public static func extractCandidateJSONObjects(from text: String) -> [String] {
+        var candidates: [String] = []
+        var seen = Set<String>()
+
+        func appendUnique(_ span: String) {
+            if seen.insert(span).inserted {
+                candidates.append(span)
+            }
+        }
+
+        // 1. Highest priority: balanced JSON objects inside fenced `json` code blocks.
+        let fencedBlocks = FencedCodeBlockExtractor.extractBlocks(from: text)
+        for block in fencedBlocks {
+            let hint = block.languageHint?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if hint == "json" || hint == "jsonc" {
+                for span in scanBalancedJSONObjects(in: block.code) {
+                    appendUnique(span)
+                }
+            }
+        }
+
+        // 2. General fallback: all balanced `{...}` spans across the full text.
+        for span in scanBalancedJSONObjects(in: text) {
+            appendUnique(span)
+        }
+
+        return candidates
+    }
+
     /// Extracts the first balanced JSON object `{...}` from arbitrary text, respecting string escapes.
     public static func extractFirstJSONObject(from text: String) -> String? {
+        extractCandidateJSONObjects(from: text).first
+    }
+
+    private static func scanBalancedJSONObjects(in text: String) -> [String] {
+        var results: [String] = []
+        var cursor = text.startIndex
+
+        while cursor < text.endIndex {
+            guard let openIndex = text[cursor...].firstIndex(of: "{") else {
+                break
+            }
+            if let closeIndex = findMatchingClosingBrace(in: text, from: openIndex) {
+                results.append(String(text[openIndex...closeIndex]))
+                cursor = text.index(after: closeIndex)
+            } else {
+                // Unmatched stray `{`: skip past it and keep searching for valid trailing JSON.
+                cursor = text.index(after: openIndex)
+            }
+        }
+        return results
+    }
+
+    private static func findMatchingClosingBrace(
+        in text: String,
+        from openIndex: String.Index
+    ) -> String.Index? {
         var depth = 0
-        var startIndex: String.Index? = nil
         var inString = false
         var escaped = false
+        var index = openIndex
 
-        var index = text.startIndex
         while index < text.endIndex {
             let ch = text[index]
             if inString {
@@ -1537,16 +1798,11 @@ public enum EvalTextUtilities {
                 if ch == "\"" {
                     inString = true
                 } else if ch == "{" {
-                    if depth == 0 {
-                        startIndex = index
-                    }
                     depth += 1
                 } else if ch == "}" {
-                    if depth > 0 {
-                        depth -= 1
-                        if depth == 0, let start = startIndex {
-                            return String(text[start...index])
-                        }
+                    depth -= 1
+                    if depth == 0 {
+                        return index
                     }
                 }
             }
