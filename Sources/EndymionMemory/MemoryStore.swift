@@ -121,6 +121,13 @@ public struct MemoryStore: Sendable {
 
     // MARK: - Learner Profile
 
+    /// Fetches a learner profile by ID without creating one if absent.
+    public func fetchProfile(id: String) throws -> LearnerProfile? {
+        try database.dbQueue.read { db in
+            try LearnerProfile.fetchOne(db, key: id)
+        }
+    }
+
     /// Returns the learner profile with `id`, creating and persisting it atomically if absent.
     public func fetchOrCreateProfile(id: String, now: Date = Date()) throws -> LearnerProfile {
         try database.dbQueue.write { db in
@@ -930,6 +937,13 @@ public struct MemoryStore: Sendable {
     public func createSession(_ session: TutorSession) throws {
         try database.dbQueue.write { db in
             try session.save(db)
+        }
+    }
+
+    /// Fetches a single tutoring session by primary key.
+    public func fetchSession(id: String) throws -> TutorSession? {
+        try database.dbQueue.read { db in
+            try TutorSession.fetchOne(db, key: id)
         }
     }
 

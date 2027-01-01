@@ -206,23 +206,32 @@ public actor Qwen35Engine: InferenceEngine {
     /// Waits for any in-flight generation to complete, cancels any pending model load,
     /// releases loaded weights and in-memory prefix caches, and clears MLX Metal caches.
     public func unload() async {
+        unloadEpoch &+= 1
+        let earlyPendingLoad = loadingTask
+        earlyPendingLoad?.cancel()
+
         await acquireGenerationSlotForUnload()
         defer { releaseGenerationSlot() }
 
         pressureEpoch &+= 1
         unloadEpoch &+= 1
+        let hadResources = (container != nil) || (inMemoryPrefix != nil) || (earlyPendingLoad != nil) || (loadingTask != nil)
         inMemoryPrefix = nil
 
         if let pendingLoad = loadingTask {
             pendingLoad.cancel()
             loadingTask = nil
             _ = try? await pendingLoad.value
+        } else if let earlyPendingLoad {
+            _ = try? await earlyPendingLoad.value
         }
 
         unloadEpoch &+= 1
         container = nil
         inMemoryPrefix = nil
-        Memory.clearCache()
+        if hadResources {
+            Memory.clearCache()
+        }
     }
 
     public func handleMemoryPressure(_ level: MemoryPressureLevel) async {
@@ -554,9 +563,15 @@ public actor Qwen35Engine: InferenceEngine {
             return container
         }
         if let existingTask = loadingTask {
-            return try await existingTask.value
+            let startUnloadEpoch = self.unloadEpoch
+            let loaded = try await existingTask.value
+            guard self.unloadEpoch == startUnloadEpoch else {
+                throw CancellationError()
+            }
+            return loaded
         }
 
+        let startUnloadEpoch = self.unloadEpoch
         let modelID = self.modelID
         let cacheLimitBytes = self.hardwareProfile.mlxCacheLimitBytes
         let progressCallback = self.onDownloadProgress
@@ -591,16 +606,19 @@ public actor Qwen35Engine: InferenceEngine {
             }
         }
 
-        let loadEpoch = self.unloadEpoch
         self.loadingTask = task
         do {
             let loaded = try await task.value
-            if self.unloadEpoch == loadEpoch {
-                self.container = loaded
-            }
             if self.loadingTask == task {
                 self.loadingTask = nil
             }
+            // Guard against a concurrent `unload()` completing while weights were loading;
+            // intentionally does NOT check `pressureEpoch` so a `.warning` during load does not discard weights.
+            guard self.unloadEpoch == startUnloadEpoch else {
+                Memory.clearCache()
+                throw CancellationError()
+            }
+            self.container = loaded
             return loaded
         } catch {
             if self.loadingTask == task {

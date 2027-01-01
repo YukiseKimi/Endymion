@@ -36,6 +36,14 @@ let package = Package(
             name: "EndymionEval",
             targets: ["EndymionEval"]
         ),
+        .library(
+            name: "EndymionServer",
+            targets: ["EndymionServer"]
+        ),
+        .library(
+            name: "EndymionUI",
+            targets: ["EndymionUI"]
+        ),
         .executable(
             name: "endymion-cli",
             targets: ["EndymionCLI"]
@@ -43,6 +51,14 @@ let package = Package(
         .executable(
             name: "endymion-eval",
             targets: ["EndymionEvalCLI"]
+        ),
+        .executable(
+            name: "endymion-server",
+            targets: ["EndymionServerCLI"]
+        ),
+        .executable(
+            name: "EndymionApp",
+            targets: ["EndymionApp"]
         )
     ],
     dependencies: [
@@ -150,6 +166,50 @@ let package = Package(
                 "EndymionTools"
             ]
         ),
+        .target(
+            name: "EndymionServer",
+            dependencies: [
+                "EndymionCore",
+                "EndymionMemory",
+                "EndymionPedagogy",
+                "EndymionRAG",
+                "EndymionTools",
+                "EndymionInference"
+            ]
+        ),
+        .executableTarget(
+            name: "EndymionServerCLI",
+            dependencies: [
+                "EndymionServer",
+                "EndymionCore",
+                "EndymionMemory",
+                "EndymionRAG",
+                "EndymionTools",
+                "EndymionInference"
+            ]
+        ),
+        .target(
+            name: "EndymionUI",
+            dependencies: [
+                "EndymionCore",
+                "EndymionMemory",
+                "EndymionPedagogy",
+                "EndymionRAG",
+                "EndymionTools",
+                "EndymionInference"
+            ]
+        ),
+        .executableTarget(
+            name: "EndymionApp",
+            dependencies: [
+                "EndymionUI",
+                "EndymionCore",
+                "EndymionMemory",
+                "EndymionRAG",
+                "EndymionTools",
+                "EndymionInference"
+            ]
+        ),
         .testTarget(
             name: "EndymionMemoryTests",
             dependencies: [
@@ -200,6 +260,29 @@ let package = Package(
                 "EndymionCore",
                 "EndymionMemory",
                 "EndymionPedagogy",
+                "EndymionTools",
+                "EndymionInference"
+            ]
+        ),
+        .testTarget(
+            name: "EndymionServerTests",
+            dependencies: [
+                "EndymionServer",
+                "EndymionCore",
+                "EndymionMemory",
+                "EndymionRAG",
+                "EndymionTools",
+                "EndymionInference"
+            ]
+        ),
+        .testTarget(
+            name: "EndymionUITests",
+            dependencies: [
+                "EndymionUI",
+                "EndymionCore",
+                "EndymionMemory",
+                "EndymionPedagogy",
+                "EndymionRAG",
                 "EndymionTools",
                 "EndymionInference"
             ]
