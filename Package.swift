@@ -13,6 +13,10 @@ let package = Package(
             targets: ["EndymionMemory"]
         ),
         .library(
+            name: "EndymionPedagogy",
+            targets: ["EndymionPedagogy"]
+        ),
+        .library(
             name: "EndymionInference",
             targets: ["EndymionInference"]
         ),
@@ -51,6 +55,10 @@ let package = Package(
             ]
         ),
         .target(
+            name: "EndymionPedagogy",
+            dependencies: []
+        ),
+        .target(
             name: "EndymionInference",
             dependencies: [
                 .product(name: "MLX", package: "mlx-swift"),
@@ -73,6 +81,12 @@ let package = Package(
             name: "EndymionMemoryTests",
             dependencies: [
                 "EndymionMemory"
+            ]
+        ),
+        .testTarget(
+            name: "EndymionPedagogyTests",
+            dependencies: [
+                "EndymionPedagogy"
             ]
         ),
         .testTarget(
