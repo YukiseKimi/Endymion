@@ -658,4 +658,53 @@ struct TutorWorkspaceModelTests {
 
         await model.shutdown()
     }
+
+    @Test("Toggling allowOnlineDocs mid-stream defers orchestrator rebuild until after turn persists, preserving Turn 1 history")
+    func midStreamToggleOnlineDocsDefersRebuildAndPreservesTurnHistory() async throws {
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+
+        let (enteredStream, enteredCont) = AsyncStream<Void>.makeStream()
+        let engine = UIMockInferenceEngine(label: "defer-rebuild") { index, _, onChunk in
+            if index == 0 {
+                enteredCont.yield()
+                try await Task.sleep(for: .milliseconds(80))
+                onChunk?("Turn 1 answer")
+                return InferenceTurnResponse(answerText: "Turn 1 answer")
+            }
+            onChunk?("Turn 2 answer")
+            return InferenceTurnResponse(answerText: "Turn 2 answer")
+        }
+
+        let model = TutorWorkspaceModel(memoryStore: store, ragPipeline: rag, engine: engine)
+        try await model.loadInitialState()
+        _ = try await model.startNewSession(topicGoal: "Deferred Rebuild", conceptID: "deferred-rebuild")
+
+        let turn1Task = Task { @MainActor in
+            try await model.sendMessage("First turn before toggle")
+        }
+        for await _ in enteredStream {
+            break
+        }
+
+        // Toggle Online Docs while Turn 1 is actively in flight!
+        model.toggleOnlineDocs(true)
+        #expect(model.allowOnlineDocs == true)
+
+        let turn1Result = try await turn1Task.value
+        #expect(turn1Result.answerText == "Turn 1 answer")
+
+        // Turn 2 must have BOTH `fetch_latest_docs` enabled AND Turn 1 in `conversationHistory`!
+        let turn2Result = try await model.sendMessage("Second turn after toggle")
+        #expect(turn2Result.answerText == "Turn 2 answer")
+
+        let recorded = await engine.recordedRequests()
+        #expect(recorded.count == 2)
+        #expect(!recorded[0].toolNames.contains("fetch_latest_docs"))
+        #expect(recorded[1].toolNames.contains("fetch_latest_docs"))
+        #expect(recorded[1].conversationHistory.count == 2)
+        #expect(recorded[1].conversationHistory[0] == .user("First turn before toggle"))
+        #expect(recorded[1].conversationHistory[1] == .assistant("Turn 1 answer"))
+    }
 }

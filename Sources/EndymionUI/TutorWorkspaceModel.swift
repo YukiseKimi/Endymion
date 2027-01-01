@@ -57,6 +57,7 @@ public final class TutorWorkspaceModel {
     @ObservationIgnored private var activeConceptID: String = "general-concept"
     @ObservationIgnored private var activeSendTask: Task<TutorTurnResult, Error>?
     @ObservationIgnored private var sendGeneration: UInt64 = 0
+    @ObservationIgnored private var pendingOrchestratorRebuild: Bool = false
 
     // MARK: - Observable Workspace State
 
@@ -282,6 +283,7 @@ public final class TutorWorkspaceModel {
     /// Cancels any in-flight turn, stops OS memory-pressure observation, flushes SQLite bookkeeping,
     /// and unloads resident MLX model/embedder caches cleanly before application exit.
     public func shutdown() async {
+        pendingOrchestratorRebuild = false
         cancelActiveSend()
         watchdog?.stop()
         if let orchestrator = activeOrchestrator {
@@ -371,6 +373,10 @@ public final class TutorWorkspaceModel {
                 self.isSending = false
                 self.streamingAnswerText = ""
                 self.streamingReasoningText = ""
+                if self.pendingOrchestratorRebuild {
+                    self.pendingOrchestratorRebuild = false
+                    self.rebuildActiveOrchestratorIfNeeded()
+                }
             }
         }
 
@@ -704,6 +710,7 @@ public final class TutorWorkspaceModel {
         self.activeSession = session
         self.activeConceptID = resolvedConceptID
         self.activeOrchestrator = orchestrator
+        self.pendingOrchestratorRebuild = false
         self.messages = []
         self.canvasArtifacts = []
         self.canvasEntries = []
@@ -750,6 +757,11 @@ public final class TutorWorkspaceModel {
 
     private func rebuildActiveOrchestratorIfNeeded() {
         guard let session = activeSession else { return }
+        if isSending {
+            pendingOrchestratorRebuild = true
+            return
+        }
+        pendingOrchestratorRebuild = false
         do {
             let persistedTurns = try memoryStore.turns(forSession: session.id)
             let history: [InferenceMessage] = persistedTurns.compactMap { turn in

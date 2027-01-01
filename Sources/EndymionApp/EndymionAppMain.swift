@@ -16,7 +16,10 @@ final class EndymionAppDelegate: NSObject, NSApplicationDelegate {
     private var isShuttingDown = false
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let model = workspaceModel, !isShuttingDown else {
+        if isShuttingDown {
+            return .terminateLater
+        }
+        guard let model = workspaceModel else {
             return .terminateNow
         }
         isShuttingDown = true

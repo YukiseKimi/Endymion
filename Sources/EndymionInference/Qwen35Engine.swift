@@ -103,6 +103,7 @@ public actor Qwen35Engine: InferenceEngine {
     private var loadingTask: Task<ModelContainer, Error>?
     private var inMemoryPrefix: EvaluatedPrefixSnapshot?
     private var pressureEpoch: UInt64 = 0
+    private var unloadEpoch: UInt64 = 0
 
     // FIFO serialization gate preventing overlapping GPU decodes on the same ModelContext.
     private var isGenerating: Bool = false
@@ -181,6 +182,7 @@ public actor Qwen35Engine: InferenceEngine {
 
     /// Unloads model weights and in-RAM prefix snapshots cleanly once any in-flight decode drains.
     public func unload() async {
+        unloadEpoch &+= 1
         loadingTask?.cancel()
         loadingTask = nil
 
@@ -518,9 +520,15 @@ public actor Qwen35Engine: InferenceEngine {
             return container
         }
         if let existingTask = loadingTask {
-            return try await existingTask.value
+            let startUnloadEpoch = self.unloadEpoch
+            let loaded = try await existingTask.value
+            guard self.unloadEpoch == startUnloadEpoch else {
+                throw CancellationError()
+            }
+            return loaded
         }
 
+        let startUnloadEpoch = self.unloadEpoch
         let modelID = self.modelID
         let cacheLimitBytes = self.hardwareProfile.mlxCacheLimitBytes
         let progressCallback = self.onDownloadProgress
@@ -558,10 +566,16 @@ public actor Qwen35Engine: InferenceEngine {
         self.loadingTask = task
         do {
             let loaded = try await task.value
-            self.container = loaded
             if self.loadingTask == task {
                 self.loadingTask = nil
             }
+            // Guard against a concurrent `unload()` completing while weights were loading;
+            // intentionally does NOT check `pressureEpoch` so a `.warning` during load does not discard weights.
+            guard self.unloadEpoch == startUnloadEpoch else {
+                Memory.clearCache()
+                throw CancellationError()
+            }
+            self.container = loaded
             return loaded
         } catch {
             if self.loadingTask == task {

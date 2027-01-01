@@ -119,7 +119,7 @@ public actor EndymionHTTPServer {
 
     private enum LifecycleState {
         case idle
-        case starting(NWListener)
+        case starting(NWListener, cancelStartup: @Sendable () -> Void)
         case running(NWListener, UInt16)
     }
 
@@ -205,14 +205,6 @@ public actor EndymionHTTPServer {
             )
         }
 
-        lifecycle = .starting(nwListener)
-
-        nwListener.newConnectionHandler = { [weak self] connection in
-            Task { [weak self] in
-                await self?.accept(connection: connection)
-            }
-        }
-
         let startupGate = Mutex(StartupGateState())
         let finishStartup: @Sendable (Result<UInt16, Error>) -> Void = { outcome in
             let continuationToResume: CheckedContinuation<UInt16, Error>? = startupGate.withLock { state in
@@ -234,6 +226,20 @@ public actor EndymionHTTPServer {
                 case .failure(let error):
                     continuationToResume.resume(throwing: error)
                 }
+            }
+        }
+
+        lifecycle = .starting(nwListener) {
+            finishStartup(
+                .failure(
+                    EndymionServerError.listenerFailed("Listener was stopped during startup.")
+                )
+            )
+        }
+
+        nwListener.newConnectionHandler = { [weak self] connection in
+            Task { [weak self] in
+                await self?.accept(connection: connection)
             }
         }
 
@@ -317,7 +323,7 @@ public actor EndymionHTTPServer {
             }
 
             // Ensure stop() was not called concurrently while awaiting startup.
-            if case .starting(let current) = lifecycle, current === nwListener {
+            if case .starting(let current, _) = lifecycle, current === nwListener {
                 lifecycle = .running(nwListener, resolvedPort)
                 return resolvedPort
             }
@@ -325,7 +331,7 @@ public actor EndymionHTTPServer {
             nwListener.cancel()
             throw EndymionServerError.listenerFailed("Listener was stopped during startup.")
         } catch {
-            if case .starting(let current) = lifecycle, current === nwListener {
+            if case .starting(let current, _) = lifecycle, current === nwListener {
                 lifecycle = .idle
             }
             nwListener.newConnectionHandler = nil
@@ -339,17 +345,24 @@ public actor EndymionHTTPServer {
     /// and flushes pending router bookkeeping (idempotent).
     public func stop() async {
         let existingListener: NWListener?
+        let cancelStartup: (@Sendable () -> Void)?
         switch lifecycle {
         case .idle:
             existingListener = nil
-        case .starting(let listener), .running(let listener, _):
+            cancelStartup = nil
+        case .starting(let listener, let startupCanceller):
             existingListener = listener
+            cancelStartup = startupCanceller
+        case .running(let listener, _):
+            existingListener = listener
+            cancelStartup = nil
         }
         lifecycle = .idle
 
         existingListener?.newConnectionHandler = nil
         existingListener?.stateUpdateHandler = nil
         existingListener?.cancel()
+        cancelStartup?()
 
         let openEntries = Array(activeConnections.values)
         activeConnections.removeAll()
@@ -368,7 +381,7 @@ public actor EndymionHTTPServer {
 
     private func handleListenerTerminated(_ terminatedListener: NWListener) {
         switch lifecycle {
-        case .starting(let current) where current === terminatedListener:
+        case .starting(let current, _) where current === terminatedListener:
             lifecycle = .idle
         case .running(let current, _) where current === terminatedListener:
             lifecycle = .idle
@@ -469,6 +482,10 @@ public actor EndymionHTTPServer {
         router: EndymionServerRouter,
         configuration: EndymionServerConfiguration
     ) async {
+        guard !Task.isCancelled else {
+            connection.cancel()
+            return
+        }
         connection.start(queue: queue)
         defer {
             connection.cancel()

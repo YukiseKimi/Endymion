@@ -24,7 +24,11 @@ public struct EndymionRootView: View {
         }
         .navigationSplitViewStyle(.balanced)
         .task {
-            try? await model.loadInitialState()
+            do {
+                try await model.loadInitialState()
+            } catch {
+                model.reportError("Failed to load workspace state: \(error.localizedDescription)")
+            }
         }
     }
 }
