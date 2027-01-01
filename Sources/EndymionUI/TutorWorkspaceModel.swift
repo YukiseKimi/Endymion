@@ -12,6 +12,7 @@ public enum TutorWorkspaceError: Error, LocalizedError, Sendable, Equatable {
     case emptyMessage
     case emptyTopicGoal
     case turnAlreadyInFlight
+    case invalidLocalModelCheckpoint(String)
 
     public var errorDescription: String? {
         switch self {
@@ -21,6 +22,8 @@ public enum TutorWorkspaceError: Error, LocalizedError, Sendable, Equatable {
             return "Topic goal cannot be empty."
         case .turnAlreadyInFlight:
             return "Wait for the current tutor response to finish before sending another message."
+        case .invalidLocalModelCheckpoint(let detail):
+            return detail
         }
     }
 }
@@ -33,6 +36,7 @@ public enum TutorWorkspaceError: Error, LocalizedError, Sendable, Equatable {
 @Observable
 public final class TutorWorkspaceModel {
     public typealias EngineFactory = @Sendable (ModelPreset, HardwareProfile) -> any InferenceEngine
+    public typealias ModelReferenceEngineFactory = @Sendable (String, HardwareProfile) -> any InferenceEngine
     public typealias WebDocsFetcherFactory = @Sendable (Bool) -> WebDocsFetcher
 
     private enum StreamDelta: Sendable {
@@ -47,7 +51,10 @@ public final class TutorWorkspaceModel {
     @ObservationIgnored public let codeVerifier: CodeSnippetVerifier
     @ObservationIgnored public let hardwareProfile: HardwareProfile
     @ObservationIgnored public let watchdog: MemoryPressureWatchdog?
+    @ObservationIgnored public let modelCacheInspector: ModelCacheInspector
+    @ObservationIgnored public let modelDownloadService: any ModelDownloadService
     @ObservationIgnored private let engineFactory: EngineFactory
+    @ObservationIgnored private let customModelEngineFactory: ModelReferenceEngineFactory
     @ObservationIgnored private let webDocsFetcherFactory: WebDocsFetcherFactory
     @ObservationIgnored private let watchdogObserverID = UUID()
 
@@ -58,6 +65,9 @@ public final class TutorWorkspaceModel {
     @ObservationIgnored private var activeSendTask: Task<TutorTurnResult, Error>?
     @ObservationIgnored private var sendGeneration: UInt64 = 0
     @ObservationIgnored private var pendingOrchestratorRebuild: Bool = false
+    @ObservationIgnored private var pendingCustomModelSwapPath: String?
+    @ObservationIgnored private var activeDownloadTask: Task<URL, Error>?
+    @ObservationIgnored private var downloadGeneration: UInt64 = 0
 
     // MARK: - Observable Workspace State
 
@@ -74,6 +84,21 @@ public final class TutorWorkspaceModel {
 
     /// Active Qwen 3.5 model preset (e.g., Fast 4B vs. Deep 9B on M4 Mac mini 16 GB).
     public private(set) var selectedModelPreset: ModelPreset
+
+    /// Offline Hugging Face disk cache status for each preset.
+    public private(set) var modelCacheStatuses: [ModelPreset: ModelCacheStatus] = [:]
+
+    /// Optional local fused or quantized MLX checkpoint directory path overriding `selectedModelPreset`.
+    public private(set) var customLocalModelPath: String? = nil
+
+    /// Disk validation status for `customLocalModelPath`, if set.
+    public private(set) var customLocalModelStatus: ModelCacheStatus? = nil
+
+    /// Preset currently being downloaded via `modelDownloadService`, if any.
+    public private(set) var downloadingPreset: ModelPreset? = nil
+
+    /// Download completion fraction in `[0.0, 1.0]` for `downloadingPreset`.
+    public private(set) var downloadProgress: Double = 0.0
 
     public private(set) var activeSession: TutorSession?
     public private(set) var messages: [TutorMessage] = []
@@ -136,9 +161,27 @@ public final class TutorWorkspaceModel {
         activeWebDocsFetcher.policy
     }
 
-    /// Model identifier corresponding to `selectedModelPreset`.
+    /// Active model reference: local checkpoint path when configured, otherwise `selectedModelPreset.modelID`.
+    public var activeModelReference: String {
+        customLocalModelPath ?? selectedModelPreset.modelID
+    }
+
+    /// Model identifier corresponding to the active model (custom local path or selected preset).
     public var activeModelID: String {
-        selectedModelPreset.modelID
+        activeModelReference
+    }
+
+    /// Whether the currently active model (custom local checkpoint or selected preset) is ready on disk.
+    public var isActiveModelCached: Bool {
+        activeModelCacheStatus.isCached
+    }
+
+    /// Offline disk cache status for the currently active model reference.
+    public var activeModelCacheStatus: ModelCacheStatus {
+        if customLocalModelPath != nil {
+            return customLocalModelStatus ?? .notCached
+        }
+        return modelCacheStatuses[selectedModelPreset] ?? .notCached
     }
 
     /// Shows the 1–3 confidence picker whenever the learner is answering a retrieval check,
@@ -169,17 +212,33 @@ public final class TutorWorkspaceModel {
         memoryStore: MemoryStore,
         ragPipeline: RAGPipeline,
         engineFactory: @escaping EngineFactory,
+        customModelEngineFactory: ModelReferenceEngineFactory? = nil,
         codeVerifier: CodeSnippetVerifier = CodeSnippetVerifier(),
         webDocsFetcherFactory: WebDocsFetcherFactory? = nil,
         hardwareProfile: HardwareProfile = .detect(),
         watchdog: MemoryPressureWatchdog? = nil,
         initialModelPreset: ModelPreset? = nil,
         allowOnlineDocs: Bool = false,
-        persistenceWarning: String? = nil
+        persistenceWarning: String? = nil,
+        modelCacheInspector: ModelCacheInspector = .init(),
+        modelDownloadService: any ModelDownloadService = MLXModelDownloadService()
     ) {
         let resolvedPreset = initialModelPreset ?? ModelPreset.recommended(for: hardwareProfile)
         let resolvedFetcherFactory: WebDocsFetcherFactory = webDocsFetcherFactory ?? { allowOnline in
             WebDocsFetcher(policy: DocsPolicy(allowOnlineDocs: allowOnline))
+        }
+        let resolvedCustomFactory: ModelReferenceEngineFactory = customModelEngineFactory ?? { modelRef, profile in
+            let engine = Qwen35Engine(
+                modelID: modelRef,
+                hardwareProfile: profile,
+                watchdog: watchdog
+            )
+            if watchdog != nil {
+                Task {
+                    await engine.attachMemoryPressureWatchdog()
+                }
+            }
+            return engine
         }
         let initialProfile = (try? memoryStore.fetchOrCreateDefaultProfile()) ?? LearnerProfile()
 
@@ -188,7 +247,10 @@ public final class TutorWorkspaceModel {
         self.codeVerifier = codeVerifier
         self.hardwareProfile = hardwareProfile
         self.watchdog = watchdog
+        self.modelCacheInspector = modelCacheInspector
+        self.modelDownloadService = modelDownloadService
         self.engineFactory = engineFactory
+        self.customModelEngineFactory = resolvedCustomFactory
         self.webDocsFetcherFactory = resolvedFetcherFactory
         self.selectedModelPreset = resolvedPreset
         self.allowOnlineDocs = allowOnlineDocs
@@ -206,6 +268,8 @@ public final class TutorWorkspaceModel {
                 }
             }
         }
+
+        refreshModelCacheStatuses()
     }
 
     /// Convenience initializer injecting a single pre-built `InferenceEngine` (ideal for headless tests).
@@ -219,7 +283,9 @@ public final class TutorWorkspaceModel {
         watchdog: MemoryPressureWatchdog? = nil,
         initialModelPreset: ModelPreset? = nil,
         allowOnlineDocs: Bool = false,
-        persistenceWarning: String? = nil
+        persistenceWarning: String? = nil,
+        modelCacheInspector: ModelCacheInspector = .init(),
+        modelDownloadService: any ModelDownloadService = MLXModelDownloadService()
     ) {
         let fetcherFactory: WebDocsFetcherFactory
         if let webDocsFetcher {
@@ -237,13 +303,16 @@ public final class TutorWorkspaceModel {
             memoryStore: memoryStore,
             ragPipeline: ragPipeline,
             engineFactory: { _, _ in engine },
+            customModelEngineFactory: { _, _ in engine },
             codeVerifier: codeVerifier,
             webDocsFetcherFactory: fetcherFactory,
             hardwareProfile: hardwareProfile,
             watchdog: watchdog,
             initialModelPreset: initialModelPreset,
             allowOnlineDocs: allowOnlineDocs,
-            persistenceWarning: persistenceWarning
+            persistenceWarning: persistenceWarning,
+            modelCacheInspector: modelCacheInspector,
+            modelDownloadService: modelDownloadService
         )
     }
 
@@ -253,11 +322,13 @@ public final class TutorWorkspaceModel {
 
     // MARK: - State Loading, Refresh & Clean Shutdown
 
-    /// Loads `learnerProfile`, topological `concepts`, FSRS `dueReviews`, and indexed `studyDocuments`.
+    /// Loads `learnerProfile`, topological `concepts`, FSRS `dueReviews`, indexed `studyDocuments`,
+    /// and offline model cache statuses.
     public func loadInitialState(now: Date = Date()) async throws {
         let profile = try memoryStore.fetchOrCreateDefaultProfile(now: now)
         self.learnerProfile = profile
         self.cognitiveBudget = profile.cognitiveBudget
+        refreshModelCacheStatuses()
         try refreshSidebarData(now: now)
     }
 
@@ -280,10 +351,12 @@ public final class TutorWorkspaceModel {
         }
     }
 
-    /// Cancels any in-flight turn, stops OS memory-pressure observation, flushes SQLite bookkeeping,
-    /// and unloads resident MLX model/embedder caches cleanly before application exit.
+    /// Cancels any in-flight turn or model download, stops OS memory-pressure observation,
+    /// flushes SQLite bookkeeping, and unloads resident MLX model/embedder caches cleanly before exit.
     public func shutdown() async {
         pendingOrchestratorRebuild = false
+        pendingCustomModelSwapPath = nil
+        cancelModelDownload()
         cancelActiveSend()
         watchdog?.stop()
         if let orchestrator = activeOrchestrator {
@@ -291,6 +364,186 @@ public final class TutorWorkspaceModel {
         }
         await activeEngine.unload()
         await ragPipeline.embedder.unload()
+    }
+
+    // MARK: - Model Cache Inspection, Download & Custom Local Checkpoints
+
+    /// Inspects the local Hugging Face Hub cache and any selected local checkpoint directory
+    /// without performing any network requests.
+    public func refreshModelCacheStatuses() {
+        var updated: [ModelPreset: ModelCacheStatus] = [:]
+        for preset in ModelPreset.allCases {
+            updated[preset] = modelCacheInspector.status(for: preset.modelID)
+        }
+        self.modelCacheStatuses = updated
+
+        if let customLocalModelPath {
+            self.customLocalModelStatus = modelCacheInspector.status(for: customLocalModelPath)
+        } else {
+            self.customLocalModelStatus = nil
+        }
+    }
+
+    /// Downloads `preset` into the local Hugging Face cache via `modelDownloadService`,
+    /// reporting FIFO progress on `@MainActor`, guarding against stale completions via a
+    /// monotonic generation counter, and refreshing `modelCacheStatuses` upon completion.
+    public func downloadModel(_ preset: ModelPreset) async {
+        cancelModelDownload()
+
+        downloadGeneration &+= 1
+        let myGeneration = downloadGeneration
+        downloadingPreset = preset
+        downloadProgress = 0.0
+        errorMessage = nil
+
+        let (progressStream, progressContinuation) = AsyncStream<Double>.makeStream()
+        let progressConsumer = Task { @MainActor [weak self] in
+            for await fraction in progressStream {
+                guard let self, self.downloadGeneration == myGeneration, !Task.isCancelled else {
+                    break
+                }
+                self.downloadProgress = min(1.0, max(0.0, fraction))
+            }
+        }
+
+        let downloadService = self.modelDownloadService
+        let modelID = preset.modelID
+        let downloadTask = Task<URL, Error> {
+            try await downloadService.downloadModel(modelID) { fraction in
+                progressContinuation.yield(fraction)
+            }
+        }
+        self.activeDownloadTask = downloadTask
+
+        defer {
+            progressContinuation.finish()
+            if self.downloadGeneration == myGeneration {
+                self.activeDownloadTask = nil
+                self.downloadingPreset = nil
+                self.downloadProgress = 0.0
+            }
+        }
+
+        do {
+            _ = try await withTaskCancellationHandler {
+                try await downloadTask.value
+            } onCancel: {
+                downloadTask.cancel()
+            }
+
+            progressContinuation.finish()
+            await progressConsumer.value
+
+            guard self.downloadGeneration == myGeneration, !Task.isCancelled else {
+                return
+            }
+
+            refreshModelCacheStatuses()
+            statusMessage = "Downloaded \(preset.shortLabel) to local cache."
+        } catch is CancellationError {
+            progressContinuation.finish()
+            progressConsumer.cancel()
+            await progressConsumer.value
+            if self.downloadGeneration == myGeneration {
+                statusMessage = "Cancelled download for \(preset.shortLabel)."
+            }
+        } catch {
+            progressContinuation.finish()
+            await progressConsumer.value
+            if self.downloadGeneration == myGeneration {
+                errorMessage = "Model download failed for \(preset.shortLabel): \(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// Cancels any active model download immediately and suppresses stale progress/completion writes.
+    public func cancelModelDownload() {
+        guard activeDownloadTask != nil || downloadingPreset != nil else { return }
+        downloadGeneration &+= 1
+        activeDownloadTask?.cancel()
+        activeDownloadTask = nil
+        downloadingPreset = nil
+        downloadProgress = 0.0
+    }
+
+    /// Validates a local fused or quantized MLX checkpoint directory via `ModelCacheInspector`,
+    /// rejects invalid or missing checkpoints cleanly, swaps and unloads the previous engine,
+    /// and rebuilds any active orchestrator preserving conversation history (or defers cleanly if `isSending`).
+    public func selectCustomLocalModel(at url: URL) throws {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer {
+            if scoped {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let standardizedPath = url.standardizedFileURL.path
+        let status = modelCacheInspector.status(for: standardizedPath)
+        guard case .cached(let directory, let sizeBytes) = status else {
+            let reason: String
+            switch status {
+            case .invalidLocalPath(let detail):
+                reason = detail
+            case .notCached:
+                reason = "Directory '\(url.lastPathComponent)' does not contain a valid MLX model checkpoint (config.json and .safetensors)."
+            case .cached:
+                reason = ""
+            }
+            throw TutorWorkspaceError.invalidLocalModelCheckpoint(reason)
+        }
+
+        let validatedStatus = ModelCacheStatus.cached(directory: directory, sizeBytes: sizeBytes)
+        if customLocalModelPath == directory.path && pendingCustomModelSwapPath == nil {
+            customLocalModelStatus = validatedStatus
+            return
+        }
+
+        customLocalModelPath = directory.path
+        customLocalModelStatus = validatedStatus
+        errorMessage = nil
+
+        if var session = activeSession {
+            session.modelID = directory.path
+            activeSession = session
+        }
+
+        if isSending {
+            pendingCustomModelSwapPath = directory.path
+            pendingOrchestratorRebuild = true
+            statusMessage = "Queued local checkpoint: \(directory.lastPathComponent) (activates after current response)."
+            return
+        }
+
+        pendingCustomModelSwapPath = nil
+        let previousEngine = activeEngine
+        activeEngine = customModelEngineFactory(directory.path, hardwareProfile)
+        Task {
+            await previousEngine.unload()
+        }
+        rebuildActiveOrchestratorIfNeeded()
+        statusMessage = "Selected local checkpoint: \(directory.lastPathComponent)"
+    }
+
+    /// Clears any active custom local checkpoint override and reverts cleanly to `selectedModelPreset`,
+    /// unloading the previous checkpoint engine and preserving active session history.
+    public func clearCustomLocalModel() async {
+        guard customLocalModelPath != nil else { return }
+        cancelActiveSend()
+        pendingCustomModelSwapPath = nil
+
+        let previousEngine = activeEngine
+        customLocalModelPath = nil
+        customLocalModelStatus = nil
+        activeEngine = engineFactory(selectedModelPreset, hardwareProfile)
+        await previousEngine.unload()
+
+        if var session = activeSession {
+            session.modelID = selectedModelPreset.modelID
+            activeSession = session
+        }
+        rebuildActiveOrchestratorIfNeeded()
+        refreshModelCacheStatuses()
+        statusMessage = "Reverted to preset: \(selectedModelPreset.shortLabel)"
     }
 
     // MARK: - Session Lifecycle & Messaging
@@ -373,6 +626,7 @@ public final class TutorWorkspaceModel {
                 self.isSending = false
                 self.streamingAnswerText = ""
                 self.streamingReasoningText = ""
+                self.applyPendingCustomModelSwapIfNeeded()
                 if self.pendingOrchestratorRebuild {
                     self.pendingOrchestratorRebuild = false
                     self.rebuildActiveOrchestratorIfNeeded()
@@ -620,13 +874,16 @@ public final class TutorWorkspaceModel {
     }
 
     /// Switches the active Qwen 3.5 model preset (e.g., Fast 4B ↔ Deep 9B on M4 Mac mini),
-    /// cancelling any in-flight generation, unloading the previous engine cleanly, and preserving
-    /// full conversation history in the rebuilt orchestrator.
+    /// clearing any custom local checkpoint override, cancelling any in-flight generation,
+    /// unloading the previous engine cleanly, and preserving full conversation history.
     public func selectModelPreset(_ preset: ModelPreset) {
-        guard selectedModelPreset != preset else { return }
+        guard selectedModelPreset != preset || customLocalModelPath != nil else { return }
         cancelActiveSend()
+        pendingCustomModelSwapPath = nil
 
         let previousEngine = activeEngine
+        customLocalModelPath = nil
+        customLocalModelStatus = nil
         selectedModelPreset = preset
         activeEngine = engineFactory(preset, hardwareProfile)
         Task {
@@ -680,6 +937,20 @@ public final class TutorWorkspaceModel {
         streamingReasoningText = ""
     }
 
+    private func applyPendingCustomModelSwapIfNeeded() {
+        guard let deferredLocalPath = pendingCustomModelSwapPath else { return }
+        pendingCustomModelSwapPath = nil
+        let previousEngine = activeEngine
+        activeEngine = customModelEngineFactory(deferredLocalPath, hardwareProfile)
+        Task {
+            await previousEngine.unload()
+        }
+        if var session = activeSession {
+            session.modelID = deferredLocalPath
+            activeSession = session
+        }
+    }
+
     private func createSessionInternal(
         topicGoal: String,
         conceptID: String?,
@@ -691,11 +962,14 @@ public final class TutorWorkspaceModel {
             throw TutorWorkspaceError.emptyTopicGoal
         }
 
+        // Flush any queued local-checkpoint engine swap before constructing the new session's orchestrator.
+        applyPendingCustomModelSwapIfNeeded()
+
         let resolvedConceptID = Self.resolveConceptID(explicit: conceptID, topicGoal: trimmedGoal)
         let session = TutorSession(
             profileID: learnerProfile.id,
             topicGoal: trimmedGoal,
-            modelID: selectedModelPreset.modelID,
+            modelID: activeModelReference,
             startedAt: now
         )
 

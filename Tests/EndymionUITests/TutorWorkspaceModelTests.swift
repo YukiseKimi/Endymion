@@ -81,6 +81,47 @@ private actor PresetTracker {
     }
 }
 
+private struct MockModelDownloadService: ModelDownloadService {
+    typealias Handler = @Sendable (String, @escaping @Sendable (Double) -> Void) async throws -> URL
+    let handler: Handler
+
+    func downloadModel(
+        _ modelReference: String,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> URL {
+        try await handler(modelReference, onProgress)
+    }
+}
+
+private func populateFakeHFCache(
+    hubRoot: URL,
+    repoID: String,
+    revision: String = "rev_main_1",
+    weightBytes: Int = 2_048
+) throws -> URL {
+    let encoded = repoID.replacingOccurrences(of: "/", with: "--")
+    let repoDir = hubRoot.appendingPathComponent("models--\(encoded)", isDirectory: true)
+    let blobsDir = repoDir.appendingPathComponent("blobs", isDirectory: true)
+    let refsDir = repoDir.appendingPathComponent("refs", isDirectory: true)
+    let snapDir = repoDir.appendingPathComponent("snapshots/\(revision)", isDirectory: true)
+    for dir in [blobsDir, refsDir, snapDir] {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+    try Data(repeating: 0x11, count: 128).write(to: blobsDir.appendingPathComponent("cfg_blob"))
+    try Data(repeating: 0x22, count: weightBytes).write(to: blobsDir.appendingPathComponent("w_blob"))
+    try Data(revision.utf8).write(to: refsDir.appendingPathComponent("main"))
+
+    let cfgLink = snapDir.appendingPathComponent("config.json")
+    let weightLink = snapDir.appendingPathComponent("model.safetensors")
+    if !FileManager.default.fileExists(atPath: cfgLink.path) {
+        try FileManager.default.createSymbolicLink(atPath: cfgLink.path, withDestinationPath: "../../blobs/cfg_blob")
+    }
+    if !FileManager.default.fileExists(atPath: weightLink.path) {
+        try FileManager.default.createSymbolicLink(atPath: weightLink.path, withDestinationPath: "../../blobs/w_blob")
+    }
+    return snapDir.standardizedFileURL
+}
+
 // MARK: - Headless @MainActor TutorWorkspaceModel Tests (Zero Window Server / Zero Metal GPU)
 
 @Suite("TutorWorkspaceModel Headless UI State", .timeLimit(.minutes(1)))
@@ -706,5 +747,439 @@ struct TutorWorkspaceModelTests {
         #expect(recorded[1].conversationHistory.count == 2)
         #expect(recorded[1].conversationHistory[0] == .user("First turn before toggle"))
         #expect(recorded[1].conversationHistory[1] == .assistant("Turn 1 answer"))
+    }
+
+    // MARK: - Milestone 7: Model Cache Status, Downloader & Local Checkpoints
+
+    @Test("refreshModelCacheStatuses inspects isolated Hub cache and drives isActiveModelCached across presets")
+    func refreshModelCacheStatusesAndActiveCachedFlag() async throws {
+        let hubRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("endymion-ui-hub-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: hubRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: hubRoot) }
+
+        let snap4B = try populateFakeHFCache(
+            hubRoot: hubRoot,
+            repoID: ModelPreset.companionFast4B.modelID,
+            weightBytes: 2_048
+        )
+
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+        let inspector = ModelCacheInspector(hubCacheDirectory: hubRoot)
+
+        let model = TutorWorkspaceModel(
+            memoryStore: store,
+            ragPipeline: rag,
+            engine: UIMockInferenceEngine(responses: []),
+            hardwareProfile: HardwareProfile.detect(physicalMemoryBytes: 16 * (1 << 30)),
+            initialModelPreset: .companionFast4B,
+            modelCacheInspector: inspector
+        )
+
+        #expect(model.modelCacheStatuses[.companionFast4B] == .cached(directory: snap4B, sizeBytes: 2_176))
+        #expect(model.modelCacheStatuses[.companionDeep9B] == .notCached)
+        #expect(model.isActiveModelCached == true)
+
+        // Switching to uncached 9B flips isActiveModelCached to false
+        model.selectModelPreset(.companionDeep9B)
+        #expect(model.isActiveModelCached == false)
+
+        // Populating 9B on disk and calling refreshModelCacheStatuses flips it back to true
+        let snap9B = try populateFakeHFCache(
+            hubRoot: hubRoot,
+            repoID: ModelPreset.companionDeep9B.modelID,
+            weightBytes: 4_096
+        )
+        model.refreshModelCacheStatuses()
+        #expect(model.modelCacheStatuses[.companionDeep9B] == .cached(directory: snap9B, sizeBytes: 4_224))
+        #expect(model.isActiveModelCached == true)
+    }
+
+    @Test("downloadModel streams FIFO progress, completes cleanly, and refreshes modelCacheStatuses")
+    func downloadModelProgressAndCompletion() async throws {
+        let hubRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("endymion-ui-dl-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: hubRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: hubRoot) }
+
+        let (midReachedStream, midReachedCont) = AsyncStream<Void>.makeStream()
+        let (resumeStream, resumeCont) = AsyncStream<Void>.makeStream()
+
+        let mockDownloader = MockModelDownloadService { modelRef, onProgress in
+            onProgress(0.25)
+            onProgress(0.60)
+            midReachedCont.yield()
+            for await _ in resumeStream {
+                break
+            }
+            let snapDir = try populateFakeHFCache(hubRoot: hubRoot, repoID: modelRef, weightBytes: 3_072)
+            onProgress(1.0)
+            return snapDir
+        }
+
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+        let model = TutorWorkspaceModel(
+            memoryStore: store,
+            ragPipeline: rag,
+            engine: UIMockInferenceEngine(responses: []),
+            hardwareProfile: HardwareProfile.detect(physicalMemoryBytes: 16 * (1 << 30)),
+            initialModelPreset: .companionDeep9B,
+            modelCacheInspector: ModelCacheInspector(hubCacheDirectory: hubRoot),
+            modelDownloadService: mockDownloader
+        )
+
+        #expect(model.isActiveModelCached == false)
+
+        let downloadTask = Task { @MainActor in
+            await model.downloadModel(.companionDeep9B)
+        }
+
+        for await _ in midReachedStream {
+            break
+        }
+        // Poll briefly until @MainActor FIFO progress consumer drains 0.60
+        for _ in 0..<25 {
+            if model.downloadProgress >= 0.60 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.downloadingPreset == .companionDeep9B)
+        #expect(abs(model.downloadProgress - 0.60) < 1e-6)
+
+        resumeCont.yield()
+        await downloadTask.value
+
+        #expect(model.downloadingPreset == nil)
+        #expect(model.downloadProgress == 0.0)
+        #expect(model.errorMessage == nil)
+        #expect(model.isActiveModelCached == true)
+        if case .cached(_, let bytes) = model.modelCacheStatuses[.companionDeep9B] {
+            #expect(bytes == 3_200)
+        } else {
+            Issue.record("Expected companionDeep9B to be cached after download completion")
+        }
+    }
+
+    @Test("cancelModelDownload stops in-flight download cleanly without setting errorMessage or leaking stale state")
+    func downloadModelCancellation() async throws {
+        let hubRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("endymion-ui-cancel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: hubRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: hubRoot) }
+
+        let (enteredStream, enteredCont) = AsyncStream<Void>.makeStream()
+        let wasCancelled = Mutex(false)
+
+        let slowDownloader = MockModelDownloadService { _, onProgress in
+            onProgress(0.30)
+            enteredCont.yield()
+            do {
+                try await Task.sleep(for: .seconds(5))
+            } catch is CancellationError {
+                wasCancelled.withLock { $0 = true }
+                throw CancellationError()
+            }
+            return hubRoot
+        }
+
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+        let model = TutorWorkspaceModel(
+            memoryStore: store,
+            ragPipeline: rag,
+            engine: UIMockInferenceEngine(responses: []),
+            modelCacheInspector: ModelCacheInspector(hubCacheDirectory: hubRoot),
+            modelDownloadService: slowDownloader
+        )
+
+        let downloadTask = Task { @MainActor in
+            await model.downloadModel(.companionFast4B)
+        }
+        for await _ in enteredStream {
+            break
+        }
+        #expect(model.downloadingPreset == .companionFast4B)
+
+        model.cancelModelDownload()
+        #expect(model.downloadingPreset == nil)
+        #expect(model.downloadProgress == 0.0)
+        #expect(model.errorMessage == nil)
+
+        await downloadTask.value
+        #expect(wasCancelled.withLock { $0 } == true)
+        #expect(model.downloadingPreset == nil)
+        #expect(model.errorMessage == nil)
+        #expect(model.modelCacheStatuses[.companionFast4B] == .notCached)
+    }
+
+    @Test("downloadModel surfaces non-cancellation errors cleanly without sticking downloadingPreset")
+    func downloadModelFailureSurfacesError() async throws {
+        struct SyntheticDownloadError: Error, LocalizedError {
+            var errorDescription: String? { "Offline hub unreachable" }
+        }
+
+        let hubRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("endymion-ui-err-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: hubRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: hubRoot) }
+
+        let failingDownloader = MockModelDownloadService { _, _ in
+            throw SyntheticDownloadError()
+        }
+
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+        let model = TutorWorkspaceModel(
+            memoryStore: store,
+            ragPipeline: rag,
+            engine: UIMockInferenceEngine(responses: []),
+            modelCacheInspector: ModelCacheInspector(hubCacheDirectory: hubRoot),
+            modelDownloadService: failingDownloader
+        )
+
+        await model.downloadModel(.companionFast4B)
+
+        #expect(model.downloadingPreset == nil)
+        #expect(model.downloadProgress == 0.0)
+        #expect(model.errorMessage?.contains("Offline hub unreachable") == true)
+        #expect(model.modelCacheStatuses[.companionFast4B] == .notCached)
+    }
+
+    @Test("selectCustomLocalModel validates checkpoints, swaps/unloads engines preserving history, and clearCustomLocalModel reverts")
+    func selectAndClearCustomLocalModelLifecycle() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("endymion-ui-custom-\(UUID().uuidString)", isDirectory: true)
+        let hubRoot = tempRoot.appendingPathComponent("hub", isDirectory: true)
+        let invalidDir = tempRoot.appendingPathComponent("incomplete-ckpt", isDirectory: true)
+        let validDir = tempRoot.appendingPathComponent("endymion-qwen35-9b-fused-4bit", isDirectory: true)
+        for dir in [hubRoot, invalidDir, validDir] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        // Incomplete checkpoint: config.json without weights
+        try Data("{}".utf8).write(to: invalidDir.appendingPathComponent("config.json"))
+
+        // Valid fused local checkpoint
+        try Data("{}".utf8).write(to: validDir.appendingPathComponent("config.json"))
+        try Data(repeating: 0xAB, count: 4_096).write(to: validDir.appendingPathComponent("model.safetensors"))
+
+        let presetEngine1 = UIMockInferenceEngine(
+            label: "preset-initial",
+            responses: [InferenceTurnResponse(answerText: "Turn 1 from preset")]
+        )
+        let presetEngine2 = UIMockInferenceEngine(
+            label: "preset-reverted",
+            responses: [InferenceTurnResponse(answerText: "Turn 3 back on preset")]
+        )
+        let customEngine = UIMockInferenceEngine(
+            label: "custom-fused",
+            responses: [InferenceTurnResponse(answerText: "Turn 2 from local fused checkpoint")]
+        )
+
+        let presetBuildCount = Mutex(0)
+        let recordedCustomRefs = Mutex<[String]>([])
+
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+
+        let model = TutorWorkspaceModel(
+            memoryStore: store,
+            ragPipeline: rag,
+            engineFactory: { _, _ in
+                let count = presetBuildCount.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                return count == 1 ? presetEngine1 : presetEngine2
+            },
+            customModelEngineFactory: { ref, _ in
+                recordedCustomRefs.withLock { $0.append(ref) }
+                return customEngine
+            },
+            hardwareProfile: HardwareProfile.detect(physicalMemoryBytes: 16 * (1 << 30)),
+            initialModelPreset: .companionFast4B,
+            modelCacheInspector: ModelCacheInspector(hubCacheDirectory: hubRoot)
+        )
+        try await model.loadInitialState()
+
+        // 1. Invalid checkpoints (missing dir & missing .safetensors) are rejected cleanly
+        let missingURL = tempRoot.appendingPathComponent("missing-dir", isDirectory: true)
+        #expect(throws: TutorWorkspaceError.self) {
+            try model.selectCustomLocalModel(at: missingURL)
+        }
+        #expect(throws: TutorWorkspaceError.self) {
+            try model.selectCustomLocalModel(at: invalidDir)
+        }
+        #expect(model.customLocalModelPath == nil)
+        #expect(model.activeModelReference == ModelPreset.companionFast4B.modelID)
+
+        // 2. Start session and send Turn 1 on preset engine
+        _ = try await model.startNewSession(topicGoal: "B+ Trees", conceptID: "bplus-trees")
+        let turn1 = try await model.sendMessage("Why do databases use B+ trees instead of binary trees?")
+        #expect(turn1.answerText == "Turn 1 from preset")
+
+        // 3. Select valid custom local checkpoint
+        try model.selectCustomLocalModel(at: validDir)
+        #expect(model.customLocalModelPath == validDir.standardizedFileURL.path)
+        #expect(model.activeModelReference == validDir.standardizedFileURL.path)
+        #expect(model.isActiveModelCached == true)
+        #expect(model.customLocalModelStatus == .cached(directory: validDir.standardizedFileURL, sizeBytes: 4_098))
+        #expect(recordedCustomRefs.withLock { $0 } == [validDir.standardizedFileURL.path])
+
+        // Previous preset engine must unload cleanly
+        for _ in 0..<20 {
+            if await presetEngine1.recordedUnloadCount() > 0 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await presetEngine1.recordedUnloadCount() == 1)
+
+        // 4. Turn 2 runs on custom fused engine WITH Turn 1 history preserved
+        let turn2 = try await model.sendMessage("How does leaf-node linking speed up range scans?")
+        #expect(turn2.answerText == "Turn 2 from local fused checkpoint")
+        let customRequests = await customEngine.recordedRequests()
+        #expect(customRequests.count == 1)
+        #expect(customRequests[0].conversationHistory.count == 2)
+        #expect(customRequests[0].conversationHistory[0] == .user("Why do databases use B+ trees instead of binary trees?"))
+        #expect(customRequests[0].conversationHistory[1] == .assistant("Turn 1 from preset"))
+
+        // 5. clearCustomLocalModel reverts to preset, unloads custom engine, and preserves Turn 1 + Turn 2 history
+        await model.clearCustomLocalModel()
+        #expect(model.customLocalModelPath == nil)
+        #expect(model.customLocalModelStatus == nil)
+        #expect(model.activeModelReference == ModelPreset.companionFast4B.modelID)
+        #expect(await customEngine.recordedUnloadCount() == 1)
+
+        let turn3 = try await model.sendMessage("Now test me with a node-split scenario.")
+        #expect(turn3.answerText == "Turn 3 back on preset")
+        let revertedRequests = await presetEngine2.recordedRequests()
+        #expect(revertedRequests.count == 1)
+        #expect(revertedRequests[0].conversationHistory.count == 4)
+    }
+
+    @Test("selectCustomLocalModel mid-stream defers engine swap and rebuild until Turn 1 completes, preserving history")
+    func midStreamSelectCustomLocalModelDefersSwapAndPreservesHistory() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("endymion-ui-defer-local-\(UUID().uuidString)", isDirectory: true)
+        let validDir = tempRoot.appendingPathComponent("fused-ckpt", isDirectory: true)
+        try FileManager.default.createDirectory(at: validDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        try Data("{}".utf8).write(to: validDir.appendingPathComponent("config.json"))
+        try Data(repeating: 0x33, count: 1_024).write(to: validDir.appendingPathComponent("model.safetensors"))
+
+        let (enteredStream, enteredCont) = AsyncStream<Void>.makeStream()
+        let presetEngine = UIMockInferenceEngine(label: "preset-slow") { _, _, onChunk in
+            enteredCont.yield()
+            try await Task.sleep(for: .milliseconds(80))
+            onChunk?("Turn 1 finished on preset")
+            return InferenceTurnResponse(answerText: "Turn 1 finished on preset")
+        }
+        let customEngine = UIMockInferenceEngine(
+            label: "custom-deferred",
+            responses: [InferenceTurnResponse(answerText: "Turn 2 on deferred custom checkpoint")]
+        )
+
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+        let model = TutorWorkspaceModel(
+            memoryStore: store,
+            ragPipeline: rag,
+            engineFactory: { _, _ in presetEngine },
+            customModelEngineFactory: { _, _ in customEngine },
+            modelCacheInspector: ModelCacheInspector(hubCacheDirectory: tempRoot.appendingPathComponent("hub"))
+        )
+        try await model.loadInitialState()
+        _ = try await model.startNewSession(topicGoal: "Deferred Local Checkpoint", conceptID: "defer-local")
+
+        let turn1Task = Task { @MainActor in
+            try await model.sendMessage("Turn 1 before local checkpoint switch")
+        }
+        for await _ in enteredStream {
+            break
+        }
+
+        // Select valid local checkpoint WHILE Turn 1 is actively streaming
+        try model.selectCustomLocalModel(at: validDir)
+        #expect(model.customLocalModelPath == validDir.standardizedFileURL.path)
+
+        let turn1 = try await turn1Task.value
+        #expect(turn1.answerText == "Turn 1 finished on preset")
+
+        // Preset engine unloads once Turn 1 completes
+        for _ in 0..<20 {
+            if await presetEngine.recordedUnloadCount() > 0 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await presetEngine.recordedUnloadCount() == 1)
+
+        // Turn 2 executes on the deferred custom local checkpoint with Turn 1 preserved in history
+        let turn2 = try await model.sendMessage("Turn 2 after local checkpoint switch")
+        #expect(turn2.answerText == "Turn 2 on deferred custom checkpoint")
+
+        let customRequests = await customEngine.recordedRequests()
+        #expect(customRequests.count == 1)
+        #expect(customRequests[0].conversationHistory.count == 2)
+        #expect(customRequests[0].conversationHistory[0] == .user("Turn 1 before local checkpoint switch"))
+        #expect(customRequests[0].conversationHistory[1] == .assistant("Turn 1 finished on preset"))
+    }
+
+    @Test("shutdown cancels active model download cleanly and unloads resident engine")
+    func shutdownCancelsActiveModelDownload() async throws {
+        let hubRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("endymion-ui-shutdown-dl-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: hubRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: hubRoot) }
+
+        let (enteredStream, enteredCont) = AsyncStream<Void>.makeStream()
+        let downloadCancelled = Mutex(false)
+
+        let hangingDownloader = MockModelDownloadService { _, onProgress in
+            onProgress(0.15)
+            enteredCont.yield()
+            do {
+                try await Task.sleep(for: .seconds(5))
+            } catch is CancellationError {
+                downloadCancelled.withLock { $0 = true }
+                throw CancellationError()
+            }
+            return hubRoot
+        }
+
+        let engine = UIMockInferenceEngine(responses: [])
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+        let model = TutorWorkspaceModel(
+            memoryStore: store,
+            ragPipeline: rag,
+            engine: engine,
+            modelCacheInspector: ModelCacheInspector(hubCacheDirectory: hubRoot),
+            modelDownloadService: hangingDownloader
+        )
+
+        let downloadTask = Task { @MainActor in
+            await model.downloadModel(.companionFast4B)
+        }
+        for await _ in enteredStream {
+            break
+        }
+        #expect(model.downloadingPreset == .companionFast4B)
+
+        await model.shutdown()
+        await downloadTask.value
+
+        #expect(model.downloadingPreset == nil)
+        #expect(model.downloadProgress == 0.0)
+        #expect(model.errorMessage == nil)
+        #expect(downloadCancelled.withLock { $0 } == true)
+        #expect(await engine.recordedUnloadCount() == 1)
     }
 }

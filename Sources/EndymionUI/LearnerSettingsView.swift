@@ -16,6 +16,7 @@ public struct LearnerSettingsView: View {
     @State private var cognitiveBudget: CognitiveBudget
     @State private var preferencesFeedback: String?
     @State private var exportFeedback: String?
+    @State private var isShowingModelSetupSheet = false
 
     public init(model: TutorWorkspaceModel) {
         self.model = model
@@ -110,20 +111,40 @@ public struct LearnerSettingsView: View {
                 }
             }
 
-            Section("Hardware Profile") {
+            Section("Hardware Profile & Local Models") {
                 LabeledContent("Tier", value: model.hardwareProfile.tier.rawValue)
                 LabeledContent(
                     "Physical RAM",
                     value: String(format: "%.1f GiB", model.hardwareProfile.physicalMemoryGiB)
                 )
                 LabeledContent("MLX Cache Limit", value: "\(model.hardwareProfile.mlxCacheLimitMiB) MiB")
-                LabeledContent("Active Model", value: model.selectedModelPreset.modelID)
+                LabeledContent("Active Model", value: model.activeModelReference)
+                LabeledContent("Cache Status", value: activeModelCacheSummary)
+
+                Button("Manage Local Models & Adapters…", systemImage: "arrow.down.circle") {
+                    isShowingModelSetupSheet = true
+                }
+                .buttonStyle(.bordered)
             }
         }
         .formStyle(.grouped)
         .frame(minWidth: 520, minHeight: 480)
         .onChange(of: model.learnerProfile) { _, updated in
             syncFromProfile(updated)
+        }
+        .sheet(isPresented: $isShowingModelSetupSheet) {
+            ModelSetupSheetView(model: model)
+        }
+    }
+
+    private var activeModelCacheSummary: String {
+        switch model.activeModelCacheStatus {
+        case .cached(_, let sizeBytes):
+            return "Ready · \(ModelCacheStatus.formatByteCount(sizeBytes))"
+        case .notCached:
+            return "Not Downloaded"
+        case .invalidLocalPath(let reason):
+            return "Invalid (\(reason))"
         }
     }
 
