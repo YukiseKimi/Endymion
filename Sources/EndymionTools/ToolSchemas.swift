@@ -27,6 +27,23 @@ public enum LearnerPreferenceField: String, Sendable, Codable, Equatable, Hashab
     case depthTarget = "depth_target"
     case cognitiveBudget = "cognitive_budget"
     case effectiveAnalogies = "effective_analogies"
+
+    /// Allowed raw values for discrete preference axes (matching `EndymionMemory`),
+    /// or `nil` for open-ended list/text fields (`anchor_domains`, `effective_analogies`).
+    public var allowedValues: [String]? {
+        switch self {
+        case .abstractionDirection:
+            return ["bottom_up", "top_down"]
+        case .pacingMode:
+            return ["socratic", "guided", "rapid_review"]
+        case .depthTarget:
+            return ["practical_intuition", "engineering_implementation", "cs_rigor_and_proofs"]
+        case .cognitiveBudget:
+            return ["short", "deep_focus"]
+        case .anchorDomains, .effectiveAnalogies:
+            return nil
+        }
+    }
 }
 
 /// Pedagogical phases matching Endymion's cognitive tutor state machine.
@@ -121,6 +138,13 @@ public struct UpdateLearnerPreferenceArguments: EndymionToolArguments {
     public func validate() throws {
         try requireNonBlank(value, field: "value", tool: Self.toolName)
         try requireNonBlank(reason, field: "reason", tool: Self.toolName)
+        if let allowed = field.allowedValues, !allowed.contains(value) {
+            throw ToolArgumentError.validationFailed(
+                tool: Self.toolName,
+                field: "value",
+                reason: "for field '\(field.rawValue)' must be one of: \(allowed.joined(separator: ", ")) (got '\(value)')"
+            )
+        }
     }
 }
 
@@ -564,7 +588,7 @@ public enum EndymionToolCatalog {
                             ),
                             "value": ToolPropertySchema(
                                 type: "string",
-                                description: "New preference value (or JSON-encoded list for list fields).",
+                                description: "New preference value. Allowed enum values — abstraction_direction: [bottom_up, top_down]; pacing_mode: [socratic, guided, rapid_review]; depth_target: [practical_intuition, engineering_implementation, cs_rigor_and_proofs]; cognitive_budget: [short, deep_focus]; anchor_domains and effective_analogies accept any non-empty string or JSON list.",
                                 minLength: 1
                             ),
                             "reason": ToolPropertySchema(

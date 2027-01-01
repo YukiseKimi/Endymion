@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import EndymionTools
@@ -227,5 +228,183 @@ struct CodeSnippetVerifierTests {
 
         let leftover = try FileManager.default.contentsOfDirectory(atPath: scratchRoot.path)
         #expect(leftover.isEmpty)
+    }
+
+    @Test("Seatbelt sandbox blocks outbound network connections and writes outside workDir")
+    func seatbeltBlocksNetworkExternalWritesAndRealHomeReads() async throws {
+        let scratchRoot = try makeIsolatedScratchRoot()
+        defer { try? FileManager.default.removeItem(at: scratchRoot) }
+
+        let outsideTarget = scratchRoot.appendingPathComponent("escape-target.txt")
+        let realHome = NSHomeDirectory()
+        let verifier = CodeSnippetVerifier(temporaryDirectoryBase: scratchRoot)
+
+        // 1. Outbound network connection must fail (EPERM from Seatbelt).
+        let networkResult = try await verifier.verify(
+            language: .python,
+            code: """
+            import socket
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(1.0)
+            s.connect(("1.1.1.1", 80))
+            print("ESCAPED")
+            """
+        )
+        #expect(!networkResult.succeeded)
+        #expect(!networkResult.timedOut)
+        #expect(networkResult.runExitCode != 0)
+        #expect(!networkResult.stdout.contains("ESCAPED"))
+
+        // 2. Writing outside workDir must fail (EPERM from Seatbelt) and not create the file.
+        let escapedOutsidePath = outsideTarget.path.replacingOccurrences(of: "\\", with: "\\\\")
+        let writeResult = try await verifier.verify(
+            language: .python,
+            code: """
+            with open("\(escapedOutsidePath)", "w") as f:
+                f.write("escaped")
+            print("ESCAPED")
+            """
+        )
+        #expect(!writeResult.succeeded)
+        #expect(!writeResult.timedOut)
+        #expect(writeResult.runExitCode != 0)
+        #expect(!FileManager.default.fileExists(atPath: outsideTarget.path))
+
+        // 3. Reading the real user home directory must fail (EPERM from Seatbelt).
+        let escapedHome = realHome.replacingOccurrences(of: "\\", with: "\\\\")
+        let readHomeResult = try await verifier.verify(
+            language: .python,
+            code: """
+            import os
+            os.listdir("\(escapedHome)")
+            print("ESCAPED")
+            """
+        )
+        #expect(!readHomeResult.succeeded)
+        #expect(!readHomeResult.timedOut)
+        #expect(readHomeResult.runExitCode != 0)
+        #expect(!readHomeResult.stdout.contains("ESCAPED"))
+
+        let leftover = try FileManager.default.contentsOfDirectory(atPath: scratchRoot.path)
+        #expect(leftover.isEmpty)
+    }
+
+    @Test("Forked grandchild subprocess is killed along with process group on timeout without hanging")
+    func forkedGrandchildKilledOnTimeout() async throws {
+        let scratchRoot = try makeIsolatedScratchRoot()
+        defer { try? FileManager.default.removeItem(at: scratchRoot) }
+
+        let verifier = CodeSnippetVerifier(
+            runTimeoutSeconds: 0.4,
+            temporaryDirectoryBase: scratchRoot
+        )
+
+        let result = try await verifier.verify(
+            language: .python,
+            code: """
+            import subprocess, sys, time
+            child = subprocess.Popen(["/bin/sleep", "30"])
+            print(child.pid, flush=True)
+            child.wait()
+            """
+        )
+
+        #expect(!result.succeeded)
+        #expect(result.timedOut)
+        #expect(result.durationSeconds < 2.5)
+
+        let pidString = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let grandchildPID = try #require(pid_t(pidString))
+
+        // Give the kernel a brief beat to finish tearing down the killed grandchild, then verify ESRCH.
+        var stillExists = true
+        for _ in 0..<20 {
+            if Darwin.kill(grandchildPID, 0) != 0 && errno == ESRCH {
+                stillExists = false
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(!stillExists)
+
+        let leftover = try FileManager.default.contentsOfDirectory(atPath: scratchRoot.path)
+        #expect(leftover.isEmpty)
+    }
+
+    @Test("Cancelling parent Swift Task terminates child process cleanly and deletes temp workspace")
+    func swiftTaskCancellationTerminatesAndCleansUp() async throws {
+        let scratchRoot = try makeIsolatedScratchRoot()
+        defer { try? FileManager.default.removeItem(at: scratchRoot) }
+
+        let verifier = CodeSnippetVerifier(
+            runTimeoutSeconds: 10.0,
+            temporaryDirectoryBase: scratchRoot
+        )
+
+        let start = ContinuousClock.now
+        let task = Task {
+            try await verifier.verify(
+                language: .python,
+                code: "import time\ntime.sleep(10)"
+            )
+        }
+
+        try await Task.sleep(for: .milliseconds(150))
+        task.cancel()
+
+        await #expect(throws: CancellationError.self) {
+            try await task.value
+        }
+
+        let elapsed = ContinuousClock.now - start
+        #expect(elapsed < .seconds(2))
+
+        let leftover = try FileManager.default.contentsOfDirectory(atPath: scratchRoot.path)
+        #expect(leftover.isEmpty)
+    }
+
+    @Test("Read-only chmod 0o500 subdirectory and files inside workDir are still cleaned up")
+    func readOnlyWorkspaceContentsStillCleanedUp() async throws {
+        let scratchRoot = try makeIsolatedScratchRoot()
+        defer { try? FileManager.default.removeItem(at: scratchRoot) }
+
+        let verifier = CodeSnippetVerifier(temporaryDirectoryBase: scratchRoot)
+        let result = try await verifier.verify(
+            language: .python,
+            code: """
+            import os
+            os.makedirs("locked_dir", exist_ok=True)
+            path = os.path.join("locked_dir", "secret.txt")
+            with open(path, "w") as f:
+                f.write("immutable")
+            os.chmod(path, 0o400)
+            os.chmod("locked_dir", 0o500)
+            print("locked-ok")
+            """,
+            expectedOutput: "locked-ok"
+        )
+
+        #expect(result.succeeded)
+        #expect(result.expectedOutputMatched == true)
+
+        let leftover = try FileManager.default.contentsOfDirectory(atPath: scratchRoot.path)
+        #expect(leftover.isEmpty)
+    }
+
+    @Test("Non-finite and out-of-range timeouts clamp safely without trapping")
+    func timeoutBoundsClamping() {
+        let clamped = CodeSnippetVerifier(
+            compileTimeoutSeconds: .nan,
+            runTimeoutSeconds: .infinity
+        )
+        #expect(clamped.compileTimeoutSeconds == CodeSnippetVerifier.defaultCompileTimeoutSeconds)
+        #expect(clamped.runTimeoutSeconds == CodeSnippetVerifier.maxTimeoutSeconds)
+
+        let minClamped = CodeSnippetVerifier(
+            compileTimeoutSeconds: -.infinity,
+            runTimeoutSeconds: 0.0
+        )
+        #expect(minClamped.compileTimeoutSeconds == CodeSnippetVerifier.minTimeoutSeconds)
+        #expect(minClamped.runTimeoutSeconds == CodeSnippetVerifier.minTimeoutSeconds)
     }
 }

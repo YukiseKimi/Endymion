@@ -1,8 +1,7 @@
 import Darwin
 import Foundation
-import Synchronization
 
-/// Result of compiling (for Swift/C) and executing a code snippet in an isolated local sandbox.
+/// Result of compiling (for Swift/C) and executing a code snippet in a Seatbelt-sandboxed local workspace.
 public struct CodeVerificationResult: Sendable, Codable, Equatable {
     public let language: CodeLanguage
     public let succeeded: Bool
@@ -60,12 +59,17 @@ public enum CodeSnippetVerifierError: Error, LocalizedError, Sendable, Equatable
 
 /// Sandboxed local compiler/runner for `verify_code_snippet` supporting Swift, C, and Python.
 ///
-/// Each execution runs inside a fresh ephemeral temporary directory (always removed in `defer`)
-/// with a sanitized minimal environment (`PATH`, `HOME`, `TMPDIR` redirected into the sandbox),
-/// `stdin` attached to `/dev/null`, capped stdout/stderr capture, and non-blocking timeouts.
+/// Each invocation runs inside a fresh `0o700` temporary directory (always removed in `defer`,
+/// even if the snippet marks workspace files read-only), wrapped in a macOS Seatbelt profile
+/// via `/usr/bin/sandbox-exec` that blocks all network access, all writes outside the scratch
+/// workspace, and all reads inside the real user home directory outside the scratch workspace.
+/// Processes spawn in their own process group via `posix_spawn(POSIX_SPAWN_SETPGROUP)` so
+/// timeouts and cancellations cleanly terminate any forked grandchildren.
 public struct CodeSnippetVerifier: Sendable {
     public static let defaultCompileTimeoutSeconds: TimeInterval = 15.0
     public static let defaultRunTimeoutSeconds: TimeInterval = 3.0
+    public static let minTimeoutSeconds: TimeInterval = 0.05
+    public static let maxTimeoutSeconds: TimeInterval = 3600.0
     public static let defaultMaxOutputBytes: Int = 32 * 1024
 
     public let compileTimeoutSeconds: TimeInterval
@@ -73,9 +77,7 @@ public struct CodeSnippetVerifier: Sendable {
     public let maxOutputBytes: Int
     public let temporaryDirectoryBase: URL
 
-    private static let swiftcPath = "/usr/bin/swiftc"
-    private static let clangPath = "/usr/bin/clang"
-    private static let python3Path = "/usr/bin/python3"
+    private static let sandboxExecPath = "/usr/bin/sandbox-exec"
 
     public init(
         compileTimeoutSeconds: TimeInterval = CodeSnippetVerifier.defaultCompileTimeoutSeconds,
@@ -83,8 +85,14 @@ public struct CodeSnippetVerifier: Sendable {
         maxOutputBytes: Int = CodeSnippetVerifier.defaultMaxOutputBytes,
         temporaryDirectoryBase: URL = FileManager.default.temporaryDirectory
     ) {
-        self.compileTimeoutSeconds = max(0.05, compileTimeoutSeconds)
-        self.runTimeoutSeconds = max(0.05, runTimeoutSeconds)
+        self.compileTimeoutSeconds = Self.clampTimeout(
+            compileTimeoutSeconds,
+            fallback: Self.defaultCompileTimeoutSeconds
+        )
+        self.runTimeoutSeconds = Self.clampTimeout(
+            runTimeoutSeconds,
+            fallback: Self.defaultRunTimeoutSeconds
+        )
         self.maxOutputBytes = max(1, maxOutputBytes)
         self.temporaryDirectoryBase = temporaryDirectoryBase
     }
@@ -99,7 +107,7 @@ public struct CodeSnippetVerifier: Sendable {
         )
     }
 
-    /// Compiles (if applicable) and runs `code` in an isolated temporary directory.
+    /// Compiles (if applicable) and runs `code` inside a Seatbelt-sandboxed ephemeral workspace.
     public func verify(
         language: CodeLanguage,
         code: String,
@@ -111,32 +119,56 @@ public struct CodeSnippetVerifier: Sendable {
             expectedOutput: expectedOutput
         ).validate()
 
+        guard FileManager.default.isExecutableFile(atPath: Self.sandboxExecPath) else {
+            throw CodeSnippetVerifierError.executableNotFound(Self.sandboxExecPath)
+        }
+
         let startInstant = ContinuousClock.now
         let rawWorkDir = temporaryDirectoryBase.appendingPathComponent(
             "endymion-verify-\(UUID().uuidString)",
             isDirectory: true
         )
-        try FileManager.default.createDirectory(at: rawWorkDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: rawWorkDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
         let workDir = Self.canonicalRealPath(for: rawWorkDir)
-        defer { try? FileManager.default.removeItem(at: workDir) }
+        _ = Darwin.chmod(workDir.path, 0o700)
+        defer { Self.removeWorkspaceDirectory(at: workDir) }
 
-        let sanitizedEnv: [String: String] = [
+        let realHomePath = Self.canonicalRealPath(
+            for: URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        ).path
+        let seatbeltProfile = Self.makeSeatbeltProfile(
+            workDirPath: workDir.path,
+            realHomePath: realHomePath
+        )
+
+        let toolchain = await ToolchainCache.shared.resolve()
+        let baseEnv: [String: String] = [
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             "HOME": workDir.path,
             "TMPDIR": workDir.path,
             "LANG": "en_US.UTF-8"
         ]
+        var compileEnv = baseEnv
+        if let sdkRoot = toolchain.sdkRoot {
+            compileEnv["SDKROOT"] = sdkRoot
+        }
 
         switch language {
         case .swift:
             return try await verifyCompiled(
                 language: .swift,
-                compilerPath: Self.swiftcPath,
+                compilerPath: toolchain.swiftcPath,
                 sourceFilename: "main.swift",
                 code: code,
                 expectedOutput: expectedOutput,
                 workDir: workDir,
-                environment: sanitizedEnv,
+                compileEnvironment: compileEnv,
+                runEnvironment: baseEnv,
+                seatbeltProfile: seatbeltProfile,
                 startInstant: startInstant
             ) { sourceURL, binaryURL in
                 let moduleCacheURL = workDir.appendingPathComponent("module-cache", isDirectory: true)
@@ -150,12 +182,14 @@ public struct CodeSnippetVerifier: Sendable {
         case .c:
             return try await verifyCompiled(
                 language: .c,
-                compilerPath: Self.clangPath,
+                compilerPath: toolchain.clangPath,
                 sourceFilename: "main.c",
                 code: code,
                 expectedOutput: expectedOutput,
                 workDir: workDir,
-                environment: sanitizedEnv,
+                compileEnvironment: compileEnv,
+                runEnvironment: baseEnv,
+                seatbeltProfile: seatbeltProfile,
                 startInstant: startInstant
             ) { sourceURL, binaryURL in
                 [
@@ -166,20 +200,21 @@ public struct CodeSnippetVerifier: Sendable {
             }
 
         case .python:
-            guard FileManager.default.isExecutableFile(atPath: Self.python3Path) else {
-                throw CodeSnippetVerifierError.executableNotFound(Self.python3Path)
+            let pythonPath = toolchain.python3Path
+            guard FileManager.default.isExecutableFile(atPath: pythonPath) else {
+                throw CodeSnippetVerifierError.executableNotFound(pythonPath)
             }
 
             let sourceURL = workDir.appendingPathComponent("main.py")
             try Data(code.utf8).write(to: sourceURL, options: .atomic)
 
-            let runOutcome = try await ProcessRunner.run(
-                executableURL: URL(fileURLWithPath: Self.python3Path),
+            let runOutcome = try await runSandboxed(
+                executablePath: pythonPath,
                 arguments: ["-I", "-B", sourceURL.path],
+                seatbeltProfile: seatbeltProfile,
                 workingDirectory: workDir,
-                environment: sanitizedEnv,
-                timeoutSeconds: runTimeoutSeconds,
-                maxOutputBytes: maxOutputBytes
+                environment: baseEnv,
+                timeoutSeconds: runTimeoutSeconds
             )
 
             let elapsed = elapsedSeconds(since: startInstant)
@@ -215,7 +250,9 @@ public struct CodeSnippetVerifier: Sendable {
         code: String,
         expectedOutput: String?,
         workDir: URL,
-        environment: [String: String],
+        compileEnvironment: [String: String],
+        runEnvironment: [String: String],
+        seatbeltProfile: String,
         startInstant: ContinuousClock.Instant,
         compilerArguments: (URL, URL) -> [String]
     ) async throws -> CodeVerificationResult {
@@ -227,13 +264,13 @@ public struct CodeSnippetVerifier: Sendable {
         let binaryURL = workDir.appendingPathComponent("snippet")
         try Data(code.utf8).write(to: sourceURL, options: .atomic)
 
-        let compileOutcome = try await ProcessRunner.run(
-            executableURL: URL(fileURLWithPath: compilerPath),
+        let compileOutcome = try await runSandboxed(
+            executablePath: compilerPath,
             arguments: compilerArguments(sourceURL, binaryURL),
+            seatbeltProfile: seatbeltProfile,
             workingDirectory: workDir,
-            environment: environment,
-            timeoutSeconds: compileTimeoutSeconds,
-            maxOutputBytes: maxOutputBytes
+            environment: compileEnvironment,
+            timeoutSeconds: compileTimeoutSeconds
         )
 
         if compileOutcome.timedOut || compileOutcome.exitCode != 0 {
@@ -253,13 +290,13 @@ public struct CodeSnippetVerifier: Sendable {
             )
         }
 
-        let runOutcome = try await ProcessRunner.run(
-            executableURL: binaryURL,
+        let runOutcome = try await runSandboxed(
+            executablePath: binaryURL.path,
             arguments: [],
+            seatbeltProfile: seatbeltProfile,
             workingDirectory: workDir,
-            environment: environment,
-            timeoutSeconds: runTimeoutSeconds,
-            maxOutputBytes: maxOutputBytes
+            environment: runEnvironment,
+            timeoutSeconds: runTimeoutSeconds
         )
 
         let elapsed = elapsedSeconds(since: startInstant)
@@ -287,10 +324,36 @@ public struct CodeSnippetVerifier: Sendable {
         )
     }
 
+    private func runSandboxed(
+        executablePath: String,
+        arguments: [String],
+        seatbeltProfile: String,
+        workingDirectory: URL,
+        environment: [String: String],
+        timeoutSeconds: TimeInterval
+    ) async throws -> ProcessOutcome {
+        try await PosixProcessRunner.run(
+            executablePath: Self.sandboxExecPath,
+            arguments: ["-p", seatbeltProfile, executablePath] + arguments,
+            workingDirectory: workingDirectory,
+            environment: environment,
+            timeoutSeconds: timeoutSeconds,
+            maxOutputBytes: maxOutputBytes
+        )
+    }
+
     private func elapsedSeconds(since start: ContinuousClock.Instant) -> Double {
         let duration = ContinuousClock.now - start
         let components = duration.components
         return Double(components.seconds) + Double(components.attoseconds) / 1e18
+    }
+
+    private static func clampTimeout(_ value: TimeInterval, fallback: TimeInterval) -> TimeInterval {
+        guard !value.isNaN else { return fallback }
+        if value.isInfinite {
+            return value > 0 ? maxTimeoutSeconds : minTimeoutSeconds
+        }
+        return min(max(value, minTimeoutSeconds), maxTimeoutSeconds)
     }
 
     private static func evaluateExpectedOutput(
@@ -310,8 +373,34 @@ public struct CodeSnippetVerifier: Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Builds a Seatbelt profile denying all networking, external writes, and real-home reads
+    /// while permitting reads/writes within `workDirPath`.
+    private static func makeSeatbeltProfile(workDirPath: String, realHomePath: String) -> String {
+        let escapedWorkDir = escapeSeatbeltString(workDirPath)
+        let escapedRealHome = escapeSeatbeltString(realHomePath)
+        return """
+        (version 1)
+        (allow default)
+        (deny network*)
+        (deny file-write*)
+        (allow file-write* (subpath "\(escapedWorkDir)"))
+        (allow file-write-data
+            (literal "/dev/null")
+            (literal "/dev/zero")
+            (literal "/dev/dtracehelper"))
+        (deny file-read* (subpath "\(escapedRealHome)"))
+        (allow file-read* (subpath "\(escapedWorkDir)"))
+        """
+    }
+
+    private static func escapeSeatbeltString(_ path: String) -> String {
+        path
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
     /// Resolves `/var` -> `/private/var` via POSIX `realpath` so `HOME`, `TMPDIR`,
-    /// and `currentDirectoryURL` match `getcwd()` inside child processes.
+    /// Seatbelt paths, and `chdir` match `getcwd()` inside child processes.
     private static func canonicalRealPath(for url: URL) -> URL {
         guard let cPath = Darwin.realpath(url.path, nil) else {
             return url.resolvingSymlinksInPath()
@@ -319,9 +408,116 @@ public struct CodeSnippetVerifier: Sendable {
         defer { free(cPath) }
         return URL(fileURLWithPath: String(cString: cPath), isDirectory: true)
     }
+
+    /// Removes `workDir`, recursively restoring owner permissions if a snippet
+    /// marked files or subdirectories read-only (e.g., `chmod 0o500`).
+    private static func removeWorkspaceDirectory(at url: URL) {
+        let fm = FileManager.default
+        do {
+            try fm.removeItem(at: url)
+        } catch {
+            restoreWritablePermissionsRecursively(at: url)
+            try? fm.removeItem(at: url)
+        }
+    }
+
+    private static func restoreWritablePermissionsRecursively(at directoryURL: URL) {
+        var dirStat = stat()
+        guard Darwin.lstat(directoryURL.path, &dirStat) == 0 else { return }
+        guard (dirStat.st_mode & S_IFMT) == S_IFDIR else { return }
+
+        _ = Darwin.chmod(directoryURL.path, 0o700)
+
+        guard let children = try? FileManager.default.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: nil,
+            options: []
+        ) else {
+            return
+        }
+
+        for child in children {
+            var childStat = stat()
+            guard Darwin.lstat(child.path, &childStat) == 0 else { continue }
+            let fileType = childStat.st_mode & S_IFMT
+            if fileType == S_IFLNK {
+                // Never follow or chmod symlinks.
+                continue
+            } else if fileType == S_IFDIR {
+                restoreWritablePermissionsRecursively(at: child)
+            } else {
+                _ = Darwin.chmod(child.path, 0o600)
+            }
+        }
+    }
 }
 
-// MARK: - Non-Blocking Bounded Subprocess Runner
+// MARK: - Cached Host Toolchain Resolution
+
+/// Resolves real Xcode toolchain binaries once asynchronously via `/usr/bin/xcrun` so sandboxed
+/// runs bypass `/usr/bin/*` xcrun shims (eliminating per-run `xcrun_db` writes and ~1.3s shim
+/// overhead without ever blocking Swift's cooperative thread pool).
+private struct ToolchainPaths: Sendable {
+    let swiftcPath: String
+    let clangPath: String
+    let python3Path: String
+    let sdkRoot: String?
+}
+
+private actor ToolchainCache {
+    static let shared = ToolchainCache()
+
+    private var cached: ToolchainPaths?
+    private var inFlight: Task<ToolchainPaths, Never>?
+
+    func resolve() async -> ToolchainPaths {
+        if let cached {
+            return cached
+        }
+        if let inFlight {
+            return await inFlight.value
+        }
+        let task = Task<ToolchainPaths, Never> {
+            async let swiftc = Self.xcrunQuery(["--find", "swiftc"])
+            async let clang = Self.xcrunQuery(["--find", "clang"])
+            async let python3 = Self.xcrunQuery(["--find", "python3"])
+            async let sdkRoot = Self.xcrunQuery(["--show-sdk-path"])
+            return ToolchainPaths(
+                swiftcPath: await swiftc ?? "/usr/bin/swiftc",
+                clangPath: await clang ?? "/usr/bin/clang",
+                python3Path: await python3 ?? "/usr/bin/python3",
+                sdkRoot: await sdkRoot
+            )
+        }
+        self.inFlight = task
+        let resolved = await task.value
+        self.cached = resolved
+        self.inFlight = nil
+        return resolved
+    }
+
+    private static func xcrunQuery(_ arguments: [String]) async -> String? {
+        let xcrunPath = "/usr/bin/xcrun"
+        guard FileManager.default.isExecutableFile(atPath: xcrunPath) else { return nil }
+
+        let env = ProcessInfo.processInfo.environment
+        let cwd = FileManager.default.temporaryDirectory
+        guard let outcome = try? await PosixProcessRunner.run(
+            executablePath: xcrunPath,
+            arguments: arguments,
+            workingDirectory: cwd,
+            environment: env,
+            timeoutSeconds: 5.0,
+            maxOutputBytes: 4_096
+        ), !outcome.timedOut, outcome.exitCode == 0 else {
+            return nil
+        }
+        let trimmed = outcome.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
+// MARK: - POSIX Process-Group Runner on a Single Serial Queue
 
 private struct ProcessOutcome: Sendable {
     let exitCode: Int32
@@ -332,185 +528,307 @@ private struct ProcessOutcome: Sendable {
     let stderrTruncated: Bool
 }
 
-/// Bounded byte collector that caps retained bytes while still draining the pipe to EOF
-/// so noisy child processes cannot deadlock on a full pipe or OOM the host.
-private final class CappedByteCollector: Sendable {
-    private struct Storage {
-        var data = Data()
-        var truncated = false
+/// Manages a single `posix_spawn`-launched process group entirely on one serial `DispatchQueue`.
+///
+/// `@unchecked Sendable` is safe because all mutable state, `DispatchSource` callbacks,
+/// non-blocking pipe `read`/`close` calls, and `waitpid` reaping execute exclusively on `queue`.
+private final class PosixProcessSession: @unchecked Sendable {
+    private let pid: pid_t
+    private let stdoutFD: Int32
+    private let stderrFD: Int32
+    private let timeoutSeconds: TimeInterval
+    private let maxOutputBytes: Int
+    private let queue: DispatchQueue
+
+    private var stdoutData = Data()
+    private var stderrData = Data()
+    private var stdoutTruncated = false
+    private var stderrTruncated = false
+    private var stdoutClosed = false
+    private var stderrClosed = false
+
+    private var processExited = false
+    private var exitCode: Int32 = -1
+    private var timedOut = false
+    private var cancelled = false
+    private var terminationRequested = false
+    private var completed = false
+
+    private var continuation: CheckedContinuation<ProcessOutcome, Error>?
+    private var stdoutSource: DispatchSourceRead?
+    private var stderrSource: DispatchSourceRead?
+    private var processSource: DispatchSourceProcess?
+    private var timeoutWorkItem: DispatchWorkItem?
+    private var killEscalationWorkItem: DispatchWorkItem?
+    private var postExitDrainWorkItem: DispatchWorkItem?
+
+    init(
+        pid: pid_t,
+        stdoutFD: Int32,
+        stderrFD: Int32,
+        timeoutSeconds: TimeInterval,
+        maxOutputBytes: Int
+    ) {
+        self.pid = pid
+        self.stdoutFD = stdoutFD
+        self.stderrFD = stderrFD
+        self.timeoutSeconds = timeoutSeconds
+        self.maxOutputBytes = maxOutputBytes
+        self.queue = DispatchQueue(
+            label: "dev.endymion.tools.posix-process.\(pid)",
+            qos: .userInitiated
+        )
     }
 
-    private let maxBytes: Int
-    private let storage = Mutex(Storage())
-
-    init(maxBytes: Int) {
-        self.maxBytes = maxBytes
+    /// Arms all `DispatchSource`s and timeout timers on the serial queue immediately after spawn.
+    func arm() {
+        queue.async {
+            self.setupOnQueue()
+        }
     }
 
-    func append(_ chunk: Data) {
-        guard !chunk.isEmpty else { return }
-        storage.withLock { state in
-            let remaining = maxBytes - state.data.count
-            if remaining <= 0 {
-                state.truncated = true
+    /// Attaches the awaiting Swift continuation (resolving immediately if the session already finished).
+    func attach(continuation: CheckedContinuation<ProcessOutcome, Error>) {
+        queue.async {
+            self.continuation = continuation
+            self.tryFinishOnQueue()
+        }
+    }
+
+    /// Requests process-group termination due to Swift `Task` cancellation.
+    func requestCancellation() {
+        queue.async {
+            guard !self.completed else { return }
+            self.cancelled = true
+            self.requestProcessGroupTerminationOnQueue()
+        }
+    }
+
+    private func setupOnQueue() {
+        // Non-blocking stdout read source — fd closed solely in setCancelHandler on this serial queue.
+        let outFD = stdoutFD
+        let outSource = DispatchSource.makeReadSource(fileDescriptor: outFD, queue: queue)
+        outSource.setEventHandler { [weak self] in
+            self?.drainPipeOnQueue(isStdout: true)
+        }
+        outSource.setCancelHandler { [weak self] in
+            _ = Darwin.close(outFD)
+            guard let self else { return }
+            self.stdoutClosed = true
+            self.stdoutSource = nil
+            self.tryFinishOnQueue()
+        }
+        self.stdoutSource = outSource
+        outSource.resume()
+
+        // Non-blocking stderr read source — fd closed solely in setCancelHandler on this serial queue.
+        let errFD = stderrFD
+        let errSource = DispatchSource.makeReadSource(fileDescriptor: errFD, queue: queue)
+        errSource.setEventHandler { [weak self] in
+            self?.drainPipeOnQueue(isStdout: false)
+        }
+        errSource.setCancelHandler { [weak self] in
+            _ = Darwin.close(errFD)
+            guard let self else { return }
+            self.stderrClosed = true
+            self.stderrSource = nil
+            self.tryFinishOnQueue()
+        }
+        self.stderrSource = errSource
+        errSource.resume()
+
+        // Process-exit source — kills any surviving grandchildren in `-pid` before reaping `pid`.
+        let procSource = DispatchSource.makeProcessSource(
+            identifier: pid,
+            eventMask: .exit,
+            queue: queue
+        )
+        procSource.setEventHandler { [weak self] in
+            self?.handleProcessExitEventOnQueue()
+        }
+        procSource.setCancelHandler { [weak self] in
+            self?.processSource = nil
+        }
+        self.processSource = procSource
+        procSource.resume()
+
+        // Schedule strict non-blocking timeout on the same serial queue.
+        let timeoutItem = DispatchWorkItem { [weak self] in
+            guard let self, !self.processExited, !self.completed else { return }
+            self.timedOut = true
+            self.requestProcessGroupTerminationOnQueue()
+        }
+        self.timeoutWorkItem = timeoutItem
+        let timeoutNanos = Int(timeoutSeconds * 1_000_000_000.0)
+        queue.asyncAfter(deadline: .now() + .nanoseconds(timeoutNanos), execute: timeoutItem)
+
+        // Handle the race where an ultra-short process already exited before procSource armed.
+        reapIfAlreadyExitedOnQueue()
+    }
+
+    private func drainPipeOnQueue(isStdout: Bool) {
+        let fd = isStdout ? stdoutFD : stderrFD
+        let source = isStdout ? stdoutSource : stderrSource
+        guard let source else { return }
+
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let bytesRead = Darwin.read(fd, &buffer, buffer.count)
+            if bytesRead > 0 {
+                appendBytesOnQueue(buffer, count: bytesRead, isStdout: isStdout)
+            } else if bytesRead == 0 {
+                // Clean EOF.
+                source.cancel()
+                return
+            } else {
+                let err = errno
+                if err == EINTR {
+                    continue
+                }
+                if err == EAGAIN || err == EWOULDBLOCK {
+                    return
+                }
+                source.cancel()
                 return
             }
-            if chunk.count <= remaining {
-                state.data.append(chunk)
+        }
+    }
+
+    private func appendBytesOnQueue(_ buffer: [UInt8], count: Int, isStdout: Bool) {
+        if isStdout {
+            let remaining = maxOutputBytes - stdoutData.count
+            if remaining <= 0 {
+                stdoutTruncated = true
+            } else if count <= remaining {
+                stdoutData.append(contentsOf: buffer[0..<count])
             } else {
-                state.data.append(chunk.prefix(remaining))
-                state.truncated = true
+                stdoutData.append(contentsOf: buffer[0..<remaining])
+                stdoutTruncated = true
+            }
+        } else {
+            let remaining = maxOutputBytes - stderrData.count
+            if remaining <= 0 {
+                stderrTruncated = true
+            } else if count <= remaining {
+                stderrData.append(contentsOf: buffer[0..<count])
+            } else {
+                stderrData.append(contentsOf: buffer[0..<remaining])
+                stderrTruncated = true
             }
         }
     }
 
-    func snapshot() -> (String, Bool) {
-        storage.withLock { state in
-            (String(decoding: state.data, as: UTF8.self), state.truncated)
+    private func handleProcessExitEventOnQueue() {
+        guard !processExited else { return }
+        // `NOTE_EXIT` has fired so `pid` is already exiting and `pgid == pid` cannot be reused
+        // until reaped. Terminate any surviving forked grandchildren in the process group first,
+        // then reap `pid` with blocking `waitpid(..., 0)` (safe because `NOTE_EXIT` already fired
+        // and avoids the XNU window between `NOTE_EXIT` delivery and `WNOHANG` zombie visibility).
+        _ = Darwin.kill(-pid, SIGKILL)
+        reapProcessOnQueue(blocking: true)
+    }
+
+    private func reapIfAlreadyExitedOnQueue() {
+        reapProcessOnQueue(blocking: false)
+    }
+
+    private func reapProcessOnQueue(blocking: Bool) {
+        guard !processExited else { return }
+
+        var status: Int32 = 0
+        var reaped: pid_t = 0
+        let options: Int32 = blocking ? 0 : WNOHANG
+        repeat {
+            reaped = Darwin.waitpid(pid, &status, options)
+        } while reaped < 0 && errno == EINTR
+
+        guard reaped == pid || (reaped < 0 && errno == ECHILD) else {
+            return
         }
+
+        processExited = true
+        exitCode = reaped == pid ? Self.decodeWaitStatus(status) : -1
+
+        timeoutWorkItem?.cancel()
+        timeoutWorkItem = nil
+        killEscalationWorkItem?.cancel()
+        killEscalationWorkItem = nil
+        processSource?.cancel()
+
+        // Safety fallback in case a grandchild detached its session/pgid and kept a pipe fd open.
+        let graceMs = (timedOut || cancelled) ? 250 : 1_500
+        let drainFallback = DispatchWorkItem { [weak self] in
+            guard let self, !self.completed else { return }
+            self.stdoutSource?.cancel()
+            self.stderrSource?.cancel()
+        }
+        self.postExitDrainWorkItem = drainFallback
+        queue.asyncAfter(deadline: .now() + .milliseconds(graceMs), execute: drainFallback)
+
+        tryFinishOnQueue()
+    }
+
+    private func requestProcessGroupTerminationOnQueue() {
+        guard !terminationRequested, !processExited else { return }
+        terminationRequested = true
+
+        // Signal the entire process group (-pid) so compilers and forked grandchildren terminate.
+        _ = Darwin.kill(-pid, SIGTERM)
+
+        let escalation = DispatchWorkItem { [weak self] in
+            guard let self, !self.processExited else { return }
+            _ = Darwin.kill(-self.pid, SIGKILL)
+        }
+        self.killEscalationWorkItem = escalation
+        queue.asyncAfter(deadline: .now() + .milliseconds(75), execute: escalation)
+    }
+
+    private func tryFinishOnQueue() {
+        guard !completed, processExited, stdoutClosed, stderrClosed, let continuation else {
+            return
+        }
+        completed = true
+        self.continuation = nil
+
+        timeoutWorkItem?.cancel()
+        timeoutWorkItem = nil
+        killEscalationWorkItem?.cancel()
+        killEscalationWorkItem = nil
+        postExitDrainWorkItem?.cancel()
+        postExitDrainWorkItem = nil
+
+        if cancelled && !timedOut {
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+
+        let outcome = ProcessOutcome(
+            exitCode: exitCode,
+            timedOut: timedOut,
+            stdout: String(decoding: stdoutData, as: UTF8.self),
+            stderr: String(decoding: stderrData, as: UTF8.self),
+            stdoutTruncated: stdoutTruncated,
+            stderrTruncated: stderrTruncated
+        )
+        continuation.resume(returning: outcome)
+    }
+
+    /// Decodes POSIX `waitpid` status into normal exit code or `128 + signal`.
+    private static func decodeWaitStatus(_ status: Int32) -> Int32 {
+        let signal = status & 0x7F
+        if signal == 0 {
+            return (status >> 8) & 0xFF
+        }
+        if signal != 0x7F {
+            return 128 + signal
+        }
+        return -1
     }
 }
 
-/// Coordinates Foundation `Process` lifecycle, termination escalation, and Swift async resumption.
-///
-/// `@unchecked Sendable` is safe because all mutable state is isolated inside `Mutex<State>`,
-/// and `process` is only accessed for `terminate()` / `processIdentifier` after launch.
-private final class ProcessLifecycleCoordinator: @unchecked Sendable {
-    private struct State {
-        var terminated = false
-        var timedOut = false
-        var cancelled = false
-        var exitCode: Int32 = -1
-        var exitContinuation: CheckedContinuation<Int32, Never>?
-        var pid: pid_t = 0
-    }
-
-    private let process: Process
-    private let state = Mutex(State())
-    private let controlQueue: DispatchQueue
-
-    init(process: Process, controlQueue: DispatchQueue) {
-        self.process = process
-        self.controlQueue = controlQueue
-    }
-
-    func recordLaunchedPID(_ pid: pid_t) {
-        state.withLock { $0.pid = pid }
-    }
-
-    func handleTermination(exitCode: Int32) {
-        let continuation: CheckedContinuation<Int32, Never>? = state.withLock { s in
-            s.terminated = true
-            s.exitCode = exitCode
-            let cont = s.exitContinuation
-            s.exitContinuation = nil
-            return cont
-        }
-        continuation?.resume(returning: exitCode)
-    }
-
-    func waitForExit() async -> Int32 {
-        await withCheckedContinuation { continuation in
-            let immediateExitCode: Int32? = state.withLock { s in
-                if s.terminated {
-                    return s.exitCode
-                }
-                s.exitContinuation = continuation
-                return nil
-            }
-            if let immediateExitCode {
-                continuation.resume(returning: immediateExitCode)
-            }
-        }
-    }
-
-    func triggerTimeout() {
-        let shouldKill: pid_t? = state.withLock { s in
-            guard !s.terminated else { return nil }
-            s.timedOut = true
-            return s.pid
-        }
-        if let pid = shouldKill {
-            terminateWithEscalation(pid: pid)
-        }
-    }
-
-    func triggerCancellation() {
-        let shouldKill: pid_t? = state.withLock { s in
-            guard !s.terminated else { return nil }
-            s.cancelled = true
-            return s.pid
-        }
-        if let pid = shouldKill {
-            terminateWithEscalation(pid: pid)
-        }
-    }
-
-    func snapshotFlags() -> (timedOut: Bool, cancelled: Bool) {
-        state.withLock { ($0.timedOut, $0.cancelled) }
-    }
-
-    private func terminateWithEscalation(pid: pid_t) {
-        if process.isRunning {
-            process.terminate()
-        } else if pid > 0 {
-            _ = Darwin.kill(pid, SIGTERM)
-        }
-
-        // Escalate to SIGKILL if the process ignores SIGTERM.
-        controlQueue.asyncAfter(deadline: .now() + .milliseconds(75)) { [weak self] in
-            guard let self else { return }
-            let stillAlive = self.state.withLock { !$0.terminated }
-            if stillAlive, pid > 0 {
-                _ = Darwin.kill(pid, SIGKILL)
-            }
-        }
-    }
-}
-
-/// Thread-safe, idempotent wrapper around a pipe's reading `FileHandle` so both the
-/// background drain loop and any timeout fallback can safely close it at most once.
-private final class PipeReadHandle: @unchecked Sendable {
-    private let handle: FileHandle
-    private let closed = Mutex(false)
-
-    init(_ handle: FileHandle) {
-        self.handle = handle
-    }
-
-    func readChunk(maxBytes: Int = 4096) -> Data? {
-        do {
-            return try handle.read(upToCount: maxBytes)
-        } catch {
-            return nil
-        }
-    }
-
-    func closeOnce() {
-        let shouldClose = closed.withLock { alreadyClosed -> Bool in
-            guard !alreadyClosed else { return false }
-            alreadyClosed = true
-            return true
-        }
-        if shouldClose {
-            try? handle.close()
-        }
-    }
-}
-
-private enum ProcessRunner {
-    private static let pipeReaderQueue = DispatchQueue(
-        label: "dev.endymion.tools.pipe-reader",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
-    private static let controlQueue = DispatchQueue(
-        label: "dev.endymion.tools.process-control",
-        qos: .userInitiated
-    )
-
+private enum PosixProcessRunner {
     static func run(
-        executableURL: URL,
+        executablePath: String,
         arguments: [String],
         workingDirectory: URL,
         environment: [String: String],
@@ -519,133 +837,114 @@ private enum ProcessRunner {
     ) async throws -> ProcessOutcome {
         try Task.checkCancellation()
 
-        let process = Process()
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
+        var stdoutFDs: [Int32] = [-1, -1]
+        guard Darwin.pipe(&stdoutFDs) == 0 else {
+            throw CodeSnippetVerifierError.launchFailed(
+                executable: executablePath,
+                detail: "pipe(stdout) failed: \(String(cString: strerror(errno)))"
+            )
+        }
+        configurePipeFDs(readFD: stdoutFDs[0], writeFD: stdoutFDs[1])
 
-        process.executableURL = executableURL
-        process.arguments = arguments
-        process.currentDirectoryURL = workingDirectory
-        process.environment = environment
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
+        var stderrFDs: [Int32] = [-1, -1]
+        guard Darwin.pipe(&stderrFDs) == 0 else {
+            let err = errno
+            _ = Darwin.close(stdoutFDs[0])
+            _ = Darwin.close(stdoutFDs[1])
+            throw CodeSnippetVerifierError.launchFailed(
+                executable: executablePath,
+                detail: "pipe(stderr) failed: \(String(cString: strerror(err)))"
+            )
+        }
+        configurePipeFDs(readFD: stderrFDs[0], writeFD: stderrFDs[1])
 
-        let coordinator = ProcessLifecycleCoordinator(process: process, controlQueue: controlQueue)
-        let stdoutCollector = CappedByteCollector(maxBytes: maxOutputBytes)
-        let stderrCollector = CappedByteCollector(maxBytes: maxOutputBytes)
+        var fileActions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&fileActions)
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
 
-        process.terminationHandler = { finishedProcess in
-            coordinator.handleTermination(exitCode: finishedProcess.terminationStatus)
+        if #available(macOS 26.0, *) {
+            posix_spawn_file_actions_addchdir(&fileActions, workingDirectory.path)
+        } else {
+            posix_spawn_file_actions_addchdir_np(&fileActions, workingDirectory.path)
+        }
+        posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        posix_spawn_file_actions_adddup2(&fileActions, stdoutFDs[1], STDOUT_FILENO)
+        posix_spawn_file_actions_adddup2(&fileActions, stderrFDs[1], STDERR_FILENO)
+
+        var spawnAttr: posix_spawnattr_t?
+        posix_spawnattr_init(&spawnAttr)
+        defer { posix_spawnattr_destroy(&spawnAttr) }
+
+        let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)
+        posix_spawnattr_setflags(&spawnAttr, flags)
+        posix_spawnattr_setpgroup(&spawnAttr, 0)
+
+        var argv: [UnsafeMutablePointer<CChar>?] = ([executablePath] + arguments).map { strdup($0) }
+        argv.append(nil)
+        defer {
+            for ptr in argv where ptr != nil {
+                free(ptr)
+            }
         }
 
-        do {
-            try process.run()
-        } catch {
+        var envp: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") }
+        envp.append(nil)
+        defer {
+            for ptr in envp where ptr != nil {
+                free(ptr)
+            }
+        }
+
+        var childPID: pid_t = 0
+        let spawnResult = Darwin.posix_spawn(
+            &childPID,
+            executablePath,
+            &fileActions,
+            &spawnAttr,
+            &argv,
+            &envp
+        )
+
+        // Parent immediately closes pipe write ends regardless of spawn outcome.
+        _ = Darwin.close(stdoutFDs[1])
+        _ = Darwin.close(stderrFDs[1])
+
+        guard spawnResult == 0 else {
+            _ = Darwin.close(stdoutFDs[0])
+            _ = Darwin.close(stderrFDs[0])
             throw CodeSnippetVerifierError.launchFailed(
-                executable: executableURL.path,
-                detail: error.localizedDescription
+                executable: executablePath,
+                detail: String(cString: strerror(spawnResult))
             )
         }
 
-        coordinator.recordLaunchedPID(process.processIdentifier)
+        let session = PosixProcessSession(
+            pid: childPID,
+            stdoutFD: stdoutFDs[0],
+            stderrFD: stderrFDs[0],
+            timeoutSeconds: timeoutSeconds,
+            maxOutputBytes: maxOutputBytes
+        )
+        session.arm()
 
-        let pipeGroup = DispatchGroup()
-        let stdoutHandle = PipeReadHandle(stdoutPipe.fileHandleForReading)
-        let stderrHandle = PipeReadHandle(stderrPipe.fileHandleForReading)
-
-        drainPipe(stdoutHandle, into: stdoutCollector, group: pipeGroup)
-        drainPipe(stderrHandle, into: stderrCollector, group: pipeGroup)
-
-        let timer = DispatchSource.makeTimerSource(queue: controlQueue)
-        let timeoutNanos = max(1_000_000, Int64(timeoutSeconds * 1_000_000_000))
-        timer.schedule(deadline: .now() + .nanoseconds(Int(timeoutNanos)))
-        timer.setEventHandler {
-            coordinator.triggerTimeout()
-        }
-        timer.resume()
-
-        let exitCode = await withTaskCancellationHandler {
-            await coordinator.waitForExit()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                session.attach(continuation: continuation)
+            }
         } onCancel: {
-            coordinator.triggerCancellation()
-        }
-
-        timer.cancel()
-
-        let flags = coordinator.snapshotFlags()
-        let drainGraceMs = (flags.timedOut || flags.cancelled) ? 250 : 2_000
-        await waitForPipeDrain(
-            group: pipeGroup,
-            handles: [stdoutHandle, stderrHandle],
-            graceMilliseconds: drainGraceMs
-        )
-
-        if flags.cancelled && !flags.timedOut {
-            throw CancellationError()
-        }
-
-        let (stdout, stdoutTruncated) = stdoutCollector.snapshot()
-        let (stderr, stderrTruncated) = stderrCollector.snapshot()
-
-        return ProcessOutcome(
-            exitCode: exitCode,
-            timedOut: flags.timedOut,
-            stdout: stdout,
-            stderr: stderr,
-            stdoutTruncated: stdoutTruncated,
-            stderrTruncated: stderrTruncated
-        )
-    }
-
-    private static func drainPipe(
-        _ handle: PipeReadHandle,
-        into collector: CappedByteCollector,
-        group: DispatchGroup
-    ) {
-        group.enter()
-        pipeReaderQueue.async {
-            defer {
-                handle.closeOnce()
-                group.leave()
-            }
-            while let chunk = handle.readChunk(), !chunk.isEmpty {
-                collector.append(chunk)
-            }
+            session.requestCancellation()
         }
     }
 
-    private static func waitForPipeDrain(
-        group: DispatchGroup,
-        handles: [PipeReadHandle],
-        graceMilliseconds: Int
-    ) async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let resumed = Mutex(false)
-            let resumeOnce: @Sendable () -> Void = {
-                let shouldResume = resumed.withLock { alreadyResumed -> Bool in
-                    guard !alreadyResumed else { return false }
-                    alreadyResumed = true
-                    return true
-                }
-                if shouldResume {
-                    continuation.resume()
-                }
-            }
+    private static func configurePipeFDs(readFD: Int32, writeFD: Int32) {
+        // Prevent parallel posix_spawn invocations from inheriting each other's pipe descriptors.
+        _ = Darwin.fcntl(readFD, F_SETFD, FD_CLOEXEC)
+        _ = Darwin.fcntl(writeFD, F_SETFD, FD_CLOEXEC)
 
-            group.notify(queue: controlQueue) {
-                resumeOnce()
-            }
-
-            controlQueue.asyncAfter(deadline: .now() + .milliseconds(graceMilliseconds)) {
-                let alreadyDone = resumed.withLock { $0 }
-                if !alreadyDone {
-                    for handle in handles {
-                        handle.closeOnce()
-                    }
-                    resumeOnce()
-                }
-            }
+        // Make parent read descriptor non-blocking for DispatchSourceRead draining.
+        let currentFlags = Darwin.fcntl(readFD, F_GETFL, 0)
+        if currentFlags >= 0 {
+            _ = Darwin.fcntl(readFD, F_SETFL, currentFlags | O_NONBLOCK)
         }
     }
 }

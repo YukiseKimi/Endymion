@@ -259,6 +259,60 @@ struct ToolSchemasTests {
         }
     }
 
+    @Test("update_learner_preference validates discrete enum values per field matching EndymionMemory")
+    func learnerPreferenceValueValidationPerField() throws {
+        let validCases: [(LearnerPreferenceField, [String])] = [
+            (.abstractionDirection, ["bottom_up", "top_down"]),
+            (.pacingMode, ["socratic", "guided", "rapid_review"]),
+            (.depthTarget, ["practical_intuition", "engineering_implementation", "cs_rigor_and_proofs"]),
+            (.cognitiveBudget, ["short", "deep_focus"]),
+            (.anchorDomains, ["[\"Swift/iOS\", \"Git\"]"]),
+            (.effectiveAnalogies, ["Cache line as a 64-byte shopping cart"])
+        ]
+
+        for (field, values) in validCases {
+            for value in values {
+                let args = UpdateLearnerPreferenceArguments(
+                    field: field,
+                    value: value,
+                    reason: "Observed during session"
+                )
+                try args.validate()
+            }
+        }
+
+        let invalidCases: [(String, String)] = [
+            ("abstraction_direction", "sideways"),
+            ("pacing_mode", "turbo"),
+            ("depth_target", "phd_thesis"),
+            ("cognitive_budget", "unlimited")
+        ]
+
+        for (fieldName, badValue) in invalidCases {
+            let json = #"{"field":"\#(fieldName)","value":"\#(badValue)","reason":"test"}"#
+            do {
+                _ = try decoder.decode(UpdateLearnerPreferenceArguments.self, fromJSON: json)
+                Issue.record("Expected invalid value '\(badValue)' for field '\(fieldName)' to fail validation")
+            } catch let error as ToolArgumentError {
+                guard case .validationFailed(let tool, let field, let reason) = error else {
+                    Issue.record("Expected validationFailed, got \(error)")
+                    continue
+                }
+                #expect(tool == .updateLearnerPreference)
+                #expect(field == "value")
+                #expect(reason.contains(fieldName))
+            }
+        }
+
+        // Schema documents allowed enum values for Qwen 3.5.
+        let schema = EndymionToolCatalog.schema(for: .updateLearnerPreference)
+        let valueDescription = try #require(schema.function.parameters.properties["value"]?.description)
+        #expect(valueDescription.contains("bottom_up"))
+        #expect(valueDescription.contains("rapid_review"))
+        #expect(valueDescription.contains("cs_rigor_and_proofs"))
+        #expect(valueDescription.contains("deep_focus"))
+    }
+
     @Test("Blank code, title, or body fail strict validate() checks")
     func blankRequiredContentRejected() throws {
         #expect(throws: ToolArgumentError.self) {
