@@ -196,17 +196,25 @@ struct EndymionMigrationsTests {
             content: "Raft prevents split brain by requiring a strict majority quorum for leader election."
         )
         let c2 = DocumentChunk(
+            id: "c-raft-partial",
+            documentID: doc.id,
+            headingPath: "Notes > Miscellaneous",
+            pageNumber: 2,
+            content: "Raft uses replicated logs to synchronize state machines across replicas."
+        )
+        let c3 = DocumentChunk(
             id: "c-vm",
             documentID: doc.id,
             headingPath: "OS > Virtual Memory",
-            pageNumber: 2,
-            content: "Virtual memory translates virtual addresses using page tables and a TLB."
+            pageNumber: 3,
+            content: "Virtual memory translates virtual addresses via page tables with TLB caching."
         )
-        try store.saveStudyDocument(doc, chunks: [c1, c2])
+        try store.saveStudyDocument(doc, chunks: [c2, c1, c3])
 
-        // Queries with FTS5 operators & C++/punctuated syntax must not throw syntax errors.
+        // Queries with FTS5 operators & C++/punctuated syntax must not throw syntax errors,
+        // and multi-term + heading matches must strictly outrank partial content-only matches.
         let hits = try store.searchChunksFTS(query: "How AND NOT Raft: split-brain C++ (quorum)?")
-        #expect(hits.first?.id == "c-raft")
+        #expect(hits.map(\.id) == ["c-raft", "c-raft-partial"])
 
         // Punctuation-only or empty queries return empty results safely.
         #expect(try store.searchChunksFTS(query: "   --- ::: +++ ").isEmpty)

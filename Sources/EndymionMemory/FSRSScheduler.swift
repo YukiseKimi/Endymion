@@ -80,10 +80,16 @@ public struct FSRSScheduler: Sendable, Equatable {
 
     /// Computes estimated recall probability `R(t, S)` on `[0.0, 1.0]`.
     public func retrievability(elapsedDays: Double, stability: Double) -> Double {
-        guard stability.isFinite, stability > 0.0, elapsedDays.isFinite else {
+        guard !stability.isNaN, stability > 0.0, !elapsedDays.isNaN else {
             return 0.0
         }
         if elapsedDays <= 0.0 {
+            return 1.0
+        }
+        if elapsedDays.isInfinite {
+            return 0.0
+        }
+        if stability.isInfinite {
             return 1.0
         }
         let base = 1.0 + Self.factor * (elapsedDays / stability)
@@ -123,7 +129,7 @@ public struct FSRSScheduler: Sendable, Equatable {
         highConfidenceError: Bool = false
     ) -> FSRSScheduleResult {
         let safeRetention = clampRetention(desiredRetention)
-        let isInitialReview = card.reps <= 0 || !card.fsrsStability.isFinite || card.fsrsStability <= 0.0
+        let isInitialReview = card.reps <= 0 || card.fsrsStability.isNaN || card.fsrsStability <= 0.0
 
         let priorRetrievability: Double
         var newStability: Double
@@ -135,7 +141,7 @@ public struct FSRSScheduler: Sendable, Equatable {
             newDifficulty = initialDifficulty(for: rating)
         } else {
             let currentStability = clampStability(card.fsrsStability)
-            let currentDifficulty = card.fsrsDifficulty.isFinite
+            let currentDifficulty = !card.fsrsDifficulty.isNaN
                 ? clampDifficulty(card.fsrsDifficulty)
                 : initialDifficulty(for: rating)
 
@@ -255,21 +261,21 @@ public struct FSRSScheduler: Sendable, Equatable {
     }
 
     private func clampDifficulty(_ value: Double) -> Double {
-        guard value.isFinite else {
+        guard !value.isNaN else {
             return (Self.minimumDifficulty + Self.maximumDifficulty) / 2.0
         }
         return min(max(value, Self.minimumDifficulty), Self.maximumDifficulty)
     }
 
     private func clampStability(_ value: Double) -> Double {
-        guard value.isFinite, value > 0.0 else {
+        guard !value.isNaN, value > 0.0 else {
             return Self.minimumStability
         }
         return min(max(value, Self.minimumStability), Self.maximumIntervalDays)
     }
 
     private func clampRetention(_ value: Double) -> Double {
-        guard value.isFinite else {
+        guard !value.isNaN else {
             return Self.defaultDesiredRetention
         }
         return min(max(value, 0.5), 0.99)

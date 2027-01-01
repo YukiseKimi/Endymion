@@ -27,6 +27,7 @@ public final class EndymionDatabase: Sendable {
     private static func makeConfiguration(enableWAL: Bool) -> Configuration {
         var config = Configuration()
         config.foreignKeysEnabled = true
+        config.busyMode = .timeout(5.0)
         config.prepareDatabase { db in
             if enableWAL {
                 try db.execute(sql: "PRAGMA journal_mode = WAL")

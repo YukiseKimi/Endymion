@@ -95,6 +95,25 @@ struct ConceptDAGTests {
         #expect(ids == ["atomics", "condvar", "mutex", "monitor"])
     }
 
+    @Test("Domain-filtered topological order preserves cross-domain transitive prerequisites")
+    func topologicalOrderPreservesCrossDomainTransitivePrerequisites() throws {
+        let store = try makeStore()
+        // Titles deliberately sort B ("A-Context Switch") before A ("Z-Interrupts") alphabetically,
+        // so only preserving the cross-domain chain A (OS) -> X (Hardware) -> B (OS) yields [A, B].
+        try store.upsertConcept(ConceptNode(id: "a", domain: "OS", title: "Z-Interrupts"))
+        try store.upsertConcept(ConceptNode(id: "x", domain: "Hardware", title: "CPU Privilege Rings"))
+        try store.upsertConcept(ConceptNode(id: "b", domain: "OS", title: "A-Context Switch"))
+
+        try store.addEdge(ConceptEdge(fromConceptID: "a", toConceptID: "x", relationType: .prerequisiteOf))
+        try store.addEdge(ConceptEdge(fromConceptID: "x", toConceptID: "b", relationType: .prerequisiteOf))
+
+        let osOrder = try store.topologicalOrder(forDomain: "OS")
+        #expect(osOrder.map(\.id) == ["a", "b"])
+
+        let fullOrder = try store.topologicalOrder()
+        #expect(fullOrder.map(\.id) == ["a", "x", "b"])
+    }
+
     @Test("Concept search matches title, domain, summary, and escapes LIKE wildcards")
     func searchConceptsEscapesLikeMetacharacters() throws {
         let store = try makeStore()

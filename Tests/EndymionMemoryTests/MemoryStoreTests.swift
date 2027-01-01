@@ -414,4 +414,146 @@ struct MemoryStoreTests {
         #expect(try store.fetchReviewCard(forConcept: "hb") != nil)
         #expect(try store.fetchConcept(id: "hb")?.masteryScore == 0.75)
     }
+
+    @Test("Corrupt learner_profile rows throw MemoryStoreError.corruptRecord instead of trapping")
+    func corruptLearnerProfileThrowsTypedError() throws {
+        struct CorruptCase {
+            let id: String
+            let anchorJSON: String
+            let pacingMode: String
+            let analogiesJSON: String
+            let updatedAt: String
+        }
+
+        let cases: [CorruptCase] = [
+            CorruptCase(
+                id: "bad-date",
+                anchorJSON: "[]",
+                pacingMode: "socratic",
+                analogiesJSON: "[]",
+                updatedAt: "not-a-valid-datetime"
+            ),
+            CorruptCase(
+                id: "bad-enum",
+                anchorJSON: "[]",
+                pacingMode: "turbo_mode",
+                analogiesJSON: "[]",
+                updatedAt: "2023-11-14 22:13:20.000"
+            ),
+            CorruptCase(
+                id: "bad-anchor-json",
+                anchorJSON: "{not-json",
+                pacingMode: "socratic",
+                analogiesJSON: "[]",
+                updatedAt: "2023-11-14 22:13:20.000"
+            ),
+            CorruptCase(
+                id: "bad-analogies-json",
+                anchorJSON: "[]",
+                pacingMode: "socratic",
+                analogiesJSON: #"{"not":"an-array"}"#,
+                updatedAt: "2023-11-14 22:13:20.000"
+            )
+        ]
+
+        let store = try makeStore()
+        for testCase in cases {
+            try store.database.dbQueue.write { db in
+                try db.execute(
+                    sql: """
+                        INSERT INTO learner_profile (
+                            id, anchor_domains_json, abstraction_direction, pacing_mode,
+                            depth_target, cognitive_budget, effective_analogies_json, updated_at
+                        ) VALUES (?, ?, 'bottom_up', ?, 'engineering_implementation', 'deep_focus', ?, ?)
+                        """,
+                    arguments: [
+                        testCase.id,
+                        testCase.anchorJSON,
+                        testCase.pacingMode,
+                        testCase.analogiesJSON,
+                        testCase.updatedAt
+                    ]
+                )
+            }
+
+            let thrownError = #expect(throws: MemoryStoreError.self) {
+                try store.database.dbQueue.read { db in
+                    _ = try LearnerProfile.fetchOne(db, key: testCase.id)
+                }
+            }
+            if case let .corruptRecord(table, _) = thrownError {
+                #expect(table == LearnerProfile.databaseTableName)
+            } else {
+                Issue.record("Expected corruptRecord for case '\(testCase.id)', got \(String(describing: thrownError))")
+            }
+        }
+    }
+
+    @Test("Gold JSONL export omits empty tool_calls arrays and rejects malformed or non-array tool_calls_json")
+    func goldExportValidatesToolCallsJSON() throws {
+        // Empty array "[]" should omit the "tool_calls" key from the exported message.
+        do {
+            let store = try makeStore()
+            let profile = try store.fetchOrCreateDefaultProfile(now: baseTime)
+            let session = TutorSession(
+                id: "s-empty-tools",
+                profileID: profile.id,
+                topicGoal: "Empty tools",
+                modelID: "Qwen3.5-4B",
+                startedAt: baseTime
+            )
+            try store.createSession(session)
+            try store.appendTurn(
+                TutorTurn(
+                    id: "t-empty-tools",
+                    sessionID: session.id,
+                    role: .assistant,
+                    content: "Plain response with no tool calls.",
+                    toolCallsJSON: "[]",
+                    isGoldExample: true,
+                    createdAt: baseTime
+                )
+            )
+
+            let jsonl = try store.exportGoldSessionsJSONL()
+            let parsed = try #require(try JSONSerialization.jsonObject(with: Data(jsonl.utf8)) as? [String: Any])
+            let messages = try #require(parsed["messages"] as? [[String: Any]])
+            #expect(messages.count == 1)
+            #expect(messages[0]["tool_calls"] == nil)
+        }
+
+        // Malformed JSON or non-array / non-object elements must throw corruptRecord.
+        for badPayload in ["{broken", "null", "{}", "42", "[1, 2]", #"["not-an-object"]"#] {
+            let store = try makeStore()
+            let profile = try store.fetchOrCreateDefaultProfile(now: baseTime)
+            let session = TutorSession(
+                id: "s-bad-tools",
+                profileID: profile.id,
+                topicGoal: "Bad tools",
+                modelID: "Qwen3.5-4B",
+                startedAt: baseTime
+            )
+            try store.createSession(session)
+            try store.appendTurn(
+                TutorTurn(
+                    id: "t-bad-tools",
+                    sessionID: session.id,
+                    role: .assistant,
+                    content: "Reply",
+                    toolCallsJSON: badPayload,
+                    isGoldExample: true,
+                    createdAt: baseTime
+                )
+            )
+
+            let thrownError = #expect(throws: MemoryStoreError.self) {
+                _ = try store.exportGoldSessionsJSONL()
+            }
+            if case let .corruptRecord(table, _) = thrownError {
+                #expect(table == TutorTurn.databaseTableName)
+            } else {
+                Issue.record("Expected corruptRecord for payload '\(badPayload)', got \(String(describing: thrownError))")
+            }
+        }
+    }
 }

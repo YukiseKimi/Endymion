@@ -108,34 +108,38 @@ public struct LearnerProfile: Codable, FetchableRecord, PersistableRecord, Senda
     }
 
     public init(row: Row) throws {
-        guard let id: String = row["id"] else {
-            throw MemoryStoreError.corruptRecord(table: Self.databaseTableName, detail: "Missing id")
+        let id = try Self.decodeColumn(String.self, from: row, column: "id")
+        let anchorDomainsJSON = try Self.decodeColumn(String.self, from: row, column: "anchor_domains_json")
+        let abstractionRaw = try Self.decodeColumn(String.self, from: row, column: "abstraction_direction")
+        guard let abstractionDirection = AbstractionDirection(rawValue: abstractionRaw) else {
+            throw MemoryStoreError.corruptRecord(
+                table: Self.databaseTableName,
+                detail: "Invalid abstraction_direction '\(abstractionRaw)'"
+            )
         }
-        guard let anchorDomainsJSON: String = row["anchor_domains_json"] else {
-            throw MemoryStoreError.corruptRecord(table: Self.databaseTableName, detail: "Missing anchor_domains_json")
+        let pacingRaw = try Self.decodeColumn(String.self, from: row, column: "pacing_mode")
+        guard let pacingMode = PacingMode(rawValue: pacingRaw) else {
+            throw MemoryStoreError.corruptRecord(
+                table: Self.databaseTableName,
+                detail: "Invalid pacing_mode '\(pacingRaw)'"
+            )
         }
-        guard let abstractionRaw: String = row["abstraction_direction"],
-              let abstractionDirection = AbstractionDirection(rawValue: abstractionRaw) else {
-            throw MemoryStoreError.corruptRecord(table: Self.databaseTableName, detail: "Invalid abstraction_direction")
+        let depthRaw = try Self.decodeColumn(String.self, from: row, column: "depth_target")
+        guard let depthTarget = DepthTarget(rawValue: depthRaw) else {
+            throw MemoryStoreError.corruptRecord(
+                table: Self.databaseTableName,
+                detail: "Invalid depth_target '\(depthRaw)'"
+            )
         }
-        guard let pacingRaw: String = row["pacing_mode"],
-              let pacingMode = PacingMode(rawValue: pacingRaw) else {
-            throw MemoryStoreError.corruptRecord(table: Self.databaseTableName, detail: "Invalid pacing_mode")
+        let budgetRaw = try Self.decodeColumn(String.self, from: row, column: "cognitive_budget")
+        guard let cognitiveBudget = CognitiveBudget(rawValue: budgetRaw) else {
+            throw MemoryStoreError.corruptRecord(
+                table: Self.databaseTableName,
+                detail: "Invalid cognitive_budget '\(budgetRaw)'"
+            )
         }
-        guard let depthRaw: String = row["depth_target"],
-              let depthTarget = DepthTarget(rawValue: depthRaw) else {
-            throw MemoryStoreError.corruptRecord(table: Self.databaseTableName, detail: "Invalid depth_target")
-        }
-        guard let budgetRaw: String = row["cognitive_budget"],
-              let cognitiveBudget = CognitiveBudget(rawValue: budgetRaw) else {
-            throw MemoryStoreError.corruptRecord(table: Self.databaseTableName, detail: "Invalid cognitive_budget")
-        }
-        guard let analogiesJSON: String = row["effective_analogies_json"] else {
-            throw MemoryStoreError.corruptRecord(table: Self.databaseTableName, detail: "Missing effective_analogies_json")
-        }
-        guard let updatedAt: Date = row["updated_at"] else {
-            throw MemoryStoreError.corruptRecord(table: Self.databaseTableName, detail: "Missing updated_at")
-        }
+        let analogiesJSON = try Self.decodeColumn(String.self, from: row, column: "effective_analogies_json")
+        let updatedAt = try Self.decodeColumn(Date.self, from: row, column: "updated_at")
 
         let decoder = Self.makeJSONDecoder()
         let anchorDomains: [String]
@@ -166,6 +170,21 @@ public struct LearnerProfile: Codable, FetchableRecord, PersistableRecord, Senda
         self.cognitiveBudget = cognitiveBudget
         self.effectiveAnalogies = effectiveAnalogies
         self.updatedAt = updatedAt
+    }
+
+    private static func decodeColumn<T: DatabaseValueConvertible>(
+        _ type: T.Type,
+        from row: Row,
+        column: String
+    ) throws -> T {
+        do {
+            return try row.decode(type, forColumn: column)
+        } catch {
+            throw MemoryStoreError.corruptRecord(
+                table: Self.databaseTableName,
+                detail: "Invalid or missing column '\(column)': \(error.localizedDescription)"
+            )
+        }
     }
 
     public func encode(to container: inout PersistenceContainer) throws {

@@ -172,30 +172,89 @@ struct FSRSSchedulerTests {
         #expect(abs(hyperLapse.intervalDays - normalLapse.intervalDays * scheduler.hypercorrectionFactor) < 1e-9)
     }
 
-    @Test("Floating-point guards protect against NaN, negative stability, and backwards clock skew")
-    func guardsAgainstCorruptInputsAndClockSkew() {
-        let corrupt = ReviewCard(
-            id: "corrupt",
-            conceptID: "c-bad",
-            fsrsStability: .nan,
+    @Test("Floating-point guards handle NaN/negative stability and NaN retention safely")
+    func guardsAgainstNaNAndNegativeStability() {
+        for badStability in [Double.nan, -5.0, 0.0] {
+            let corrupt = ReviewCard(
+                id: "corrupt-s",
+                conceptID: "c-bad-s",
+                fsrsStability: badStability,
+                fsrsDifficulty: 5.0,
+                reps: 3,
+                lapses: 0,
+                dueAt: baseline,
+                lastReviewAt: baseline.addingTimeInterval(-86_400)
+            )
+            let result = scheduler.schedule(
+                card: corrupt,
+                rating: .good,
+                now: baseline,
+                desiredRetention: .nan
+            )
+            #expect(result.card.fsrsStability.isFinite && result.card.fsrsStability > 0.0)
+            #expect(result.card.fsrsDifficulty.isFinite && (1.0...10.0).contains(result.card.fsrsDifficulty))
+            #expect(result.intervalDays.isFinite && result.intervalDays >= 0.0)
+            #expect(result.retrievability == 0.0)
+        }
+    }
+
+    @Test("Learned card handles corrupt difficulty (+inf/NaN), +inf stability, and backwards clock skew")
+    func guardsLearnedCardCorruptDifficultyAndClockSkew() {
+        let futureLastReview = baseline.addingTimeInterval(10 * 86_400)
+
+        // +infinity difficulty clamps to 10.0 (upper bound) rather than resetting to midpoint 5.5.
+        let infDifficultyCard = ReviewCard(
+            id: "inf-d",
+            conceptID: "c-inf-d",
+            fsrsStability: 5.0,
             fsrsDifficulty: .infinity,
             reps: 3,
             lapses: 0,
             dueAt: baseline,
-            lastReviewAt: baseline.addingTimeInterval(3_600) // future relative to `now`
+            lastReviewAt: futureLastReview
         )
+        let infResult = scheduler.schedule(card: infDifficultyCard, rating: .again, now: baseline)
+        #expect(infResult.retrievability == 1.0)
+        #expect(infResult.card.fsrsDifficulty > 9.9 && infResult.card.fsrsDifficulty <= 10.0)
+        #expect(infResult.card.fsrsStability.isFinite && infResult.card.fsrsStability > 0.0)
+        #expect(infResult.intervalDays.isFinite && infResult.intervalDays >= 0.0)
 
-        let result = scheduler.schedule(
-            card: corrupt,
-            rating: .good,
-            now: baseline,
-            desiredRetention: .nan
+        // NaN difficulty falls back safely while keeping learned stability and clamping negative elapsed time.
+        let nanDifficultyCard = ReviewCard(
+            id: "nan-d",
+            conceptID: "c-nan-d",
+            fsrsStability: 5.0,
+            fsrsDifficulty: .nan,
+            reps: 3,
+            lapses: 0,
+            dueAt: baseline,
+            lastReviewAt: futureLastReview
         )
+        let nanResult = scheduler.schedule(card: nanDifficultyCard, rating: .good, now: baseline)
+        #expect(nanResult.retrievability == 1.0)
+        #expect(nanResult.card.fsrsDifficulty.isFinite && (1.0...10.0).contains(nanResult.card.fsrsDifficulty))
+        #expect(nanResult.card.fsrsStability.isFinite && nanResult.card.fsrsStability > 0.0)
 
-        #expect(result.card.fsrsStability.isFinite && result.card.fsrsStability > 0.0)
-        #expect(result.card.fsrsDifficulty.isFinite && (1.0...10.0).contains(result.card.fsrsDifficulty))
-        #expect(result.intervalDays.isFinite && result.intervalDays >= 0.0)
-        #expect(result.retrievability.isFinite && (0.0...1.0).contains(result.retrievability))
+        // +infinity stability clamps to maximumIntervalDays rather than collapsing to minimumStability.
+        let infStabilityCard = ReviewCard(
+            id: "inf-s",
+            conceptID: "c-inf-s",
+            fsrsStability: .infinity,
+            fsrsDifficulty: 5.0,
+            reps: 3,
+            lapses: 0,
+            dueAt: baseline,
+            lastReviewAt: baseline.addingTimeInterval(-86_400)
+        )
+        let infStabilityResult = scheduler.schedule(card: infStabilityCard, rating: .good, now: baseline)
+        #expect(infStabilityResult.card.fsrsStability == FSRSScheduler.maximumIntervalDays)
+        #expect(abs(infStabilityResult.intervalDays - FSRSScheduler.maximumIntervalDays) < 1e-6)
+    }
+
+    @Test("Retrievability clamps negative elapsed days to 1.0")
+    func retrievabilityClampsNegativeElapsedDays() {
+        #expect(scheduler.retrievability(elapsedDays: -5.0, stability: 5.0) == 1.0)
+        #expect(scheduler.retrievability(elapsedDays: -0.001, stability: 0.5) == 1.0)
     }
 
     @Test("Same-day review updates stability via FSRS-5 short-term rule")

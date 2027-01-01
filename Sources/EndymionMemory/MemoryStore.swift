@@ -382,20 +382,11 @@ public struct MemoryStore: Sendable {
     }
 
     /// Computes a deterministic topological study order (prerequisites before dependents)
-    /// using Kahn's algorithm for the given domain, or across all domains when `domain == nil`.
+    /// using Kahn's algorithm on the full prerequisite DAG, then filtering by `domain` when
+    /// specified so cross-domain transitive prerequisites are preserved.
     public func topologicalOrder(forDomain domain: String? = nil) throws -> [ConceptNode] {
         let (nodes, edges): ([ConceptNode], [ConceptEdge]) = try database.dbQueue.read { db in
-            let fetchedNodes: [ConceptNode]
-            if let domain {
-                fetchedNodes = try ConceptNode.fetchAll(
-                    db,
-                    sql: "SELECT * FROM concept_node WHERE domain = ?",
-                    arguments: [domain]
-                )
-            } else {
-                fetchedNodes = try ConceptNode.fetchAll(db, sql: "SELECT * FROM concept_node")
-            }
-
+            let fetchedNodes = try ConceptNode.fetchAll(db, sql: "SELECT * FROM concept_node")
             let fetchedEdges = try ConceptEdge.fetchAll(
                 db,
                 sql: "SELECT * FROM concept_edge WHERE relation_type = ?",
@@ -420,7 +411,7 @@ public struct MemoryStore: Sendable {
             guard let lhs = nodeByID[lhsID], let rhs = nodeByID[rhsID] else {
                 return lhsID < rhsID
             }
-            let titleCompare = lhs.title.localizedCaseInsensitiveCompare(rhs.title)
+            let titleCompare = lhs.title.caseInsensitiveCompare(rhs.title)
             if titleCompare != .orderedSame {
                 return titleCompare == .orderedAscending
             }
@@ -437,22 +428,29 @@ public struct MemoryStore: Sendable {
                 ordered.append(node)
             }
 
+            var addedReadyNode = false
             for nextID in adjacency[currentID] ?? [] {
                 guard let remaining = inDegree[nextID] else { continue }
                 let updated = remaining - 1
                 inDegree[nextID] = updated
                 if updated == 0 {
                     ready.append(nextID)
-                    ready.sort(by: sortOrder)
+                    addedReadyNode = true
                 }
+            }
+            if addedReadyNode {
+                ready.sort(by: sortOrder)
             }
         }
 
         if ordered.count != nodes.count {
-            let cyclicID = inDegree.first(where: { $0.value > 0 })?.key ?? "unknown"
+            let cyclicID = inDegree.filter { $0.value > 0 }.keys.min() ?? "unknown"
             throw MemoryStoreError.cycleDetected(fromConceptID: cyclicID, toConceptID: cyclicID)
         }
 
+        if let domain {
+            return ordered.filter { $0.domain == domain }
+        }
         return ordered
     }
 
@@ -812,17 +810,19 @@ public struct MemoryStore: Sendable {
                     effectiveContent = turn.content
                 }
 
-                let parsedToolCalls: JSONValue?
+                let parsedToolCalls: [[String: JSONValue]]?
                 if let rawTools = turn.toolCallsJSON?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !rawTools.isEmpty {
+                    let decodedCalls: [[String: JSONValue]]
                     do {
-                        parsedToolCalls = try decoder.decode(JSONValue.self, from: Data(rawTools.utf8))
+                        decodedCalls = try decoder.decode([[String: JSONValue]].self, from: Data(rawTools.utf8))
                     } catch {
                         throw MemoryStoreError.corruptRecord(
                             table: TutorTurn.databaseTableName,
-                            detail: "Malformed tool_calls_json on turn '\(turn.id)': \(error.localizedDescription)"
+                            detail: "Malformed tool_calls_json on turn '\(turn.id)' (expected JSON array of objects): \(error.localizedDescription)"
                         )
                     }
+                    parsedToolCalls = decodedCalls.isEmpty ? nil : decodedCalls
                 } else {
                     parsedToolCalls = nil
                 }
@@ -904,7 +904,7 @@ private struct GoldJSONLConversation: Encodable, Sendable {
 private struct GoldJSONLMessage: Encodable, Sendable {
     let role: String
     let content: String
-    let toolCalls: JSONValue?
+    let toolCalls: [[String: JSONValue]]?
 
     enum CodingKeys: String, CodingKey {
         case role
