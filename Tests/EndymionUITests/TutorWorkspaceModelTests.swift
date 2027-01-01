@@ -6,19 +6,36 @@ import EndymionRAG
 import EndymionTools
 import EndymionUI
 import Foundation
+import Synchronization
 import Testing
 
 // MARK: - Headless Mock Inference Engine for UI Model Tests
 
 private actor UIMockInferenceEngine: InferenceEngine {
+    typealias Handler = @Sendable (Int, InferenceTurnRequest, (@Sendable (String) -> Void)?) async throws -> InferenceTurnResponse
+
     let label: String
-    private let responses: [InferenceTurnResponse]
+    private let handler: Handler
     private var callIndex = 0
     private var requests: [InferenceTurnRequest] = []
+    private var unloadCount = 0
 
     init(label: String = "default", responses: [InferenceTurnResponse]) {
         self.label = label
-        self.responses = responses
+        self.handler = { index, _, onChunk in
+            let response = index < responses.count
+                ? responses[index]
+                : InferenceTurnResponse(answerText: "[\(label)] Fallback reply?")
+            if !response.answerText.isEmpty {
+                onChunk?(response.answerText)
+            }
+            return response
+        }
+    }
+
+    init(label: String = "custom", handler: @escaping Handler) {
+        self.label = label
+        self.handler = handler
     }
 
     func generateTurn(
@@ -30,22 +47,25 @@ private actor UIMockInferenceEngine: InferenceEngine {
         callIndex += 1
         requests.append(request)
 
-        let response = index < responses.count
-            ? responses[index]
-            : InferenceTurnResponse(answerText: "[\(label)] Fallback reply?")
+        let response = try await handler(index, request, onChunk)
         if !response.reasoningText.isEmpty {
             onReasoning?(response.reasoningText)
-        }
-        if !response.answerText.isEmpty {
-            onChunk?(response.answerText)
         }
         return response
     }
 
     func handleMemoryPressure(_ level: MemoryPressureLevel) async {}
 
+    func unload() async {
+        unloadCount += 1
+    }
+
     func recordedRequests() -> [InferenceTurnRequest] {
         requests
+    }
+
+    func recordedUnloadCount() -> Int {
+        unloadCount
     }
 }
 
@@ -263,6 +283,17 @@ struct TutorWorkspaceModelTests {
         let requests9B = await engine9B.recordedRequests()
         #expect(requests9B.count == 1)
         #expect(requests9B[0].toolNames.contains("fetch_latest_docs"))
+        // Rebuilt orchestrator MUST preserve Turn 1 conversation history across policy + model switches!
+        #expect(requests9B[0].conversationHistory.count == 2)
+        #expect(requests9B[0].conversationHistory[0] == .user("Explain Swift actor isolation."))
+        #expect(requests9B[0].conversationHistory[1] == .assistant("Reply from Fast 4B"))
+
+        // Previous 4B engine must have unload() invoked to free unified RAM before loading 9B!
+        for _ in 0..<20 {
+            if await engine4B.recordedUnloadCount() > 0 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await engine4B.recordedUnloadCount() >= 1)
 
         // Both Turn 1 (4B) and Turn 2 (9B) remain persisted in SQLite (no cascade wipe on orchestrator rebuild!)
         let persistedTurns = try store.turns(forSession: session.id)
@@ -427,5 +458,204 @@ struct TutorWorkspaceModelTests {
         #expect(parsed.rows[1] == ["Atomic CAS", "Lock-free", "No"])
 
         #expect(MarkdownTableParser.parse("Just plain monospace text without table separators.") == nil)
+    }
+
+    @Test("Turn-1 double-tap sendMessage rejects overlapping sends immediately without corrupting state")
+    func turnOneDoubleTapConcurrencyRejectedCleanly() async throws {
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+
+        let (enteredStream, enteredCont) = AsyncStream<Void>.makeStream()
+        let slowEngine = UIMockInferenceEngine(label: "slow") { _, _, onChunk in
+            enteredCont.yield()
+            try await Task.sleep(for: .milliseconds(120))
+            onChunk?("First reply")
+            return InferenceTurnResponse(answerText: "First reply")
+        }
+
+        let model = TutorWorkspaceModel(memoryStore: store, ragPipeline: rag, engine: slowEngine)
+        try await model.loadInitialState()
+
+        // Launch Turn 1 (auto-creating a session!) without awaiting immediately
+        let firstTask = Task { @MainActor in
+            try await model.sendMessage("First question")
+        }
+        for await _ in enteredStream {
+            break
+        }
+
+        #expect(model.isSending == true)
+
+        // Second concurrent send MUST fail with turnAlreadyInFlight
+        await #expect(throws: TutorWorkspaceError.turnAlreadyInFlight) {
+            _ = try await model.sendMessage("Double-tap question")
+        }
+
+        let firstResult = try await firstTask.value
+        #expect(firstResult.answerText == "First reply")
+        #expect(model.isSending == false)
+        #expect(model.messages.count == 2)
+    }
+
+    @Test("Mid-stream startNewSession and selectModelPreset cancel active send and block stale mutations")
+    func midStreamSessionResetAndModelSwitchCancelActiveSend() async throws {
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+
+        let (enteredStream, enteredCont) = AsyncStream<Void>.makeStream()
+        let slowEngine = UIMockInferenceEngine(label: "slow") { _, _, onChunk in
+            onChunk?("Stale chunk...")
+            enteredCont.yield()
+            try await Task.sleep(for: .seconds(5))
+            return InferenceTurnResponse(answerText: "Stale final reply")
+        }
+
+        let model = TutorWorkspaceModel(memoryStore: store, ragPipeline: rag, engine: slowEngine)
+        try await model.loadInitialState()
+        _ = try await model.startNewSession(topicGoal: "Old Topic", conceptID: "old-topic")
+
+        let sendTask = Task { @MainActor in
+            try await model.sendMessage("Start slow turn")
+        }
+        for await _ in enteredStream {
+            break
+        }
+
+        // Start a brand-new session mid-stream
+        let newSession = try await model.startNewSession(topicGoal: "Fresh Topic", conceptID: "fresh-topic")
+        #expect(model.activeSession?.id == newSession.id)
+        #expect(model.isSending == false)
+        #expect(model.streamingAnswerText.isEmpty)
+        #expect(model.messages.isEmpty)
+
+        // Cancelled send throws CancellationError and NEVER leaks stale messages into Fresh Topic
+        do {
+            _ = try await sendTask.value
+            Issue.record("Expected CancellationError when session reset mid-stream")
+        } catch is CancellationError {
+            // Expected!
+        }
+        #expect(model.messages.isEmpty)
+        #expect(model.streamingAnswerText.isEmpty)
+    }
+
+    @Test("Send failure surfaces errorMessage cleanly without leaving isSending stuck")
+    func sendFailureSurfacesErrorCleanly() async throws {
+        struct MockInferenceFailure: Error, LocalizedError {
+            var errorDescription: String? { "Synthetic inference failure" }
+        }
+
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+        let failingEngine = UIMockInferenceEngine { _, _, _ in
+            throw MockInferenceFailure()
+        }
+
+        let model = TutorWorkspaceModel(memoryStore: store, ragPipeline: rag, engine: failingEngine)
+        try await model.loadInitialState()
+
+        do {
+            _ = try await model.sendMessage("Trigger failure")
+            Issue.record("Expected MockInferenceFailure")
+        } catch {
+            // Expected
+        }
+        #expect(model.isSending == false)
+        #expect(model.errorMessage == "Synthetic inference failure")
+        #expect(model.messages.isEmpty)
+    }
+
+    @Test("Partial-failure importStudyFiles indexes valid files, refreshes library, and reports failures")
+    func partialFailureImportIndexesValidFilesAndReportsErrors() async throws {
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+        let model = TutorWorkspaceModel(
+            memoryStore: store,
+            ragPipeline: rag,
+            engine: UIMockInferenceEngine(responses: [])
+        )
+        try await model.loadInitialState()
+
+        let sampleDir = Self.repositoryRootURL.appendingPathComponent("sample-library", isDirectory: true)
+        let validFile = sampleDir.appendingPathComponent("os-virtual-memory.md")
+        let missingFile = sampleDir.appendingPathComponent("does-not-exist.md")
+
+        let tempUnsupported = FileManager.default.temporaryDirectory
+            .appendingPathComponent("endymion-unsupported-\(UUID().uuidString).zip")
+        try Data("not-a-doc".utf8).write(to: tempUnsupported)
+        defer { try? FileManager.default.removeItem(at: tempUnsupported) }
+
+        let imported = try await model.importStudyFiles(urls: [missingFile, validFile, tempUnsupported])
+        #expect(imported.count == 1)
+        #expect(model.studyDocuments.count == 1)
+        #expect(model.errorMessage != nil)
+        #expect(model.errorMessage?.contains("2 item(s)") == true)
+    }
+
+    @Test("availableModelPresets filters workstation models off 16 GB M4 Mac mini and enables all on 64 GB M1 Max")
+    func hardwarePresetFilteringRespectsRAMBudget() throws {
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+
+        let miniModel = TutorWorkspaceModel(
+            memoryStore: store,
+            ragPipeline: rag,
+            engine: UIMockInferenceEngine(responses: []),
+            hardwareProfile: HardwareProfile.detect(physicalMemoryBytes: 16 * (1 << 30))
+        )
+        #expect(miniModel.availableModelPresets == [.companionFast4B, .companionDeep9B])
+        #expect(!miniModel.availableModelPresets.contains(.workstationMoE))
+        #expect(!miniModel.availableModelPresets.contains(.workstationDeep27B))
+
+        let workstationModel = TutorWorkspaceModel(
+            memoryStore: store,
+            ragPipeline: rag,
+            engine: UIMockInferenceEngine(responses: []),
+            hardwareProfile: HardwareProfile.detect(physicalMemoryBytes: 64 * (1 << 30))
+        )
+        #expect(workstationModel.availableModelPresets == ModelPreset.allCases)
+    }
+
+    @Test("MemoryPressureWatchdog recovery clears workspace memoryPressureLevel back to .normal without extra cache clears")
+    func memoryPressureRecoveryResetsWorkspaceLevelToNormal() async throws {
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+        let cacheClears = Mutex(0)
+        let watchdog = MemoryPressureWatchdog(cacheClearer: {
+            cacheClears.withLock { $0 += 1 }
+        })
+
+        let model = TutorWorkspaceModel(
+            memoryStore: store,
+            ragPipeline: rag,
+            engine: UIMockInferenceEngine(responses: []),
+            watchdog: watchdog
+        )
+        #expect(model.memoryPressureLevel == .normal)
+
+        watchdog.simulatePressure(.warning)
+        for _ in 0..<20 {
+            if model.memoryPressureLevel == .warning { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.memoryPressureLevel == .warning)
+        #expect(cacheClears.withLock { $0 } == 1)
+
+        watchdog.simulatePressure(.normal)
+        for _ in 0..<20 {
+            if model.memoryPressureLevel == .normal { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.memoryPressureLevel == .normal)
+        // Normal recovery must NOT invoke cacheClearer a second time
+        #expect(cacheClears.withLock { $0 } == 1)
+
+        await model.shutdown()
     }
 }

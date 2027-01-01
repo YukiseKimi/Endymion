@@ -179,6 +179,32 @@ public actor Qwen35Engine: InferenceEngine {
         inMemoryPrefix = nil
     }
 
+    /// Unloads model weights and in-RAM prefix snapshots cleanly once any in-flight decode drains.
+    public func unload() async {
+        loadingTask?.cancel()
+        loadingTask = nil
+
+        let acquiredSlot: Bool
+        do {
+            try await acquireGenerationSlot()
+            acquiredSlot = true
+        } catch {
+            acquiredSlot = false
+        }
+        guard acquiredSlot else { return }
+        defer {
+            releaseGenerationSlot()
+        }
+
+        pressureEpoch &+= 1
+        inMemoryPrefix = nil
+        let hadContainer = container != nil
+        container = nil
+        if hadContainer {
+            Memory.clearCache()
+        }
+    }
+
     public func handleMemoryPressure(_ level: MemoryPressureLevel) async {
         await handlePressureInternal(level, invokedFromWatchdog: false)
     }

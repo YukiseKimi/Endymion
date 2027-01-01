@@ -35,6 +35,11 @@ public final class TutorWorkspaceModel {
     public typealias EngineFactory = @Sendable (ModelPreset, HardwareProfile) -> any InferenceEngine
     public typealias WebDocsFetcherFactory = @Sendable (Bool) -> WebDocsFetcher
 
+    private enum StreamDelta: Sendable {
+        case chunk(String)
+        case reasoning(String)
+    }
+
     // MARK: - Dependencies (Non-Observed)
 
     @ObservationIgnored public let memoryStore: MemoryStore
@@ -50,6 +55,8 @@ public final class TutorWorkspaceModel {
     @ObservationIgnored private var activeWebDocsFetcher: WebDocsFetcher
     @ObservationIgnored private var activeOrchestrator: TutorOrchestrator?
     @ObservationIgnored private var activeConceptID: String = "general-concept"
+    @ObservationIgnored private var activeSendTask: Task<TutorTurnResult, Error>?
+    @ObservationIgnored private var sendGeneration: UInt64 = 0
 
     // MARK: - Observable Workspace State
 
@@ -85,10 +92,43 @@ public final class TutorWorkspaceModel {
     public private(set) var streamingAnswerText: String = ""
     public private(set) var streamingReasoningText: String = ""
     public private(set) var memoryPressureLevel: MemoryPressureLevel = .normal
+    public private(set) var persistenceWarning: String? = nil
     public private(set) var statusMessage: String? = nil
     public private(set) var errorMessage: String? = nil
 
+    // MARK: - Direct SwiftUI Bindings (Zero Mirrored @State Loops)
+
+    /// Direct `@Bindable` projection for the Offline / Online Docs sidebar toggle.
+    public var onlineDocsBindingValue: Bool {
+        get { allowOnlineDocs }
+        set { toggleOnlineDocs(newValue) }
+    }
+
+    /// Direct `@Bindable` projection for the Short / Deep Focus cognitive load picker.
+    public var cognitiveBudgetBindingValue: EndymionMemory.CognitiveBudget {
+        get { cognitiveBudget }
+        set {
+            do {
+                try setCognitiveBudget(newValue)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Direct `@Bindable` projection for the hardware-filtered Model Preset picker.
+    public var modelPresetBindingValue: ModelPreset {
+        get { selectedModelPreset }
+        set { selectModelPreset(newValue) }
+    }
+
     // MARK: - Computed Helpers
+
+    /// Model presets that fit within the current Mac's physical unified memory budget.
+    public var availableModelPresets: [ModelPreset] {
+        let fitting = ModelPreset.allCases.filter { $0.fitsHardware(hardwareProfile) }
+        return fitting.isEmpty ? [.companionFast4B] : fitting
+    }
 
     /// Current effective `DocsPolicy` enforced by the active `WebDocsFetcher`.
     public var currentDocsPolicy: DocsPolicy {
@@ -133,7 +173,8 @@ public final class TutorWorkspaceModel {
         hardwareProfile: HardwareProfile = .detect(),
         watchdog: MemoryPressureWatchdog? = nil,
         initialModelPreset: ModelPreset? = nil,
-        allowOnlineDocs: Bool = false
+        allowOnlineDocs: Bool = false,
+        persistenceWarning: String? = nil
     ) {
         let resolvedPreset = initialModelPreset ?? ModelPreset.recommended(for: hardwareProfile)
         let resolvedFetcherFactory: WebDocsFetcherFactory = webDocsFetcherFactory ?? { allowOnline in
@@ -150,6 +191,7 @@ public final class TutorWorkspaceModel {
         self.webDocsFetcherFactory = resolvedFetcherFactory
         self.selectedModelPreset = resolvedPreset
         self.allowOnlineDocs = allowOnlineDocs
+        self.persistenceWarning = persistenceWarning
         self.activeEngine = engineFactory(resolvedPreset, hardwareProfile)
         self.activeWebDocsFetcher = resolvedFetcherFactory(allowOnlineDocs)
         self.learnerProfile = initialProfile
@@ -157,7 +199,7 @@ public final class TutorWorkspaceModel {
 
         if let watchdog {
             self.memoryPressureLevel = watchdog.currentLevel
-            watchdog.addObserver(id: watchdogObserverID) { [weak self] level in
+            watchdog.addObserver(id: watchdogObserverID, notifyOnRecovery: true) { [weak self] level in
                 Task { @MainActor [weak self] in
                     self?.memoryPressureLevel = level
                 }
@@ -175,7 +217,8 @@ public final class TutorWorkspaceModel {
         hardwareProfile: HardwareProfile = .detect(),
         watchdog: MemoryPressureWatchdog? = nil,
         initialModelPreset: ModelPreset? = nil,
-        allowOnlineDocs: Bool = false
+        allowOnlineDocs: Bool = false,
+        persistenceWarning: String? = nil
     ) {
         let fetcherFactory: WebDocsFetcherFactory
         if let webDocsFetcher {
@@ -198,7 +241,8 @@ public final class TutorWorkspaceModel {
             hardwareProfile: hardwareProfile,
             watchdog: watchdog,
             initialModelPreset: initialModelPreset,
-            allowOnlineDocs: allowOnlineDocs
+            allowOnlineDocs: allowOnlineDocs,
+            persistenceWarning: persistenceWarning
         )
     }
 
@@ -206,7 +250,7 @@ public final class TutorWorkspaceModel {
         watchdog?.removeObserver(watchdogObserverID)
     }
 
-    // MARK: - State Loading & Refresh
+    // MARK: - State Loading, Refresh & Clean Shutdown
 
     /// Loads `learnerProfile`, topological `concepts`, FSRS `dueReviews`, and indexed `studyDocuments`.
     public func loadInitialState(now: Date = Date()) async throws {
@@ -235,9 +279,21 @@ public final class TutorWorkspaceModel {
         }
     }
 
+    /// Cancels any in-flight turn, stops OS memory-pressure observation, flushes SQLite bookkeeping,
+    /// and unloads resident MLX model/embedder caches cleanly before application exit.
+    public func shutdown() async {
+        cancelActiveSend()
+        watchdog?.stop()
+        if let orchestrator = activeOrchestrator {
+            await orchestrator.flushBookkeeping()
+        }
+        await activeEngine.unload()
+        await ragPipeline.embedder.unload()
+    }
+
     // MARK: - Session Lifecycle & Messaging
 
-    /// Starts a fresh tutoring session for `topicGoal` and resets chat/canvas state.
+    /// Starts a fresh tutoring session for `topicGoal`, cancelling any in-flight turn and resetting chat/canvas state.
     @discardableResult
     public func startNewSession(
         topicGoal: String,
@@ -245,41 +301,13 @@ public final class TutorWorkspaceModel {
         initialPhase: PedagogicalPhase? = nil,
         now: Date = Date()
     ) async throws -> TutorSession {
-        let trimmedGoal = topicGoal.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedGoal.isEmpty else {
-            throw TutorWorkspaceError.emptyTopicGoal
-        }
-
-        let resolvedConceptID = Self.resolveConceptID(explicit: conceptID, topicGoal: trimmedGoal)
-        let session = TutorSession(
-            profileID: learnerProfile.id,
-            topicGoal: trimmedGoal,
-            modelID: selectedModelPreset.modelID,
-            startedAt: now
-        )
-
-        let orchestrator = try makeOrchestrator(
-            session: session,
-            initialConceptID: resolvedConceptID,
+        cancelActiveSend()
+        return try await createSessionInternal(
+            topicGoal: topicGoal,
+            conceptID: conceptID,
             initialPhase: initialPhase,
             now: now
         )
-
-        self.activeSession = session
-        self.activeConceptID = resolvedConceptID
-        self.activeOrchestrator = orchestrator
-        self.messages = []
-        self.canvasArtifacts = []
-        self.canvasEntries = []
-        self.selectedArtifactID = nil
-        self.selectedConfidence = nil
-        self.streamingAnswerText = ""
-        self.streamingReasoningText = ""
-        self.errorMessage = nil
-        self.activePhase = await orchestrator.currentPedagogicalState.phase
-        self.statusMessage = "Started session: \(trimmedGoal)"
-        try refreshSidebarData(now: now)
-        return session
     }
 
     /// 1-click warm-up session launcher from the FSRS "Due Today" sidebar queue.
@@ -296,8 +324,8 @@ public final class TutorWorkspaceModel {
         )
     }
 
-    /// Sends a learner message through `TutorOrchestrator`, streams output, updates the Dual-Coding Canvas,
-    /// persists turns to SQLite, and refreshes concept/FSRS state.
+    /// Sends a learner message through `TutorOrchestrator`, streams output in strict FIFO order,
+    /// updates the Dual-Coding Canvas, persists turns to SQLite, and refreshes concept/FSRS state.
     @discardableResult
     public func sendMessage(
         _ text: String,
@@ -311,44 +339,87 @@ public final class TutorWorkspaceModel {
             throw TutorWorkspaceError.turnAlreadyInFlight
         }
 
-        if activeOrchestrator == nil {
-            let autoGoal = String(trimmed.prefix(80))
-            _ = try await startNewSession(topicGoal: autoGoal, conceptID: nil, now: now)
-        }
-
-        guard let orchestrator = activeOrchestrator else {
-            throw TutorWorkspaceError.emptyTopicGoal
-        }
-
+        // Lock sending state and bump generation BEFORE any `await` to eliminate Turn-1 double-tap races.
+        isSending = true
+        sendGeneration &+= 1
+        let myGeneration = sendGeneration
         let submittedConfidence = selectedConfidence.map { min(max($0, 1), 3) }
         selectedConfidence = nil
-        isSending = true
         streamingAnswerText = ""
         streamingReasoningText = ""
         errorMessage = nil
 
+        let (deltaStream, deltaContinuation) = AsyncStream<StreamDelta>.makeStream()
+        let streamConsumer = Task { @MainActor [weak self] in
+            for await delta in deltaStream {
+                guard let self, self.sendGeneration == myGeneration, !Task.isCancelled else {
+                    break
+                }
+                switch delta {
+                case .chunk(let chunk):
+                    self.streamingAnswerText.append(chunk)
+                case .reasoning(let reasoning):
+                    self.streamingReasoningText.append(reasoning)
+                }
+            }
+        }
+
         defer {
-            isSending = false
-            streamingAnswerText = ""
-            streamingReasoningText = ""
+            deltaContinuation.finish()
+            if self.sendGeneration == myGeneration {
+                self.activeSendTask = nil
+                self.isSending = false
+                self.streamingAnswerText = ""
+                self.streamingReasoningText = ""
+            }
         }
 
         do {
-            let result = try await orchestrator.handleUserMessage(
-                trimmed,
-                learnerConfidence: submittedConfidence,
-                now: now,
-                onChunk: { [weak self] chunk in
-                    Task { @MainActor [weak self] in
-                        self?.streamingAnswerText.append(chunk)
+            if activeOrchestrator == nil {
+                let autoGoal = String(trimmed.prefix(80))
+                _ = try await createSessionInternal(
+                    topicGoal: autoGoal,
+                    conceptID: nil,
+                    initialPhase: nil,
+                    now: now
+                )
+            }
+
+            guard sendGeneration == myGeneration, !Task.isCancelled else {
+                throw CancellationError()
+            }
+            guard let orchestrator = activeOrchestrator else {
+                throw TutorWorkspaceError.emptyTopicGoal
+            }
+
+            let sendTask = Task<TutorTurnResult, Error> {
+                try await orchestrator.handleUserMessage(
+                    trimmed,
+                    learnerConfidence: submittedConfidence,
+                    now: now,
+                    onChunk: { chunk in
+                        deltaContinuation.yield(.chunk(chunk))
+                    },
+                    onReasoning: { reasoning in
+                        deltaContinuation.yield(.reasoning(reasoning))
                     }
-                },
-                onReasoning: { [weak self] reasoning in
-                    Task { @MainActor [weak self] in
-                        self?.streamingReasoningText.append(reasoning)
-                    }
-                }
-            )
+                )
+            }
+            self.activeSendTask = sendTask
+
+            let result = try await withTaskCancellationHandler {
+                try await sendTask.value
+            } onCancel: {
+                sendTask.cancel()
+            }
+
+            // Drain all queued FIFO stream deltas before applying final persisted turn state.
+            deltaContinuation.finish()
+            await streamConsumer.value
+
+            guard sendGeneration == myGeneration, !Task.isCancelled else {
+                throw CancellationError()
+            }
 
             let userPhase = result.userTurn.phase.flatMap(PedagogicalPhase.init(storageRawValue:))
             let assistantPhase = result.assistantTurn.phase.flatMap(PedagogicalPhase.init(storageRawValue:))
@@ -395,13 +466,26 @@ public final class TutorWorkspaceModel {
 
             // Ensure non-blocking SQLite bookkeeping lands before refreshing sidebar mastery/phases.
             await orchestrator.flushBookkeeping()
+            guard sendGeneration == myGeneration, !Task.isCancelled else {
+                throw CancellationError()
+            }
+
             self.learnerProfile = try memoryStore.fetchOrCreateProfile(id: learnerProfile.id, now: now)
             self.cognitiveBudget = learnerProfile.cognitiveBudget
             try refreshSidebarData(now: now)
 
             return result
+        } catch is CancellationError {
+            deltaContinuation.finish()
+            streamConsumer.cancel()
+            await streamConsumer.value
+            throw CancellationError()
         } catch {
-            self.errorMessage = error.localizedDescription
+            deltaContinuation.finish()
+            await streamConsumer.value
+            if sendGeneration == myGeneration {
+                self.errorMessage = error.localizedDescription
+            }
             throw error
         }
     }
@@ -410,9 +494,13 @@ public final class TutorWorkspaceModel {
 
     /// Imports dropped or file-picked PDF, Markdown, DocC, or text files (and directories)
     /// into `RAGPipeline` and refreshes `studyDocuments`.
+    ///
+    /// Continues indexing remaining valid files even if individual items fail, surfacing
+    /// per-file failures in `errorMessage` and always refreshing the sidebar document list.
     @discardableResult
     public func importStudyFiles(urls: [URL]) async throws -> [StudyDocument] {
         var imported: [StudyDocument] = []
+        var failureDescriptions: [String] = []
         errorMessage = nil
 
         for url in urls {
@@ -425,21 +513,30 @@ public final class TutorWorkspaceModel {
 
             var isDirectory: ObjCBool = false
             guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else {
+                failureDescriptions.append("\(url.lastPathComponent): file not found")
                 continue
             }
 
-            if isDirectory.boolValue {
-                let batch = try await ragPipeline.indexDirectory(at: url)
-                imported.append(contentsOf: batch)
-            } else {
-                let document = try await ragPipeline.indexFile(at: url)
-                imported.append(document)
+            do {
+                if isDirectory.boolValue {
+                    let batch = try await ragPipeline.indexDirectory(at: url)
+                    imported.append(contentsOf: batch)
+                } else {
+                    let document = try await ragPipeline.indexFile(at: url)
+                    imported.append(document)
+                }
+            } catch {
+                failureDescriptions.append("\(url.lastPathComponent): \(error.localizedDescription)")
             }
         }
 
         try refreshSidebarData()
+
         if !imported.isEmpty {
             statusMessage = "Indexed \(imported.count) study document(s) into local RAG library."
+        }
+        if !failureDescriptions.isEmpty {
+            errorMessage = "Could not import \(failureDescriptions.count) item(s): \(failureDescriptions.joined(separator: "; "))"
         }
         return imported
     }
@@ -489,14 +586,14 @@ public final class TutorWorkspaceModel {
     // MARK: - Policy, Budget, Model & Profile Controls
 
     /// Toggles Offline Mode (`false`) vs. Opt-In Online Docs (`true`), updating `DocsPolicy`
-    /// and rebinding any active session orchestrator cleanly.
+    /// and rebinding any active session orchestrator cleanly with preserved conversation history.
     public func toggleOnlineDocs(_ enabled: Bool) {
         guard allowOnlineDocs != enabled else { return }
         allowOnlineDocs = enabled
         activeWebDocsFetcher = webDocsFetcherFactory(enabled)
         rebuildActiveOrchestratorIfNeeded()
         statusMessage = enabled
-            ? "Online Docs opt-in enabled (HTTPS official docs only)."
+            ? "Online Docs opt-in enabled (HTTPS only)."
             : "Offline Mode enabled (zero outbound network requests)."
     }
 
@@ -516,11 +613,20 @@ public final class TutorWorkspaceModel {
             : "Switched to Deep Focus cognitive load."
     }
 
-    /// Switches the active Qwen 3.5 model preset (e.g., Fast 4B ↔ Deep 9B on M4 Mac mini).
+    /// Switches the active Qwen 3.5 model preset (e.g., Fast 4B ↔ Deep 9B on M4 Mac mini),
+    /// cancelling any in-flight generation, unloading the previous engine cleanly, and preserving
+    /// full conversation history in the rebuilt orchestrator.
     public func selectModelPreset(_ preset: ModelPreset) {
         guard selectedModelPreset != preset else { return }
+        cancelActiveSend()
+
+        let previousEngine = activeEngine
         selectedModelPreset = preset
         activeEngine = engineFactory(preset, hardwareProfile)
+        Task {
+            await previousEngine.unload()
+        }
+
         if var session = activeSession {
             session.modelID = preset.modelID
             activeSession = session
@@ -547,17 +653,74 @@ public final class TutorWorkspaceModel {
         }
     }
 
+    /// Surfaces a view-layer error (such as file importer failures) in the workspace error banner.
+    public func reportError(_ message: String) {
+        errorMessage = message
+    }
+
     /// Clears transient error message banners.
     public func clearError() {
         errorMessage = nil
     }
 
-    // MARK: - Internal Orchestrator Construction
+    // MARK: - Internal Session & Orchestrator Helpers
+
+    private func cancelActiveSend() {
+        sendGeneration &+= 1
+        activeSendTask?.cancel()
+        activeSendTask = nil
+        isSending = false
+        streamingAnswerText = ""
+        streamingReasoningText = ""
+    }
+
+    private func createSessionInternal(
+        topicGoal: String,
+        conceptID: String?,
+        initialPhase: PedagogicalPhase?,
+        now: Date
+    ) async throws -> TutorSession {
+        let trimmedGoal = topicGoal.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedGoal.isEmpty else {
+            throw TutorWorkspaceError.emptyTopicGoal
+        }
+
+        let resolvedConceptID = Self.resolveConceptID(explicit: conceptID, topicGoal: trimmedGoal)
+        let session = TutorSession(
+            profileID: learnerProfile.id,
+            topicGoal: trimmedGoal,
+            modelID: selectedModelPreset.modelID,
+            startedAt: now
+        )
+
+        let orchestrator = try makeOrchestrator(
+            session: session,
+            initialConceptID: resolvedConceptID,
+            initialPhase: initialPhase,
+            initialHistory: [],
+            now: now
+        )
+
+        self.activeSession = session
+        self.activeConceptID = resolvedConceptID
+        self.activeOrchestrator = orchestrator
+        self.messages = []
+        self.canvasArtifacts = []
+        self.canvasEntries = []
+        self.selectedArtifactID = nil
+        self.selectedConfidence = nil
+        self.errorMessage = nil
+        self.activePhase = await orchestrator.currentPedagogicalState.phase
+        self.statusMessage = "Started session: \(trimmedGoal)"
+        try refreshSidebarData(now: now)
+        return session
+    }
 
     private func makeOrchestrator(
         session: TutorSession,
         initialConceptID: String,
         initialPhase: PedagogicalPhase?,
+        initialHistory: [InferenceMessage],
         now: Date
     ) throws -> TutorOrchestrator {
         let toolRouter = ToolRouter(
@@ -575,6 +738,7 @@ public final class TutorWorkspaceModel {
             session: session,
             initialConceptID: initialConceptID,
             initialPhase: initialPhase,
+            initialHistory: initialHistory,
             memoryStore: memoryStore,
             toolRouter: toolRouter,
             engine: activeEngine,
@@ -586,13 +750,27 @@ public final class TutorWorkspaceModel {
 
     private func rebuildActiveOrchestratorIfNeeded() {
         guard let session = activeSession else { return }
-        if let rebuilt = try? makeOrchestrator(
-            session: session,
-            initialConceptID: activeConceptID,
-            initialPhase: activePhase,
-            now: Date()
-        ) {
-            activeOrchestrator = rebuilt
+        do {
+            let persistedTurns = try memoryStore.turns(forSession: session.id)
+            let history: [InferenceMessage] = persistedTurns.compactMap { turn in
+                switch turn.role {
+                case .user:
+                    return .user(turn.content)
+                case .assistant:
+                    return .assistant(turn.content)
+                case .system, .tool:
+                    return nil
+                }
+            }
+            activeOrchestrator = try makeOrchestrator(
+                session: session,
+                initialConceptID: activeConceptID,
+                initialPhase: activePhase,
+                initialHistory: history,
+                now: Date()
+            )
+        } catch {
+            errorMessage = "Failed to update active tutor session: \(error.localizedDescription)"
         }
     }
 

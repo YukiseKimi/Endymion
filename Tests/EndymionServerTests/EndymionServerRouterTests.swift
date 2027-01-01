@@ -491,14 +491,84 @@ struct EndymionServerRouterTests {
         let server = try EndymionHTTPServer(configuration: loopbackNoToken, router: fixture.router)
         #expect(server.configuration.bindMode == .loopback)
 
-        // LAN config WITH token still refuses an unauthenticated router
+        // LAN config WITH token still refuses an unauthenticated router (mismatch)
         let lanWithToken = EndymionServerConfiguration(bindMode: .lan, port: 0, bearerToken: "valid-secret")
-        #expect(throws: EndymionServerError.lanRequiresBearerToken) {
+        #expect(throws: EndymionServerError.bearerTokenMismatch) {
             _ = try EndymionHTTPServer(configuration: lanWithToken, router: fixture.router)
+        }
+
+        // Mismatched tokens on loopback also rejected immediately
+        let tokenRouter = EndymionServerRouter(
+            memoryStore: fixture.store,
+            ragPipeline: fixture.rag,
+            engine: fixture.engine,
+            bearerToken: "router-secret"
+        )
+        let differentConfig = EndymionServerConfiguration(bindMode: .loopback, port: 0, bearerToken: "other-secret")
+        #expect(throws: EndymionServerError.bearerTokenMismatch) {
+            _ = try EndymionHTTPServer(configuration: differentConfig, router: tokenRouter)
+        }
+
+        // Non-loopback bindHost rejected in loopback mode
+        let badLoopbackHost = EndymionServerConfiguration(bindMode: .loopback, bindHost: "192.168.1.10", port: 0)
+        #expect(throws: EndymionServerError.invalidHost("192.168.1.10")) {
+            try badLoopbackHost.validate()
         }
     }
 
-    @Test("Fresh router instance rehydrates persisted sessions from SQLite without losing prior turns")
+    @Test("GET /api/profile returns 404 for unknown explicit profile_id without mutating SQLite, and invalid UTF-8 gold body returns 400")
+    func profileGetNoMutationAndGoldInvalidUTF8() async throws {
+        let fixture = try makeFixture()
+
+        let missingProfileRes = await fixture.router.handle(
+            HTTPRequest(method: "GET", target: "/api/profile?profile_id=nonexistent-learner")
+        )
+        #expect(missingProfileRes.status == .notFound)
+        #expect(try fixture.store.fetchProfile(id: "nonexistent-learner") == nil)
+
+        // Invalid UTF-8 bytes on POST /api/turns/:id/gold -> 400 invalid_utf8
+        let invalidUTF8 = Data([0xFF, 0xFE, 0x80])
+        let goldBadUTF8 = await fixture.router.handle(
+            HTTPRequest(method: "POST", target: "/api/turns/some-turn/gold", body: invalidUTF8)
+        )
+        #expect(goldBadUTF8.status == .badRequest)
+        let err = try decodeJSON(HTTPErrorBody.self, from: goldBadUTF8)
+        #expect(err.error == "invalid_utf8")
+    }
+
+    @Test("Unhandled internal errors return a safe generic 500 message without leaking exception details")
+    func unhandledInternalErrorDoesNotLeakDetails() async throws {
+        struct SecretInternalFailure: Error, LocalizedError {
+            var errorDescription: String? { "SECRET_PATH=/Users/private/db.sqlite" }
+        }
+
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+        let failingEngine = ServerMockInferenceEngine { _, _ in
+            throw SecretInternalFailure()
+        }
+        let router = EndymionServerRouter(memoryStore: store, ragPipeline: rag, engine: failingEngine)
+
+        let createRes = await router.handle(
+            HTTPRequest(method: "POST", target: "/api/sessions", body: try jsonBody(CreateSessionRequest(topicGoal: "Crash Test")))
+        )
+        let created = try decodeJSON(CreateSessionResponse.self, from: createRes)
+
+        let turnRes = await router.handle(
+            HTTPRequest(
+                method: "POST",
+                target: "/api/sessions/\(created.session.id)/turns",
+                body: try jsonBody(SendTurnRequest(content: "Trigger error"))
+            )
+        )
+        #expect(turnRes.status == .internalServerError)
+        let err = try decodeJSON(HTTPErrorBody.self, from: turnRes)
+        #expect(err.message == "Internal server error.")
+        #expect(!err.message.contains("SECRET_PATH"))
+    }
+
+    @Test("Fresh router instance rehydrates persisted session history and post-turn phase without regression")
     func routerRehydratesPersistedSessionAcrossRestart() async throws {
         let db = try EndymionDatabase.inMemory()
         let store = MemoryStore(database: db)
@@ -520,6 +590,7 @@ struct EndymionServerRouterTests {
         )
         #expect(createRes.status == .created)
         let created = try decodeJSON(CreateSessionResponse.self, from: createRes)
+        #expect(created.phase == "diagnose_prior")
 
         let turn1Res = await routerA.handle(
             HTTPRequest(
@@ -529,15 +600,19 @@ struct EndymionServerRouterTests {
             )
         )
         #expect(turn1Res.status == .ok)
+        let turn1 = try decodeJSON(SendTurnResponse.self, from: turn1Res)
+        // Natural progression from diagnose_prior -> intuition_and_anchor
+        #expect(turn1.phase == "intuition_and_anchor")
         await routerA.flushAllBookkeeping()
 
         // Simulate server restart with a brand-new router over the same MemoryStore
+        let engineB = ServerMockInferenceEngine(responses: [
+            InferenceTurnResponse(answerText: "Turn 2 reply from Router B")
+        ])
         let routerB = EndymionServerRouter(
             memoryStore: store,
             ragPipeline: rag,
-            engine: ServerMockInferenceEngine(responses: [
-                InferenceTurnResponse(answerText: "Turn 2 reply from Router B")
-            ])
+            engine: engineB
         )
 
         let listSessionsRes = await routerB.handle(HTTPRequest(method: "GET", target: "/api/sessions"))
@@ -555,12 +630,94 @@ struct EndymionServerRouterTests {
         #expect(turn2Res.status == .ok)
         let turn2 = try decodeJSON(SendTurnResponse.self, from: turn2Res)
         #expect(turn2.reply == "Turn 2 reply from Router B")
+        // Verify post-restart phase stayed at intuition_and_anchor (no 1-step regression back to diagnose_prior!)
+        #expect(turn2.phase == "intuition_and_anchor")
+
+        // Verify Router B replayed Turn 1 conversationHistory into InferenceTurnRequest!
+        let requestsB = await engineB.recordedRequests()
+        let lastRequestB = try #require(requestsB.last)
+        #expect(lastRequestB.conversationHistory.count == 2)
+        #expect(lastRequestB.conversationHistory[0] == .user("Explain write-ahead logging."))
+        #expect(lastRequestB.conversationHistory[1] == .assistant("Turn 1 reply from Router A"))
+        #expect(lastRequestB.userTurnMessage.contains("intuitionAndAnchor"))
 
         // All 4 turns (2 user + 2 assistant) must be preserved in SQLite!
         let allTurns = try store.turns(forSession: created.session.id)
         #expect(allTurns.count == 4)
         #expect(allTurns[1].content == "Turn 1 reply from Router A")
         #expect(allTurns[3].content == "Turn 2 reply from Router B")
+    }
+
+    @Test("HTTPRequestParser rejects smuggling vectors: conflicting/signed CL, space before colon, bare CR/LF, Transfer-Encoding, oversized headers, and HTTP/1.0 100-continue")
+    func parserRejectsHTTPSmugglingVectors() {
+        // 1. Conflicting duplicate Content-Length -> 400
+        var p1 = HTTPRequestParser()
+        if case .failed(let res) = p1.append(Data("POST /api/sessions HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}".utf8)) {
+            #expect(res.status == .badRequest)
+        } else {
+            Issue.record("Expected 400 for conflicting duplicate Content-Length")
+        }
+
+        // 2. Signed '+5' Content-Length -> 400
+        var p2 = HTTPRequestParser()
+        if case .failed(let res) = p2.append(Data("POST /api/sessions HTTP/1.1\r\nContent-Length: +5\r\n\r\nhello".utf8)) {
+            #expect(res.status == .badRequest)
+        } else {
+            Issue.record("Expected 400 for signed Content-Length '+5'")
+        }
+
+        // 3. Whitespace before ':' in header name -> 400
+        var p3 = HTTPRequestParser()
+        if case .failed(let res) = p3.append(Data("GET /health HTTP/1.1\r\nHost : 127.0.0.1\r\n\r\n".utf8)) {
+            #expect(res.status == .badRequest)
+        } else {
+            Issue.record("Expected 400 for whitespace before ':' in header name")
+        }
+
+        // 4. Bare LF inside headers -> 400
+        var p4 = HTTPRequestParser()
+        if case .failed(let res) = p4.append(Data("GET /health HTTP/1.1\r\nHost: 127.0.0.1\nX-Smuggle: 1\r\n\r\n".utf8)) {
+            #expect(res.status == .badRequest)
+        } else {
+            Issue.record("Expected 400 for bare LF inside header block")
+        }
+
+        // 5. Bare CR inside headers -> 400
+        var p5 = HTTPRequestParser()
+        if case .failed(let res) = p5.append(Data("GET /health HTTP/1.1\r\nX-Test: a\rb\r\n\r\n".utf8)) {
+            #expect(res.status == .badRequest)
+        } else {
+            Issue.record("Expected 400 for bare CR inside header value")
+        }
+
+        // 6. Transfer-Encoding: identity AND Transfer-Encoding: chunked both rejected -> 400
+        for teValue in ["identity", "chunked", ""] {
+            var pTE = HTTPRequestParser()
+            let raw = "POST /api/sessions HTTP/1.1\r\nTransfer-Encoding: \(teValue)\r\nContent-Length: 2\r\n\r\n{}"
+            if case .failed(let res) = pTE.append(Data(raw.utf8)) {
+                #expect(res.status == .badRequest)
+            } else {
+                Issue.record("Expected 400 for Transfer-Encoding: '\(teValue)'")
+            }
+        }
+
+        // 7. Oversized headers -> 413
+        var pHugeHeader = HTTPRequestParser(maxHeaderBytes: 1_024, maxBodyBytes: 1_024)
+        let hugeHeaderLine = "GET /health HTTP/1.1\r\nX-Pad: " + String(repeating: "a", count: 1_500) + "\r\n\r\n"
+        if case .failed(let res) = pHugeHeader.append(Data(hugeHeaderLine.utf8)) {
+            #expect(res.status == .payloadTooLarge)
+        } else {
+            Issue.record("Expected 413 for oversized HTTP header block")
+        }
+
+        // 8. HTTP/1.0 with Expect: 100-continue MUST NOT signal shouldSendContinue
+        var p10 = HTTPRequestParser()
+        let raw10 = Data("POST /api/sessions HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n".utf8)
+        if case .incomplete(let shouldSendContinue) = p10.append(raw10) {
+            #expect(shouldSendContinue == false)
+        } else {
+            Issue.record("Expected incomplete(shouldSendContinue: false) for HTTP/1.0")
+        }
     }
 
     @Test("Incremental HTTPRequestParser handles fragmented TCP reads, 100-continue, and early 413 rejection")

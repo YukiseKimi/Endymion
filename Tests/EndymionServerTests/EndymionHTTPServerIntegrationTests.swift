@@ -5,6 +5,7 @@ import EndymionRAG
 import EndymionServer
 import EndymionTools
 import Foundation
+import Network
 import Testing
 
 @Suite("EndymionHTTPServer Loopback Integration", .timeLimit(.minutes(1)))
@@ -241,5 +242,205 @@ struct EndymionHTTPServerIntegrationTests {
 
         await server.stop()
         #expect(await server.isRunning == false)
+    }
+
+    @Test("Port-in-use conflict fails promptly instead of hanging, and duplicate start() throws alreadyRunning")
+    func portInUseFailsPromptlyAndDuplicateStartThrows() async throws {
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+        let router = EndymionServerRouter(
+            memoryStore: store,
+            ragPipeline: rag,
+            engine: ServerMockInferenceEngine(responses: [])
+        )
+
+        let serverA = try EndymionHTTPServer(
+            configuration: EndymionServerConfiguration(bindMode: .loopback, port: 0),
+            router: router
+        )
+        let boundPort = try await serverA.start()
+        defer {
+            Task { await serverA.stop() }
+        }
+
+        // Duplicate start() on running server must throw alreadyRunning
+        await #expect(throws: EndymionServerError.alreadyRunning) {
+            _ = try await serverA.start()
+        }
+
+        // Second server binding the exact same port must fail promptly (never hang in .waiting!)
+        let serverB = try EndymionHTTPServer(
+            configuration: EndymionServerConfiguration(bindMode: .loopback, port: boundPort),
+            router: router
+        )
+        do {
+            _ = try await serverB.start()
+            await serverB.stop()
+            Issue.record("Expected port-in-use listenerFailed error")
+        } catch let error as EndymionServerError {
+            if case .listenerFailed = error {
+                // Expected!
+            } else {
+                Issue.record("Unexpected EndymionServerError: \(error)")
+            }
+        }
+        #expect(await serverB.isRunning == false)
+
+        await serverA.stop()
+    }
+
+    @Test("Slow LLM turn exceeding request-read timeout succeeds cleanly, while mid-request EOF returns 400")
+    func slowHandlerExceedingReadTimeoutSucceedsAndMidRequestEOFReturns400() async throws {
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+
+        let slowEngine = ServerMockInferenceEngine { _, _ in
+            // Sleep longer than connectionTimeoutSeconds (0.2s) to prove read timeout is cancelled after parse!
+            try await Task.sleep(for: .milliseconds(450))
+            return InferenceTurnResponse(answerText: "Completed slow generation safely!")
+        }
+        let router = EndymionServerRouter(
+            memoryStore: store,
+            ragPipeline: rag,
+            engine: slowEngine
+        )
+        let config = EndymionServerConfiguration(
+            bindMode: .loopback,
+            port: 0,
+            connectionTimeoutSeconds: 0.2
+        )
+        let server = try EndymionHTTPServer(configuration: config, router: router)
+        let port = try await server.start()
+        defer {
+            Task { await server.stop() }
+        }
+
+        let urlSession = makeEphemeralURLSession()
+        defer { urlSession.finishTasksAndInvalidate() }
+        let baseURL = URL(string: "http://127.0.0.1:\(port)")!
+        let encoder = EndymionServerJSON.makeEncoder()
+        let decoder = EndymionServerJSON.makeDecoder()
+
+        // 1. Create session + send slow turn (> 2x read timeout!)
+        var createReq = URLRequest(url: baseURL.appendingPathComponent("api/sessions"))
+        createReq.httpMethod = "POST"
+        createReq.httpBody = try encoder.encode(CreateSessionRequest(topicGoal: "Slow Generation"))
+        let (createData, _) = try await urlSession.data(for: createReq)
+        let created = try decoder.decode(CreateSessionResponse.self, from: createData)
+
+        var turnReq = URLRequest(url: baseURL.appendingPathComponent("api/sessions/\(created.session.id)/turns"))
+        turnReq.httpMethod = "POST"
+        turnReq.httpBody = try encoder.encode(SendTurnRequest(content: "Take your time."))
+        let (turnData, turnRawResp) = try await urlSession.data(for: turnReq)
+        #expect((turnRawResp as? HTTPURLResponse)?.statusCode == 200)
+        let turn = try decoder.decode(SendTurnResponse.self, from: turnData)
+        #expect(turn.reply == "Completed slow generation safely!")
+
+        // 2. Raw TCP client sending truncated body + FIN must receive 400 incomplete_request
+        let rawResponse = try await sendRawTCPAndReadResponse(
+            port: port,
+            payload: Data("POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 50\r\n\r\n{\"topic_goal\":".utf8)
+        )
+        #expect(rawResponse.contains("HTTP/1.1 400 Bad Request"))
+        #expect(rawResponse.contains("incomplete_request"))
+
+        await server.stop()
+    }
+
+    @Test("stop() cleanly cancels and awaits in-flight client requests without hanging")
+    func stopDuringInFlightRequestDrainsCleanly() async throws {
+        let db = try EndymionDatabase.inMemory()
+        let store = MemoryStore(database: db)
+        let rag = RAGPipeline(store: store, embedder: DeterministicHashEmbedder())
+
+        let (startedStream, startedCont) = AsyncStream<Void>.makeStream()
+        let blockingEngine = ServerMockInferenceEngine { _, _ in
+            startedCont.yield()
+            try await Task.sleep(for: .seconds(10))
+            return InferenceTurnResponse(answerText: "Should be cancelled")
+        }
+        let router = EndymionServerRouter(memoryStore: store, ragPipeline: rag, engine: blockingEngine)
+        let server = try EndymionHTTPServer(
+            configuration: EndymionServerConfiguration(bindMode: .loopback, port: 0),
+            router: router
+        )
+        let port = try await server.start()
+
+        let urlSession = makeEphemeralURLSession()
+        defer { urlSession.finishTasksAndInvalidate() }
+        let baseURL = URL(string: "http://127.0.0.1:\(port)")!
+        let encoder = EndymionServerJSON.makeEncoder()
+        let decoder = EndymionServerJSON.makeDecoder()
+
+        var createReq = URLRequest(url: baseURL.appendingPathComponent("api/sessions"))
+        createReq.httpMethod = "POST"
+        createReq.httpBody = try encoder.encode(CreateSessionRequest(topicGoal: "Stop Drain Test"))
+        let (createData, _) = try await urlSession.data(for: createReq)
+        let created = try decoder.decode(CreateSessionResponse.self, from: createData)
+
+        let inFlightClient = Task {
+            var turnReq = URLRequest(url: baseURL.appendingPathComponent("api/sessions/\(created.session.id)/turns"))
+            turnReq.httpMethod = "POST"
+            turnReq.httpBody = try encoder.encode(SendTurnRequest(content: "Hang until stop"))
+            _ = try? await urlSession.data(for: turnReq)
+        }
+
+        // Wait until the request is actively inside blockingEngine
+        for await _ in startedStream {
+            break
+        }
+
+        // Stopping must abort the in-flight connection and return quickly (well under the 10s sleep)
+        await server.stop()
+        #expect(await server.isRunning == false)
+        _ = try? await inFlightClient.value
+    }
+
+    private func sendRawTCPAndReadResponse(port: UInt16, payload: Data) async throws -> String {
+        let queue = DispatchQueue(label: "dev.endymion.test.raw-tcp")
+        let nwPort = try #require(NWEndpoint.Port(rawValue: port))
+        let connection = NWConnection(host: .ipv4(.loopback), port: nwPort, using: .tcp)
+        defer { connection.cancel() }
+
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    connection.stateUpdateHandler = nil
+                    cont.resume()
+                case .failed(let error):
+                    connection.stateUpdateHandler = nil
+                    cont.resume(throwing: error)
+                default:
+                    break
+                }
+            }
+            connection.start(queue: queue)
+        }
+
+        // Send partial request with .finalMessage (TCP FIN) so server sees EOF mid-body.
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            connection.send(
+                content: payload,
+                contentContext: .finalMessage,
+                isComplete: true,
+                completion: .contentProcessed { error in
+                    if let error {
+                        cont.resume(throwing: error)
+                    } else {
+                        cont.resume()
+                    }
+                }
+            )
+        }
+
+        let responseData: Data = await withCheckedContinuation { cont in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, _ in
+                cont.resume(returning: data ?? Data())
+            }
+        }
+        return String(data: responseData, encoding: .utf8) ?? ""
     }
 }

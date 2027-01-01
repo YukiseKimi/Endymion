@@ -250,10 +250,15 @@ public protocol InferenceEngine: Sendable {
     ) async throws -> InferenceTurnResponse
 
     func handleMemoryPressure(_ level: MemoryPressureLevel) async
+
+    /// Releases loaded model weights and in-memory caches when switching models or shutting down.
+    func unload() async
 }
 
 extension InferenceEngine {
     public func generateTurn(_ request: InferenceTurnRequest) async throws -> InferenceTurnResponse {
         try await generateTurn(request, onChunk: nil, onReasoning: nil)
     }
+
+    public func unload() async {}
 }

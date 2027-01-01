@@ -7,6 +7,7 @@ public struct VisualArtifactCardView: View {
     public let artifact: VisualArtifact
 
     @State private var copiedRecently = false
+    @State private var copyTrigger = 0
 
     public init(artifact: VisualArtifact) {
         self.artifact = artifact
@@ -57,6 +58,14 @@ public struct VisualArtifactCardView: View {
             RoundedRectangle(cornerRadius: 12)
                 .strokeBorder(kindColor.opacity(0.32), lineWidth: 1)
         }
+        .task(id: copyTrigger) {
+            guard copyTrigger > 0 else { return }
+            copiedRecently = true
+            try? await Task.sleep(for: .seconds(1.5))
+            if !Task.isCancelled {
+                copiedRecently = false
+            }
+        }
     }
 
     private var kindLabel: String {
@@ -92,11 +101,7 @@ public struct VisualArtifactCardView: View {
     private func copyArtifactBody() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(artifact.body, forType: .string)
-        copiedRecently = true
-        Task {
-            try? await Task.sleep(for: .seconds(1.5))
-            copiedRecently = false
-        }
+        copyTrigger &+= 1
     }
 }
 

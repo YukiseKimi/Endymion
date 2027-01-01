@@ -4,17 +4,15 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Left sidebar combining FSRS "Due Today" warm-up queue, Concept Mastery Tree,
-/// drag-and-drop Study Library, and Offline / Online Docs toggle.
+/// batched drag-and-drop Study Library, and Offline / Online Docs toggle.
 public struct LibrarySidebarView: View {
     @Bindable public var model: TutorWorkspaceModel
 
     @State private var isDropTargeted = false
     @State private var isShowingFileImporter = false
-    @State private var onlineDocsToggle: Bool
 
     public init(model: TutorWorkspaceModel) {
         self.model = model
-        self._onlineDocsToggle = State(initialValue: model.allowOnlineDocs)
     }
 
     public var body: some View {
@@ -32,14 +30,6 @@ public struct LibrarySidebarView: View {
             allowsMultipleSelection: true,
             onCompletion: handleFileImporterResult
         )
-        .onChange(of: onlineDocsToggle) { _, newValue in
-            model.toggleOnlineDocs(newValue)
-        }
-        .onChange(of: model.allowOnlineDocs) { _, newValue in
-            if onlineDocsToggle != newValue {
-                onlineDocsToggle = newValue
-            }
-        }
     }
 
     private var dueReviewsSection: some View {
@@ -160,7 +150,11 @@ public struct LibrarySidebarView: View {
                         style: StrokeStyle(lineWidth: 1, dash: [5, 3])
                     )
             }
-            .onDrop(of: [.fileURL], isTargeted: $isDropTargeted, perform: handleFileDrop)
+            .dropDestination(for: URL.self) { urls, _ in
+                handleDroppedURLs(urls)
+            } isTargeted: { targeted in
+                isDropTargeted = targeted
+            }
 
             ForEach(model.studyDocuments) { document in
                 VStack(alignment: .leading, spacing: 2) {
@@ -196,12 +190,12 @@ public struct LibrarySidebarView: View {
 
     private var docsPolicySection: some View {
         Section {
-            Toggle(isOn: $onlineDocsToggle) {
+            Toggle(isOn: $model.onlineDocsBindingValue) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(onlineDocsToggle ? "Online Docs Opt-In" : "Offline Mode")
+                    Text(model.allowOnlineDocs ? "Online Docs Opt-In" : "Offline Mode")
                         .font(.callout.weight(.medium))
                     Text(
-                        onlineDocsToggle
+                        model.allowOnlineDocs
                             ? "fetch_latest_docs enabled (HTTPS only)"
                             : "Zero outbound network requests"
                     )
@@ -211,7 +205,7 @@ public struct LibrarySidebarView: View {
             }
             .toggleStyle(.switch)
         } header: {
-            Label("Freshness Policy", systemImage: onlineDocsToggle ? "globe" : "wifi.slash")
+            Label("Freshness Policy", systemImage: model.allowOnlineDocs ? "globe" : "wifi.slash")
         }
     }
 
@@ -236,33 +230,25 @@ public struct LibrarySidebarView: View {
         switch result {
         case .success(let urls):
             Task {
-                _ = try? await model.importStudyFiles(urls: urls)
+                do {
+                    _ = try await model.importStudyFiles(urls: urls)
+                } catch {
+                    model.reportError("Import failed: \(error.localizedDescription)")
+                }
             }
-        case .failure:
-            break
+        case .failure(let error):
+            model.reportError("File selection failed: \(error.localizedDescription)")
         }
     }
 
-    private func handleFileDrop(providers: [NSItemProvider]) -> Bool {
-        let matchingProviders = providers.filter {
-            $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
-        }
-        guard !matchingProviders.isEmpty else { return false }
-
-        for provider in matchingProviders {
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                let droppedURL: URL?
-                if let data = item as? Data {
-                    droppedURL = URL(dataRepresentation: data, relativeTo: nil)
-                } else if let url = item as? URL {
-                    droppedURL = url
-                } else {
-                    droppedURL = nil
-                }
-                guard let droppedURL else { return }
-                Task { @MainActor in
-                    _ = try? await model.importStudyFiles(urls: [droppedURL])
-                }
+    private func handleDroppedURLs(_ urls: [URL]) -> Bool {
+        let fileURLs = urls.filter(\.isFileURL)
+        guard !fileURLs.isEmpty else { return false }
+        Task {
+            do {
+                _ = try await model.importStudyFiles(urls: fileURLs)
+            } catch {
+                model.reportError("Drop import failed: \(error.localizedDescription)")
             }
         }
         return true
@@ -270,16 +256,24 @@ public struct LibrarySidebarView: View {
 
     private func launchWarmUp(for item: DueReviewItem) {
         Task {
-            _ = try? await model.startWarmUpSession(for: item)
+            do {
+                _ = try await model.startWarmUpSession(for: item)
+            } catch {
+                model.reportError(error.localizedDescription)
+            }
         }
     }
 
     private func launchConceptSession(_ concept: ConceptNode) {
         Task {
-            _ = try? await model.startNewSession(
-                topicGoal: concept.title,
-                conceptID: concept.id
-            )
+            do {
+                _ = try await model.startNewSession(
+                    topicGoal: concept.title,
+                    conceptID: concept.id
+                )
+            } catch {
+                model.reportError(error.localizedDescription)
+            }
         }
     }
 

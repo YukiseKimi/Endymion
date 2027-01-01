@@ -43,6 +43,7 @@ public struct DualCodingCanvasView: View {
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 .tint(isSelected ? .accentColor : .secondary)
+                                .accessibilityAddTraits(isSelected ? .isSelected : [])
                             }
                         }
                     }
@@ -52,6 +53,7 @@ public struct DualCodingCanvasView: View {
                 if let activeEntry = model.selectedCanvasEntry {
                     ScrollView {
                         VisualArtifactCardView(artifact: activeEntry.artifact)
+                            .id(activeEntry.id)
                     }
                 }
             }

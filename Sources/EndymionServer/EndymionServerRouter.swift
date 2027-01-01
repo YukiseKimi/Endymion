@@ -367,6 +367,7 @@ public struct MarkGoldTurnResponse: Sendable, Codable, Equatable {
 /// every route can be unit-tested without opening network sockets.
 public actor EndymionServerRouter {
     public static let defaultMaxRequestBodyBytes: Int = 1_048_576 // 1 MiB
+    public static let defaultMaxCachedOrchestrators: Int = 32
 
     nonisolated public let memoryStore: MemoryStore
     nonisolated public let ragPipeline: RAGPipeline
@@ -380,9 +381,11 @@ public actor EndymionServerRouter {
     nonisolated public let bearerToken: String?
     nonisolated public let requireAuthForHealth: Bool
     nonisolated public let maxRequestBodyBytes: Int
+    nonisolated public let maxCachedOrchestrators: Int
 
     private let toolRouter: ToolRouter
     private var orchestrators: [String: TutorOrchestrator] = [:]
+    private var orchestratorLRUOrder: [String] = []
 
     public init(
         memoryStore: MemoryStore,
@@ -396,7 +399,8 @@ public actor EndymionServerRouter {
         allowOnlineDocs: Bool = false,
         bearerToken: String? = nil,
         requireAuthForHealth: Bool = false,
-        maxRequestBodyBytes: Int = EndymionServerRouter.defaultMaxRequestBodyBytes
+        maxRequestBodyBytes: Int = EndymionServerRouter.defaultMaxRequestBodyBytes,
+        maxCachedOrchestrators: Int = EndymionServerRouter.defaultMaxCachedOrchestrators
     ) {
         let trimmedToken = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedToken = (trimmedToken?.isEmpty == false) ? trimmedToken : nil
@@ -417,6 +421,7 @@ public actor EndymionServerRouter {
         self.bearerToken = normalizedToken
         self.requireAuthForHealth = requireAuthForHealth
         self.maxRequestBodyBytes = max(1, maxRequestBodyBytes)
+        self.maxCachedOrchestrators = max(1, maxCachedOrchestrators)
         self.toolRouter = ToolRouter(
             memoryStore: memoryStore,
             codeVerifier: codeVerifier,
@@ -545,13 +550,21 @@ public actor EndymionServerRouter {
             case .invalidPreferenceField, .invalidPreferenceValue:
                 return .error(.badRequest, code: "invalid_preference", message: error.localizedDescription)
             default:
-                return .error(.internalServerError, code: "memory_store_error", message: error.localizedDescription)
+                fputs("[endymion-server] MemoryStore error on \(request.method) \(request.path): \(error)\n", stderr)
+                return .error(.internalServerError, code: "internal_server_error", message: "Internal server error.")
             }
+        } catch is CancellationError {
+            return .error(
+                .internalServerError,
+                code: "request_cancelled",
+                message: "Request cancelled."
+            )
         } catch {
+            fputs("[endymion-server] Unhandled error on \(request.method) \(request.path): \(error)\n", stderr)
             return .error(
                 .internalServerError,
                 code: "internal_server_error",
-                message: error.localizedDescription
+                message: "Internal server error."
             )
         }
     }
@@ -585,8 +598,17 @@ public actor EndymionServerRouter {
 
     private func handleGetProfile(request: HTTPRequest, now: Date) throws -> HTTPResponse {
         let profileID = resolvedProfileID(fromQuery: request.queryItem("profile_id"))
-        let profile = try memoryStore.fetchOrCreateProfile(id: profileID, now: now)
-        return .json(profile)
+        if profileID == LearnerProfile.defaultID {
+            let profile = try memoryStore.fetchOrCreateDefaultProfile(now: now)
+            return .json(profile)
+        }
+        guard let existing = try memoryStore.fetchProfile(id: profileID) else {
+            throw RouterClientError.notFound(
+                code: "profile_not_found",
+                message: "Learner profile '\(profileID)' was not found."
+            )
+        }
+        return .json(existing)
     }
 
     private func handlePatchProfile(request: HTTPRequest, now: Date) throws -> HTTPResponse {
@@ -771,9 +793,10 @@ public actor EndymionServerRouter {
             session: session,
             initialConceptID: conceptID,
             initialPhase: nil,
+            initialHistory: [],
             now: now
         )
-        orchestrators[session.id] = orchestrator
+        cacheOrchestrator(orchestrator, forSessionID: session.id)
 
         let initialPhase = await orchestrator.currentPedagogicalState.phase.storageRawValue
         return .json(
@@ -832,8 +855,13 @@ public actor EndymionServerRouter {
     private func handleMarkTurnGold(turnID: String, request: HTTPRequest) throws -> HTTPResponse {
         var editedContent: String? = nil
         if !request.body.isEmpty {
-            let trimmedRaw = String(data: request.body, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard let rawUTF8 = String(data: request.body, encoding: .utf8) else {
+                throw RouterClientError.badRequest(
+                    code: "invalid_utf8",
+                    message: "Request body must be valid UTF-8 JSON."
+                )
+            }
+            let trimmedRaw = rawUTF8.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedRaw.isEmpty {
                 let payload: MarkGoldTurnRequest = try decodeRequiredJSONBody(request.body)
                 if let rawEdited = payload.editedContent {
@@ -870,6 +898,7 @@ public actor EndymionServerRouter {
         session: TutorSession,
         initialConceptID: String,
         initialPhase: PedagogicalPhase?,
+        initialHistory: [InferenceMessage],
         now: Date
     ) throws -> TutorOrchestrator {
         let config = TutorOrchestratorConfiguration(
@@ -880,6 +909,7 @@ public actor EndymionServerRouter {
             session: session,
             initialConceptID: initialConceptID,
             initialPhase: initialPhase,
+            initialHistory: initialHistory,
             memoryStore: memoryStore,
             toolRouter: toolRouter,
             engine: engine,
@@ -894,11 +924,11 @@ public actor EndymionServerRouter {
         now: Date
     ) throws -> TutorOrchestrator {
         if let existing = orchestrators[sessionID] {
+            touchOrchestratorLRU(sessionID)
             return existing
         }
 
-        let persistedSessions = try memoryStore.listSessions()
-        guard let session = persistedSessions.first(where: { $0.id == sessionID }) else {
+        guard let session = try memoryStore.fetchSession(id: sessionID) else {
             throw RouterClientError.notFound(
                 code: "session_not_found",
                 message: "Tutor session '\(sessionID)' was not found."
@@ -908,16 +938,57 @@ public actor EndymionServerRouter {
         let priorTurns = try memoryStore.turns(forSession: sessionID)
         let conceptID = priorTurns.last?.conceptID
             ?? Self.resolveConceptID(explicit: nil, topicGoal: session.topicGoal)
-        let priorPhase = priorTurns.last?.phase.flatMap(PedagogicalPhase.init(storageRawValue:))
+
+        // Prefer the persisted post-turn phase on ConceptNode (updated by bookkeeping)
+        // so server restarts never regress one pedagogical step back to the turn-start phase.
+        let conceptPhase = try memoryStore.fetchConcept(id: conceptID)
+            .flatMap { PedagogicalPhase(storageRawValue: $0.currentPhase) }
+        let priorTurnPhase = priorTurns.last?.phase
+            .flatMap(PedagogicalPhase.init(storageRawValue:))
+        let resolvedPhase = conceptPhase ?? priorTurnPhase ?? .diagnosePrior
+
+        let priorHistory: [InferenceMessage] = priorTurns.compactMap { turn in
+            switch turn.role {
+            case .user:
+                return .user(turn.content)
+            case .assistant:
+                return .assistant(turn.content)
+            case .system, .tool:
+                return nil
+            }
+        }
 
         let rebuilt = try makeOrchestrator(
             session: session,
             initialConceptID: conceptID,
-            initialPhase: priorPhase,
+            initialPhase: resolvedPhase,
+            initialHistory: priorHistory,
             now: now
         )
-        orchestrators[sessionID] = rebuilt
+        cacheOrchestrator(rebuilt, forSessionID: sessionID)
         return rebuilt
+    }
+
+    private func cacheOrchestrator(_ orchestrator: TutorOrchestrator, forSessionID sessionID: String) {
+        orchestrators[sessionID] = orchestrator
+        touchOrchestratorLRU(sessionID)
+
+        while orchestrators.count > maxCachedOrchestrators, let oldestID = orchestratorLRUOrder.first {
+            orchestratorLRUOrder.removeFirst()
+            if oldestID == sessionID {
+                continue
+            }
+            if let evicted = orchestrators.removeValue(forKey: oldestID) {
+                Task {
+                    await evicted.flushBookkeeping()
+                }
+            }
+        }
+    }
+
+    private func touchOrchestratorLRU(_ sessionID: String) {
+        orchestratorLRUOrder.removeAll { $0 == sessionID }
+        orchestratorLRUOrder.append(sessionID)
     }
 
     private func decodeRequiredJSONBody<T: Decodable>(_ data: Data) throws -> T {

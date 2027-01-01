@@ -6,60 +6,87 @@ import Synchronization
 
 /// Network interface binding mode for ``EndymionHTTPServer``.
 public enum ServerBindMode: String, Sendable, Codable, Equatable, CaseIterable {
-    /// Strict loopback binding (`127.0.0.1` only). Default safe mode.
+    /// Strict loopback binding (`127.0.0.1` or `::1` only). Default safe mode.
     case loopback
-    /// Home LAN binding across interfaces (`0.0.0.0` / IPv6). Requires a non-empty `bearerToken`.
+    /// Home LAN binding across interfaces (`0.0.0.0` / IPv6 or explicit host). Requires a non-empty `bearerToken`.
     case lan
 }
 
 /// Configuration for ``EndymionHTTPServer``.
 public struct EndymionServerConfiguration: Sendable, Equatable {
     public static let defaultPort: UInt16 = 8484
+    public static let defaultMaxConcurrentConnections: Int = 64
     public static let bonjourServiceType = "_endymion._tcp"
 
     public let bindMode: ServerBindMode
+    /// Optional explicit bind host (e.g., `"127.0.0.1"`, `"::1"`, `"0.0.0.0"`, or a specific LAN IP).
+    public let bindHost: String?
     public let port: UInt16
     public let bearerToken: String?
     public let enableBonjour: Bool
     public let bonjourServiceName: String
     public let maxHeaderBytes: Int
     public let maxRequestBodyBytes: Int
+    public let maxConcurrentConnections: Int
     public let connectionTimeoutSeconds: TimeInterval
 
     public init(
         bindMode: ServerBindMode = .loopback,
+        bindHost: String? = nil,
         port: UInt16 = EndymionServerConfiguration.defaultPort,
         bearerToken: String? = nil,
         enableBonjour: Bool = false,
         bonjourServiceName: String = "Endymion Tutor",
         maxHeaderBytes: Int = HTTPRequestParser.defaultMaxHeaderBytes,
         maxRequestBodyBytes: Int = EndymionServerRouter.defaultMaxRequestBodyBytes,
+        maxConcurrentConnections: Int = EndymionServerConfiguration.defaultMaxConcurrentConnections,
         connectionTimeoutSeconds: TimeInterval = 30.0
     ) {
+        let trimmedHost = bindHost?.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedToken = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.bindMode = bindMode
+        self.bindHost = (trimmedHost?.isEmpty == false) ? trimmedHost : nil
         self.port = port
         self.bearerToken = (trimmedToken?.isEmpty == false) ? trimmedToken : nil
         self.enableBonjour = enableBonjour
         self.bonjourServiceName = bonjourServiceName
         self.maxHeaderBytes = max(1_024, maxHeaderBytes)
         self.maxRequestBodyBytes = max(1, maxRequestBodyBytes)
-        self.connectionTimeoutSeconds = max(1.0, connectionTimeoutSeconds)
+        self.maxConcurrentConnections = max(1, maxConcurrentConnections)
+        self.connectionTimeoutSeconds = min(max(connectionTimeoutSeconds, 0.01), 86_400.0)
     }
 
-    /// Validates safety invariants: `.lan` binding is strictly forbidden without a non-empty bearer token.
+    /// Validates safety invariants:
+    /// - `.lan` binding is strictly forbidden without a non-empty bearer token.
+    /// - `.loopback` binding rejects any explicit non-loopback `bindHost`.
     public func validate() throws {
         if bindMode == .lan {
             guard let token = bearerToken, !token.isEmpty else {
                 throw EndymionServerError.lanRequiresBearerToken
             }
+        } else if let host = bindHost {
+            guard Self.isLoopbackHost(host) else {
+                throw EndymionServerError.invalidHost(host)
+            }
         }
+    }
+
+    /// Returns whether `host` refers to IPv4/IPv6 loopback (`127.0.0.1`, `localhost`, or `::1`).
+    public static func isLoopbackHost(_ rawHost: String) -> Bool {
+        var normalized = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized.hasPrefix("[") && normalized.hasSuffix("]") && normalized.count >= 2 {
+            normalized.removeFirst()
+            normalized.removeLast()
+        }
+        return normalized == "127.0.0.1" || normalized == "localhost" || normalized == "::1"
     }
 }
 
 /// Typed errors raised while configuring or running ``EndymionHTTPServer``.
 public enum EndymionServerError: Error, LocalizedError, Sendable, Equatable {
     case lanRequiresBearerToken
+    case bearerTokenMismatch
+    case invalidHost(String)
     case invalidPort(UInt16)
     case alreadyRunning
     case listenerFailed(String)
@@ -68,10 +95,14 @@ public enum EndymionServerError: Error, LocalizedError, Sendable, Equatable {
         switch self {
         case .lanRequiresBearerToken:
             return "Refusing to bind EndymionServer on LAN without a non-empty bearer token."
+        case .bearerTokenMismatch:
+            return "EndymionServerConfiguration bearerToken does not match EndymionServerRouter bearerToken."
+        case .invalidHost(let host):
+            return "Bind host '\(host)' is invalid for the selected bind mode."
         case .invalidPort(let port):
             return "Invalid TCP listen port \(port)."
         case .alreadyRunning:
-            return "EndymionHTTPServer is already running."
+            return "EndymionHTTPServer is already starting or running."
         case .listenerFailed(let detail):
             return "Network listener failed: \(detail)"
         }
@@ -86,55 +117,80 @@ public actor EndymionHTTPServer {
     nonisolated public let configuration: EndymionServerConfiguration
     nonisolated public let router: EndymionServerRouter
 
+    private enum LifecycleState {
+        case idle
+        case starting(NWListener)
+        case running(NWListener, UInt16)
+    }
+
+    private struct ActiveConnection {
+        let connection: NWConnection
+        let task: Task<Void, Never>
+    }
+
+    private struct StartupGateState {
+        var continuation: CheckedContinuation<UInt16, Error>?
+        var pendingResult: Result<UInt16, Error>?
+        var finished = false
+    }
+
     private let listenerQueue: DispatchQueue
     private let connectionQueue: DispatchQueue
-    private var listener: NWListener?
-    private var boundPort: UInt16?
-    private var activeConnections: [UUID: NWConnection] = [:]
+    private var lifecycle: LifecycleState = .idle
+    private var activeConnections: [UUID: ActiveConnection] = [:]
 
     public init(
         configuration: EndymionServerConfiguration = .init(),
         router: EndymionServerRouter
     ) throws {
         try configuration.validate()
-        if configuration.bindMode == .lan {
-            guard let routerToken = router.bearerToken, !routerToken.isEmpty else {
-                throw EndymionServerError.lanRequiresBearerToken
-            }
+        let tokensMatch: Bool
+        switch (configuration.bearerToken, router.bearerToken) {
+        case (nil, nil):
+            tokensMatch = true
+        case let (configToken?, routerToken?):
+            tokensMatch = BearerTokenAuthenticator.constantTimeEquals(configToken, routerToken)
+        default:
+            tokensMatch = false
         }
+        guard tokensMatch else {
+            throw EndymionServerError.bearerTokenMismatch
+        }
+
         self.configuration = configuration
         self.router = router
         self.listenerQueue = DispatchQueue(
             label: "dev.endymion.server.listener",
             qos: .userInitiated
         )
+        // Serial queue for NWConnection event delivery per Network.framework contract.
         self.connectionQueue = DispatchQueue(
             label: "dev.endymion.server.connections",
-            qos: .userInitiated,
-            attributes: .concurrent
+            qos: .userInitiated
         )
     }
 
     /// Actual TCP port currently bound by the listener (especially useful when configured with port `0`).
     public var actualPort: UInt16? {
-        boundPort
+        if case .running(_, let port) = lifecycle {
+            return port
+        }
+        return nil
     }
 
     /// Whether the HTTP listener is currently accepting connections.
     public var isRunning: Bool {
-        listener != nil && boundPort != nil
+        if case .running = lifecycle {
+            return true
+        }
+        return false
     }
 
     /// Starts listening on the configured interface and port, returning the bound TCP port.
     @discardableResult
     public func start() async throws -> UInt16 {
         try configuration.validate()
-        if configuration.bindMode == .lan {
-            guard let routerToken = router.bearerToken, !routerToken.isEmpty else {
-                throw EndymionServerError.lanRequiresBearerToken
-            }
-        }
-        guard listener == nil else {
+        guard case .idle = lifecycle else {
             throw EndymionServerError.alreadyRunning
         }
 
@@ -149,85 +205,160 @@ public actor EndymionHTTPServer {
             )
         }
 
+        lifecycle = .starting(nwListener)
+
         nwListener.newConnectionHandler = { [weak self] connection in
             Task { [weak self] in
                 await self?.accept(connection: connection)
             }
         }
 
-        let startupGate = Mutex<Bool>(false)
-        let resolvedPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
-            nwListener.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    let shouldResume = startupGate.withLock { resumed -> Bool in
-                        guard !resumed else { return false }
-                        resumed = true
-                        return true
-                    }
-                    guard shouldResume else { return }
-                    if let port = nwListener.port?.rawValue, port > 0 {
-                        continuation.resume(returning: port)
-                    } else {
-                        nwListener.cancel()
-                        continuation.resume(
-                            throwing: EndymionServerError.listenerFailed("Listener became ready without a bound port.")
-                        )
-                    }
-
-                case .failed(let error):
-                    let shouldResume = startupGate.withLock { resumed -> Bool in
-                        guard !resumed else { return false }
-                        resumed = true
-                        return true
-                    }
-                    nwListener.cancel()
-                    if shouldResume {
-                        continuation.resume(
-                            throwing: EndymionServerError.listenerFailed(error.localizedDescription)
-                        )
-                    }
-
-                case .cancelled:
-                    let shouldResume = startupGate.withLock { resumed -> Bool in
-                        guard !resumed else { return false }
-                        resumed = true
-                        return true
-                    }
-                    if shouldResume {
-                        continuation.resume(
-                            throwing: EndymionServerError.listenerFailed("Listener cancelled before becoming ready.")
-                        )
-                    }
-
-                case .setup, .waiting:
-                    break
-
-                @unknown default:
-                    break
+        let startupGate = Mutex(StartupGateState())
+        let finishStartup: @Sendable (Result<UInt16, Error>) -> Void = { outcome in
+            let continuationToResume: CheckedContinuation<UInt16, Error>? = startupGate.withLock { state in
+                guard !state.finished else { return nil }
+                if let cont = state.continuation {
+                    state.finished = true
+                    state.continuation = nil
+                    return cont
+                }
+                if state.pendingResult == nil {
+                    state.pendingResult = outcome
+                }
+                return nil
+            }
+            if let continuationToResume {
+                switch outcome {
+                case .success(let port):
+                    continuationToResume.resume(returning: port)
+                case .failure(let error):
+                    continuationToResume.resume(throwing: error)
                 }
             }
-            nwListener.start(queue: listenerQueue)
         }
 
-        self.listener = nwListener
-        self.boundPort = resolvedPort
-        return resolvedPort
+        nwListener.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                if let port = nwListener.port?.rawValue, port > 0 {
+                    finishStartup(.success(port))
+                } else {
+                    nwListener.cancel()
+                    finishStartup(
+                        .failure(
+                            EndymionServerError.listenerFailed("Listener became ready without a bound port.")
+                        )
+                    )
+                }
+
+            case .waiting(let error):
+                // macOS reports EADDRINUSE / bind conflicts as `.waiting(error)` rather than `.failed`.
+                // Cancel and fail startup immediately instead of hanging indefinitely.
+                let stillStarting = startupGate.withLock { !$0.finished }
+                if stillStarting {
+                    nwListener.cancel()
+                    finishStartup(.failure(EndymionServerError.listenerFailed(error.localizedDescription)))
+                }
+
+            case .failed(let error):
+                nwListener.cancel()
+                finishStartup(.failure(EndymionServerError.listenerFailed(error.localizedDescription)))
+                Task { [weak self] in
+                    await self?.handleListenerTerminated(nwListener)
+                }
+
+            case .cancelled:
+                finishStartup(.failure(EndymionServerError.listenerFailed("Listener cancelled before becoming ready.")))
+                Task { [weak self] in
+                    await self?.handleListenerTerminated(nwListener)
+                }
+
+            case .setup:
+                break
+
+            @unknown default:
+                break
+            }
+        }
+
+        do {
+            let resolvedPort: UInt16 = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    let immediate: Result<UInt16, Error>? = startupGate.withLock { state in
+                        if let pending = state.pendingResult {
+                            state.finished = true
+                            state.pendingResult = nil
+                            return pending
+                        }
+                        if Task.isCancelled {
+                            state.finished = true
+                            return .failure(CancellationError())
+                        }
+                        state.continuation = continuation
+                        return nil
+                    }
+                    if let immediate {
+                        if case .failure = immediate {
+                            nwListener.cancel()
+                        }
+                        switch immediate {
+                        case .success(let port):
+                            continuation.resume(returning: port)
+                        case .failure(let error):
+                            continuation.resume(throwing: error)
+                        }
+                    } else {
+                        nwListener.start(queue: listenerQueue)
+                    }
+                }
+            } onCancel: {
+                nwListener.cancel()
+                finishStartup(.failure(CancellationError()))
+            }
+
+            // Ensure stop() was not called concurrently while awaiting startup.
+            if case .starting(let current) = lifecycle, current === nwListener {
+                lifecycle = .running(nwListener, resolvedPort)
+                return resolvedPort
+            }
+
+            nwListener.cancel()
+            throw EndymionServerError.listenerFailed("Listener was stopped during startup.")
+        } catch {
+            if case .starting(let current) = lifecycle, current === nwListener {
+                lifecycle = .idle
+            }
+            nwListener.newConnectionHandler = nil
+            nwListener.stateUpdateHandler = nil
+            nwListener.cancel()
+            throw error
+        }
     }
 
-    /// Gracefully stops the listener and cancels all active client connections (idempotent).
+    /// Gracefully stops the listener, cancels and awaits all active client connection tasks,
+    /// and flushes pending router bookkeeping (idempotent).
     public func stop() async {
-        let existingListener = listener
-        listener = nil
-        boundPort = nil
+        let existingListener: NWListener?
+        switch lifecycle {
+        case .idle:
+            existingListener = nil
+        case .starting(let listener), .running(let listener, _):
+            existingListener = listener
+        }
+        lifecycle = .idle
+
         existingListener?.newConnectionHandler = nil
         existingListener?.stateUpdateHandler = nil
         existingListener?.cancel()
 
-        let openConnections = activeConnections.values
+        let openEntries = Array(activeConnections.values)
         activeConnections.removeAll()
-        for connection in openConnections {
-            connection.cancel()
+        for entry in openEntries {
+            entry.connection.cancel()
+            entry.task.cancel()
+        }
+        for entry in openEntries {
+            await entry.task.value
         }
 
         await router.flushAllBookkeeping()
@@ -235,46 +366,86 @@ public actor EndymionHTTPServer {
 
     // MARK: - Listener & Connection Management
 
+    private func handleListenerTerminated(_ terminatedListener: NWListener) {
+        switch lifecycle {
+        case .starting(let current) where current === terminatedListener:
+            lifecycle = .idle
+        case .running(let current, _) where current === terminatedListener:
+            lifecycle = .idle
+        default:
+            break
+        }
+    }
+
     private func makeListener() throws -> NWListener {
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
 
+        let nwPort: NWEndpoint.Port
+        if configuration.port == 0 {
+            nwPort = .any
+        } else if let explicit = NWEndpoint.Port(rawValue: configuration.port) {
+            nwPort = explicit
+        } else {
+            throw EndymionServerError.invalidPort(configuration.port)
+        }
+
         switch configuration.bindMode {
         case .loopback:
-            let nwPort: NWEndpoint.Port
-            if configuration.port == 0 {
-                nwPort = .any
-            } else if let explicit = NWEndpoint.Port(rawValue: configuration.port) {
-                nwPort = explicit
-            } else {
-                throw EndymionServerError.invalidPort(configuration.port)
-            }
-            parameters.requiredLocalEndpoint = NWEndpoint.hostPort(
-                host: .ipv4(.loopback),
-                port: nwPort
-            )
+            let host = resolveLoopbackEndpointHost(configuration.bindHost)
+            parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: host, port: nwPort)
             return try NWListener(using: parameters)
 
         case .lan:
+            if let explicitHost = configuration.bindHost {
+                let normalized = stripBrackets(explicitHost).lowercased()
+                if normalized != "0.0.0.0" && normalized != "::" && normalized != "*" {
+                    let nwHost = NWEndpoint.Host(stripBrackets(explicitHost))
+                    parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: nwHost, port: nwPort)
+                    return try NWListener(using: parameters)
+                }
+            }
             if configuration.port == 0 {
                 return try NWListener(using: parameters)
             }
-            guard let explicit = NWEndpoint.Port(rawValue: configuration.port) else {
-                throw EndymionServerError.invalidPort(configuration.port)
-            }
-            return try NWListener(using: parameters, on: explicit)
+            return try NWListener(using: parameters, on: nwPort)
         }
     }
 
-    private func accept(connection: NWConnection) {
-        let connectionID = UUID()
-        activeConnections[connectionID] = connection
+    private func resolveLoopbackEndpointHost(_ rawHost: String?) -> NWEndpoint.Host {
+        guard let rawHost else {
+            return .ipv4(.loopback)
+        }
+        let normalized = stripBrackets(rawHost).lowercased()
+        if normalized == "::1" {
+            return .ipv6(.loopback)
+        }
+        return .ipv4(.loopback)
+    }
 
+    private func stripBrackets(_ rawHost: String) -> String {
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if host.hasPrefix("[") && host.hasSuffix("]") && host.count >= 2 {
+            host.removeFirst()
+            host.removeLast()
+        }
+        return host
+    }
+
+    private func accept(connection: NWConnection) {
+        guard case .running = lifecycle,
+              activeConnections.count < configuration.maxConcurrentConnections
+        else {
+            connection.cancel()
+            return
+        }
+
+        let connectionID = UUID()
         let router = self.router
         let config = self.configuration
         let queue = self.connectionQueue
 
-        Task.detached(priority: .userInitiated) { [weak self] in
+        let task = Task.detached(priority: .userInitiated) { [weak self] in
             await Self.serve(
                 connection: connection,
                 queue: queue,
@@ -283,6 +454,7 @@ public actor EndymionHTTPServer {
             )
             await self?.removeConnection(id: connectionID)
         }
+        activeConnections[connectionID] = ActiveConnection(connection: connection, task: task)
     }
 
     private func removeConnection(id: UUID) {
@@ -302,15 +474,17 @@ public actor EndymionHTTPServer {
             connection.cancel()
         }
 
-        let timeoutNanoseconds = UInt64(configuration.connectionTimeoutSeconds * 1_000_000_000)
-        let timeoutTask = Task.detached(priority: .utility) {
-            try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+        // Timeout is strictly scoped to reading/parsing the incoming HTTP request —
+        // cancelled immediately once parsed so long LLM generations are never aborted.
+        let timeoutSeconds = min(max(configuration.connectionTimeoutSeconds, 0.01), 86_400.0)
+        let readTimeoutTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(for: .seconds(timeoutSeconds))
             if !Task.isCancelled {
                 connection.cancel()
             }
         }
         defer {
-            timeoutTask.cancel()
+            readTimeoutTask.cancel()
         }
 
         var parser = HTTPRequestParser(
@@ -319,19 +493,22 @@ public actor EndymionHTTPServer {
         )
         var receivedAnyBytes = false
 
-        while true {
+        while !Task.isCancelled {
             guard let received = await receiveChunk(from: connection) else {
                 return
             }
 
             if !received.data.isEmpty {
                 receivedAnyBytes = true
+            } else if !received.isEOF {
+                // Guard against empty non-EOF deliveries spinning the read loop.
+                return
             }
 
             let parseOutcome = parser.append(received.data)
             switch parseOutcome {
             case .incomplete(let shouldSendContinue):
-                if shouldSendContinue {
+                if shouldSendContinue && !received.isEOF {
                     let sent = await sendBytes(
                         Data("HTTP/1.1 100 Continue\r\n\r\n".utf8),
                         isFinal: false,
@@ -342,6 +519,7 @@ public actor EndymionHTTPServer {
                     }
                 }
                 if received.isEOF {
+                    readTimeoutTask.cancel()
                     if receivedAnyBytes {
                         let badRequest = HTTPResponse.error(
                             .badRequest,
@@ -354,11 +532,16 @@ public actor EndymionHTTPServer {
                 }
 
             case .failed(let errorResponse):
+                readTimeoutTask.cancel()
                 _ = await sendBytes(errorResponse.serializedHTTP11(), isFinal: true, on: connection)
                 return
 
             case .complete(let request):
+                // Cancel request-read timeout BEFORE executing potentially long Qwen 3.5 inference.
+                readTimeoutTask.cancel()
+                guard !Task.isCancelled else { return }
                 let response = await router.handle(request)
+                guard !Task.isCancelled else { return }
                 _ = await sendBytes(response.serializedHTTP11(), isFinal: true, on: connection)
                 return
             }

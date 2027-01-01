@@ -25,6 +25,7 @@ public struct ConfidencePickerBarView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .tint(isSelected ? level.tintColor : .secondary)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
                 .help(level.helpText)
             }
         }

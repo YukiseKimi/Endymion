@@ -41,14 +41,15 @@ public struct GoldTurnEditorSheet: View {
                 .toggleStyle(.checkbox)
 
             if includeCustomEdit {
-                TextField(
-                    "Edited ideal tutor reply",
-                    text: $editedDraft,
-                    axis: .vertical
-                )
-                .lineLimit(6...14)
-                .textFieldStyle(.roundedBorder)
-                .font(.body)
+                TextEditor(text: $editedDraft)
+                    .font(.body)
+                    .padding(6)
+                    .frame(minHeight: 150, idealHeight: 200, maxHeight: 260)
+                    .background(.background, in: .rect(cornerRadius: 8))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(Color.secondary.opacity(0.3), lineWidth: 1)
+                    }
             } else {
                 ScrollView {
                     Text(message.content)

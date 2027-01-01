@@ -11,13 +11,9 @@ public struct TutorConversationView: View {
     @State private var goldEditorTarget: TutorMessage?
     @State private var isShowingNewSessionSheet = false
     @State private var newSessionTopic = ""
-    @State private var selectedBudget: EndymionMemory.CognitiveBudget
-    @State private var selectedPreset: ModelPreset
 
     public init(model: TutorWorkspaceModel) {
         self.model = model
-        self._selectedBudget = State(initialValue: model.cognitiveBudget)
-        self._selectedPreset = State(initialValue: model.selectedModelPreset)
     }
 
     public var body: some View {
@@ -25,6 +21,18 @@ public struct TutorConversationView: View {
             sessionControlBar
 
             Divider()
+
+            if let persistenceWarning = model.persistenceWarning {
+                HStack(spacing: 8) {
+                    Label(persistenceWarning, systemImage: "externaldrive.badge.exclamationmark")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.12))
+            }
 
             if let errorMessage = model.errorMessage {
                 HStack(spacing: 8) {
@@ -56,22 +64,6 @@ public struct TutorConversationView: View {
         .sheet(isPresented: $isShowingNewSessionSheet) {
             newSessionSheet
         }
-        .onChange(of: selectedBudget) { _, newValue in
-            try? model.setCognitiveBudget(newValue)
-        }
-        .onChange(of: model.cognitiveBudget) { _, newValue in
-            if selectedBudget != newValue {
-                selectedBudget = newValue
-            }
-        }
-        .onChange(of: selectedPreset) { _, newValue in
-            model.selectModelPreset(newValue)
-        }
-        .onChange(of: model.selectedModelPreset) { _, newValue in
-            if selectedPreset != newValue {
-                selectedPreset = newValue
-            }
-        }
     }
 
     private var sessionControlBar: some View {
@@ -96,7 +88,7 @@ public struct TutorConversationView: View {
 
             Spacer(minLength: 8)
 
-            Picker("Cognitive Load", selection: $selectedBudget) {
+            Picker("Cognitive Load", selection: $model.cognitiveBudgetBindingValue) {
                 Text("Short").tag(EndymionMemory.CognitiveBudget.short)
                 Text("Deep").tag(EndymionMemory.CognitiveBudget.deepFocus)
             }
@@ -105,15 +97,15 @@ public struct TutorConversationView: View {
             .frame(width: 132)
             .help("Cognitive load chunk budget: Short (~100 words) vs. Deep Focus")
 
-            Picker("Model Preset", selection: $selectedPreset) {
-                ForEach(ModelPreset.allCases) { preset in
+            Picker("Model Preset", selection: $model.modelPresetBindingValue) {
+                ForEach(model.availableModelPresets) { preset in
                     Text(preset.shortLabel).tag(preset)
                 }
             }
             .pickerStyle(.menu)
             .labelsHidden()
             .frame(width: 128)
-            .help("Select active Qwen 3.5 model preset")
+            .help("Select active Qwen 3.5 model preset compatible with this Mac's unified memory")
 
             Button("New Session", systemImage: "plus.bubble", action: openNewSessionSheet)
                 .buttonStyle(.bordered)
@@ -160,6 +152,13 @@ public struct TutorConversationView: View {
                 if let lastID = model.messages.last?.id {
                     withAnimation {
                         proxy.scrollTo(lastID, anchor: .bottom)
+                    }
+                }
+            }
+            .onChange(of: model.isSending) { _, sending in
+                if sending {
+                    withAnimation {
+                        proxy.scrollTo("streaming-turn", anchor: .bottom)
                     }
                 }
             }
@@ -234,16 +233,29 @@ public struct TutorConversationView: View {
     // MARK: - Actions
 
     private func sendCurrentMessage() {
-        let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !model.isSending else { return }
+        let draft = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !draft.isEmpty, !model.isSending else { return }
         composerText = ""
         Task {
-            _ = try? await model.sendMessage(trimmed)
+            do {
+                _ = try await model.sendMessage(draft)
+            } catch is CancellationError {
+                // Deliberate session/model reset cancelled this send; do not restore stale draft.
+            } catch {
+                // Preserve user's text on error so they never lose a typed explanation.
+                if composerText.isEmpty {
+                    composerText = draft
+                }
+            }
         }
     }
 
     private func saveGoldTurn(turnID: String, editedContent: String?) {
-        try? model.markGoldTurn(turnID: turnID, editedContent: editedContent)
+        do {
+            try model.markGoldTurn(turnID: turnID, editedContent: editedContent)
+        } catch {
+            model.reportError("Could not save Gold turn: \(error.localizedDescription)")
+        }
     }
 
     private func openNewSessionSheet() {
@@ -260,7 +272,11 @@ public struct TutorConversationView: View {
         guard !goal.isEmpty else { return }
         isShowingNewSessionSheet = false
         Task {
-            _ = try? await model.startNewSession(topicGoal: goal)
+            do {
+                _ = try await model.startNewSession(topicGoal: goal)
+            } catch {
+                model.reportError(error.localizedDescription)
+            }
         }
     }
 }

@@ -14,6 +14,7 @@ public struct LearnerSettingsView: View {
     @State private var pacingMode: PacingMode
     @State private var depthTarget: DepthTarget
     @State private var cognitiveBudget: CognitiveBudget
+    @State private var preferencesFeedback: String?
     @State private var exportFeedback: String?
 
     public init(model: TutorWorkspaceModel) {
@@ -82,6 +83,11 @@ public struct LearnerSettingsView: View {
                 }
 
                 HStack {
+                    if let preferencesFeedback {
+                        Text(preferencesFeedback)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
                     Button("Save Preferences", systemImage: "checkmark.circle", action: saveProfile)
                         .buttonStyle(.borderedProminent)
@@ -147,9 +153,9 @@ public struct LearnerSettingsView: View {
         updated.cognitiveBudget = cognitiveBudget
         do {
             try model.updateLearnerProfile(updated)
-            exportFeedback = "Saved learner preferences."
+            preferencesFeedback = "Saved learner preferences."
         } catch {
-            exportFeedback = "Failed to save preferences: \(error.localizedDescription)"
+            preferencesFeedback = "Failed to save preferences: \(error.localizedDescription)"
         }
     }
 

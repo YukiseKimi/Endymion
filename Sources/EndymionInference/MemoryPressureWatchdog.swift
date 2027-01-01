@@ -28,7 +28,7 @@ public final class MemoryPressureWatchdog: Sendable {
     private struct State {
         var source: (any DispatchSourceMemoryPressure)?
         var currentLevel: MemoryPressureLevel = .normal
-        var observers: [(id: UUID, handler: @Sendable (MemoryPressureLevel) -> Void)] = []
+        var observers: [(id: UUID, notifyOnRecovery: Bool, handler: @Sendable (MemoryPressureLevel) -> Void)] = []
         var lastCacheClearInstant: ContinuousClock.Instant?
     }
 
@@ -125,14 +125,21 @@ public final class MemoryPressureWatchdog: Sendable {
     }
 
     /// Registers an additional pressure observer and returns its cancellation token.
+    ///
+    /// - Parameters:
+    ///   - id: Optional stable identifier for replacing/removing this observer.
+    ///   - notifyOnRecovery: When `true`, also delivers `.normal` transitions so UI status
+    ///     indicators clear after pressure subsides (`cacheClearer` and `onPressure` still run
+    ///     strictly on `.warning` / `.critical`).
     @discardableResult
     public func addObserver(
         id: UUID = UUID(),
+        notifyOnRecovery: Bool = false,
         _ handler: @escaping @Sendable (MemoryPressureLevel) -> Void
     ) -> UUID {
         state.withLock { state in
             state.observers.removeAll { $0.id == id }
-            state.observers.append((id: id, handler: handler))
+            state.observers.append((id: id, notifyOnRecovery: notifyOnRecovery, handler: handler))
         }
         return id
     }
@@ -156,23 +163,25 @@ public final class MemoryPressureWatchdog: Sendable {
     // MARK: - Private Dispatch
 
     private func dispatchPressure(_ level: MemoryPressureLevel) {
+        let isElevated = (level == .warning || level == .critical)
         let observers: [@Sendable (MemoryPressureLevel) -> Void] = state.withLock { state in
             state.currentLevel = level
-            guard level == .warning || level == .critical else {
-                return []
+            if isElevated {
+                return state.observers.map(\.handler)
             }
-            return state.observers.map(\.handler)
+            return state.observers
+                .filter(\.notifyOnRecovery)
+                .map(\.handler)
         }
 
-        guard level == .warning || level == .critical else {
-            return
+        if isElevated {
+            if let cacheClearer {
+                cacheClearer()
+                state.withLock { $0.lastCacheClearInstant = .now }
+            }
+            onPressure?(level)
         }
 
-        if let cacheClearer {
-            cacheClearer()
-            state.withLock { $0.lastCacheClearInstant = .now }
-        }
-        onPressure?(level)
         for observer in observers {
             observer(level)
         }

@@ -11,7 +11,8 @@ public enum HTTPRequestParseResult: Sendable, Equatable {
 }
 
 /// Incremental HTTP/1.1 request parser handling arbitrary TCP chunk boundaries,
-/// header size caps, `Content-Length` framing, and early `413 Payload Too Large` rejection.
+/// strict RFC 9110 anti-smuggling validation, header size caps, `Content-Length` framing,
+/// and early `413 Payload Too Large` rejection.
 public struct HTTPRequestParser: Sendable {
     public static let defaultMaxHeaderBytes: Int = 16 * 1024
     public static let defaultMaxBodyBytes: Int = 1_048_576 // 1 MiB
@@ -28,6 +29,7 @@ public struct HTTPRequestParser: Sendable {
     private struct ParsedHeader: Sendable {
         let method: String
         let target: String
+        let isHTTP11: Bool
         let headers: [String: String]
         let contentLength: Int
         let bodyStartOffset: Int
@@ -73,20 +75,8 @@ public struct HTTPRequestParser: Sendable {
             }
 
             let headerData = buffer.subdata(in: 0..<headerByteCount)
-            guard let headerString = String(data: headerData, encoding: .utf8)
-                ?? String(data: headerData, encoding: .isoLatin1)
-            else {
-                return .failed(
-                    .error(
-                        .badRequest,
-                        code: "invalid_header_encoding",
-                        message: "HTTP headers could not be decoded."
-                    )
-                )
-            }
-
             switch Self.parseHeaderBlock(
-                headerString,
+                headerData,
                 bodyStartOffset: delimiterRange.upperBound,
                 maxBodyBytes: maxBodyBytes
             ) {
@@ -104,7 +94,8 @@ public struct HTTPRequestParser: Sendable {
         let availableBodyBytes = buffer.count - header.bodyStartOffset
         if availableBodyBytes < header.contentLength {
             var shouldContinue = false
-            if !sentContinue,
+            if header.isHTTP11,
+               !sentContinue,
                let expect = header.headers["expect"]?.lowercased(),
                expect.contains("100-continue")
             {
@@ -134,17 +125,30 @@ public struct HTTPRequestParser: Sendable {
     }
 
     private static func parseHeaderBlock(
-        _ raw: String,
+        _ headerData: Data,
         bodyStartOffset: Int,
         maxBodyBytes: Int
     ) -> HeaderParseOutcome {
-        let lines = raw.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first, !requestLine.isEmpty else {
+        // Split strictly on CRLF (`\r\n`) at the byte level and reject any bare CR or bare LF.
+        guard let lines = splitStrictCRLF(headerData) else {
+            return .failure(
+                .error(
+                    .badRequest,
+                    code: "bare_cr_or_lf",
+                    message: "HTTP header block contains bare CR or LF characters."
+                )
+            )
+        }
+
+        guard let requestLineBytes = lines.first,
+              !requestLineBytes.isEmpty,
+              let requestLine = String(data: requestLineBytes, encoding: .ascii)
+        else {
             return .failure(
                 .error(
                     .badRequest,
                     code: "malformed_request_line",
-                    message: "Missing HTTP request line."
+                    message: "Missing or non-ASCII HTTP request line."
                 )
             )
         }
@@ -160,12 +164,13 @@ public struct HTTPRequestParser: Sendable {
             )
         }
 
-        let method = String(requestParts[0]).uppercased()
+        let method = String(requestParts[0])
         let target = String(requestParts[1])
-        let httpVersion = String(requestParts[2]).uppercased()
+        let httpVersion = String(requestParts[2])
 
-        guard !method.isEmpty,
+        guard isValidToken(method),
               target.hasPrefix("/"),
+              !target.utf8.contains(where: { $0 <= 0x20 || $0 == 0x7F }),
               httpVersion == "HTTP/1.1" || httpVersion == "HTTP/1.0"
         else {
             return .failure(
@@ -177,11 +182,24 @@ public struct HTTPRequestParser: Sendable {
             )
         }
 
+        let isHTTP11 = (httpVersion == "HTTP/1.1")
         var headers: [String: String] = [:]
         var seenContentLength: Int?
 
-        for line in lines.dropFirst() where !line.isEmpty {
-            guard let colonIndex = line.firstIndex(of: ":") else {
+        for lineBytes in lines.dropFirst() {
+            if lineBytes.isEmpty {
+                return .failure(
+                    .error(
+                        .badRequest,
+                        code: "malformed_header",
+                        message: "Unexpected empty line inside HTTP header block."
+                    )
+                )
+            }
+            guard let line = String(data: lineBytes, encoding: .utf8)
+                ?? String(data: lineBytes, encoding: .isoLatin1),
+                let colonIndex = line.firstIndex(of: ":")
+            else {
                 return .failure(
                     .error(
                         .badRequest,
@@ -190,23 +208,51 @@ public struct HTTPRequestParser: Sendable {
                     )
                 )
             }
-            let name = String(line[..<colonIndex])
-                .trimmingCharacters(in: .whitespaces)
-                .lowercased()
-            let value = String(line[line.index(after: colonIndex)...])
-                .trimmingCharacters(in: .whitespaces)
-            guard !name.isEmpty else {
+
+            // Strictly validate raw header name (RFC 9110 tchar, NO whitespace before ':').
+            let rawName = String(line[..<colonIndex])
+            guard isValidToken(rawName) else {
                 return .failure(
                     .error(
                         .badRequest,
-                        code: "malformed_header",
-                        message: "Empty HTTP header name."
+                        code: "invalid_header_name",
+                        message: "Invalid HTTP header name."
+                    )
+                )
+            }
+
+            let rawValue = String(line[line.index(after: colonIndex)...])
+            guard isValidHeaderValue(rawValue) else {
+                return .failure(
+                    .error(
+                        .badRequest,
+                        code: "invalid_header_value",
+                        message: "Invalid control character in HTTP header value."
+                    )
+                )
+            }
+
+            let name = rawName.lowercased()
+            let value = trimOptionalWhitespace(rawValue)
+
+            // Reject ANY Transfer-Encoding header unconditionally to prevent CL.TE/TE.CL smuggling.
+            if name == "transfer-encoding" {
+                return .failure(
+                    .error(
+                        .badRequest,
+                        code: "unsupported_transfer_encoding",
+                        message: "Transfer-Encoding is not supported; use Content-Length framing."
                     )
                 )
             }
 
             if name == "content-length" {
-                guard let parsedLength = Int(value), parsedLength >= 0 else {
+                // RFC 9110: Content-Length must be strictly 1*DIGIT (rejects +5, -1, spaces, hex).
+                guard !value.isEmpty,
+                      value.utf8.allSatisfy({ (0x30...0x39).contains($0) }),
+                      let parsedLength = Int(value),
+                      parsedLength >= 0
+                else {
                     return .failure(
                         .error(
                             .badRequest,
@@ -234,19 +280,6 @@ public struct HTTPRequestParser: Sendable {
             }
         }
 
-        if let transferEncoding = headers["transfer-encoding"]?.lowercased(),
-           !transferEncoding.isEmpty,
-           transferEncoding != "identity"
-        {
-            return .failure(
-                .error(
-                    .badRequest,
-                    code: "unsupported_transfer_encoding",
-                    message: "Only Content-Length request framing is supported."
-                )
-            )
-        }
-
         let contentLength = seenContentLength ?? 0
         if contentLength > maxBodyBytes {
             return .failure(
@@ -260,12 +293,110 @@ public struct HTTPRequestParser: Sendable {
 
         return .success(
             ParsedHeader(
-                method: method,
+                method: method.uppercased(),
                 target: target,
+                isHTTP11: isHTTP11,
                 headers: headers,
                 contentLength: contentLength,
                 bodyStartOffset: bodyStartOffset
             )
         )
+    }
+
+    // MARK: - RFC 9110 Validation Helpers
+
+    /// Splits raw header bytes strictly on `\r\n`, returning `nil` if any lone `\r` or `\n` occurs.
+    private static func splitStrictCRLF(_ data: Data) -> [Data]? {
+        let bytes = Array(data)
+        var lines: [Data] = []
+        var lineStart = 0
+        var index = 0
+
+        while index < bytes.count {
+            let byte = bytes[index]
+            if byte == 0x0D { // \r
+                guard index + 1 < bytes.count, bytes[index + 1] == 0x0A else {
+                    return nil // bare CR
+                }
+                lines.append(Data(bytes[lineStart..<index]))
+                index += 2
+                lineStart = index
+            } else if byte == 0x0A { // bare LF
+                return nil
+            } else {
+                index += 1
+            }
+        }
+
+        lines.append(Data(bytes[lineStart..<bytes.count]))
+        return lines
+    }
+
+    /// RFC 9110 `token = 1*tchar` where `tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." / "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA`.
+    private static func isValidToken(_ string: String) -> Bool {
+        guard !string.isEmpty else { return false }
+        for byte in string.utf8 {
+            if !isTokenChar(byte) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func isTokenChar(_ byte: UInt8) -> Bool {
+        if (0x30...0x39).contains(byte) // 0-9
+            || (0x41...0x5A).contains(byte) // A-Z
+            || (0x61...0x7A).contains(byte) // a-z
+        {
+            return true
+        }
+        switch byte {
+        case 0x21, // !
+             0x23, // #
+             0x24, // $
+             0x25, // %
+             0x26, // &
+             0x27, // '
+             0x2A, // *
+             0x2B, // +
+             0x2D, // -
+             0x2E, // .
+             0x5E, // ^
+             0x5F, // _
+             0x60, // `
+             0x7C, // |
+             0x7E: // ~
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Rejects CTL characters (except HTAB 0x09) inside HTTP field values.
+    private static func isValidHeaderValue(_ string: String) -> Bool {
+        for byte in string.utf8 {
+            if (byte < 0x20 && byte != 0x09) || byte == 0x7F {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Trims RFC 9110 OWS (SP 0x20 and HTAB 0x09) from the edges of a field value.
+    private static func trimOptionalWhitespace(_ string: String) -> String {
+        var start = string.startIndex
+        var end = string.endIndex
+        while start < end, string[start] == " " || string[start] == "\t" {
+            start = string.index(after: start)
+        }
+        while end > start {
+            let prev = string.index(before: end)
+            if string[prev] == " " || string[prev] == "\t" {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return String(string[start..<end])
     }
 }

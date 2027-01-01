@@ -205,6 +205,7 @@ public actor TutorOrchestrator {
         session: TutorSession,
         initialConceptID: String,
         initialPhase: PedagogicalPhase? = nil,
+        initialHistory: [InferenceMessage] = [],
         memoryStore: MemoryStore,
         toolRouter: ToolRouter,
         engine: any InferenceEngine,
@@ -235,6 +236,10 @@ public actor TutorOrchestrator {
         self.watchdog = watchdog
         self.watchdogObserverID = UUID()
         self.pedagogicalState = resolvedState
+        self.conversationHistory = Self.normalizeInitialHistory(
+            initialHistory,
+            maxMessages: max(configuration.maxHistoryMessagesOnWarning * 4, 32)
+        )
 
         if let watchdog {
             watchdog.addObserver(id: watchdogObserverID) { [weak self] level in
@@ -928,6 +933,22 @@ public actor TutorOrchestrator {
         )
         try memoryStore.upsertConcept(created)
         return created
+    }
+
+    private static func normalizeInitialHistory(
+        _ rawHistory: [InferenceMessage],
+        maxMessages: Int
+    ) -> [InferenceMessage] {
+        guard !rawHistory.isEmpty, maxMessages > 0 else { return [] }
+        // Only replay clean user/assistant conversation pairs and align on a leading `.user` boundary.
+        let conversational = rawHistory.filter { $0.role == .user || $0.role == .assistant }
+        var trimmed = conversational.count > maxMessages
+            ? Array(conversational.suffix(maxMessages))
+            : conversational
+        while let first = trimmed.first, first.role != .user {
+            trimmed.removeFirst()
+        }
+        return trimmed
     }
 
     private static func humanizedConceptTitle(from conceptID: String) -> String {

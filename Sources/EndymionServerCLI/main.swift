@@ -8,11 +8,17 @@ import EndymionTools
 import Foundation
 import Synchronization
 
+private enum ServerEmbedderChoice: String, Sendable {
+    case hash
+    case mlx
+}
+
 private struct ServerCLIOptions: Sendable {
     var host: String = "127.0.0.1"
     var port: UInt16 = EndymionServerConfiguration.defaultPort
     var databasePath: String = ServerCLIOptions.defaultDatabasePath
     var modelID: String? = nil
+    var embedder: ServerEmbedderChoice = .hash
     var bindLAN: Bool = false
     var bearerToken: String? = nil
     var allowOnlineDocs: Bool = false
@@ -36,6 +42,7 @@ private enum ServerCLIError: LocalizedError {
     case missingValue(String)
     case invalidPort(String)
     case invalidHost(String)
+    case invalidEmbedder(String)
     case unknownFlag(String)
 
     var errorDescription: String? {
@@ -46,6 +53,8 @@ private enum ServerCLIError: LocalizedError {
             return "Invalid TCP port '\(value)'. Expected an integer in 0...65535."
         case .invalidHost(let host):
             return "Host '\(host)' requires '--bind-lan --token <secret>' for non-loopback binding."
+        case .invalidEmbedder(let value):
+            return "Invalid embedder '\(value)'. Expected 'hash' or 'mlx'."
         case .unknownFlag(let flag):
             return "Unknown flag '\(flag)'. Run 'endymion-server --help' for usage."
         }
@@ -80,6 +89,13 @@ private func parseServerCLIArguments(_ args: [String]) throws -> ServerCLIOption
             index += 1
             guard index < args.count else { throw ServerCLIError.missingValue(flag) }
             options.modelID = args[index]
+        case "--embedder":
+            index += 1
+            guard index < args.count else { throw ServerCLIError.missingValue(flag) }
+            guard let choice = ServerEmbedderChoice(rawValue: args[index].lowercased()) else {
+                throw ServerCLIError.invalidEmbedder(args[index])
+            }
+            options.embedder = choice
         case "--bind-lan":
             options.bindLAN = true
         case "--token":
@@ -96,9 +112,7 @@ private func parseServerCLIArguments(_ args: [String]) throws -> ServerCLIOption
         index += 1
     }
 
-    let normalizedHost = options.host.lowercased()
-    let isLoopbackHost = normalizedHost == "127.0.0.1" || normalizedHost == "localhost"
-    if !options.bindLAN && !isLoopbackHost {
+    if !options.bindLAN && !EndymionServerConfiguration.isLoopbackHost(options.host) {
         throw ServerCLIError.invalidHost(options.host)
     }
 
@@ -113,10 +127,11 @@ private func printServerUsage() {
       endymion-server [options]
 
     Options:
-      --host <addr>      Bind address (default: 127.0.0.1; non-loopback requires --bind-lan)
+      --host <addr>      Bind address (default: 127.0.0.1; accepts ::1/localhost; non-loopback requires --bind-lan)
       --port <uint16>    TCP listen port, or 0 for ephemeral port (default: \(EndymionServerConfiguration.defaultPort))
       --db <path>        SQLite database path (default: ~/Library/Application Support/Endymion/endymion.sqlite)
       --model <hf-id>    Qwen 3.5 MLX model ID (default: hardware-recommended interactive model)
+      --embedder <mode>  RAG embedder: 'hash' (zero-download offline default) or 'mlx' (BGE-small on-demand)
       --bind-lan         Bind across LAN interfaces (REQUIRES --token <secret>)
       --token <secret>   Bearer token protecting /api/* routes (or ENDYMION_SERVER_TOKEN env var)
       --online-docs      Enable opt-in fetch_latest_docs tool (default: Offline Mode)
@@ -166,9 +181,11 @@ do {
     let envToken = ProcessInfo.processInfo.environment["ENDYMION_SERVER_TOKEN"]
     let effectiveToken = options.bearerToken ?? envToken
     let bindMode: ServerBindMode = options.bindLAN ? .lan : .loopback
+    let explicitHost: String? = (bindMode == .lan && options.host == "127.0.0.1") ? nil : options.host
 
     let serverConfig = EndymionServerConfiguration(
         bindMode: bindMode,
+        bindHost: explicitHost,
         port: options.port,
         bearerToken: effectiveToken,
         enableBonjour: options.enableBonjour
@@ -183,11 +200,27 @@ do {
     let memoryStore = MemoryStore(database: database)
     _ = try memoryStore.fetchOrCreateDefaultProfile()
 
+    let watchdog = MemoryPressureWatchdog(cacheClearer: MemoryPressureWatchdog.mlxCacheClearer)
+
+    let embedder: any TextEmbeddingProvider
+    switch options.embedder {
+    case .hash:
+        embedder = DeterministicHashEmbedder()
+    case .mlx:
+        let mlxEmbedder = MLXTextEmbedder()
+        watchdog.addObserver { _ in
+            Task {
+                await mlxEmbedder.unload()
+            }
+        }
+        embedder = mlxEmbedder
+    }
+
     let ragPipeline = RAGPipeline(
         store: memoryStore,
-        embedder: DeterministicHashEmbedder()
+        embedder: embedder,
+        autoUnloadEmbedder: true
     )
-    let watchdog = MemoryPressureWatchdog(cacheClearer: MemoryPressureWatchdog.mlxCacheClearer)
     let engine = Qwen35Engine(
         modelID: modelID,
         hardwareProfile: hardwareProfile,
@@ -211,10 +244,12 @@ do {
     let server = try EndymionHTTPServer(configuration: serverConfig, router: router)
     let actualPort = try await server.start()
 
-    let listenLabel = bindMode == .lan ? "0.0.0.0:\(actualPort) (LAN)" : "127.0.0.1:\(actualPort) (loopback)"
+    let displayHost = explicitHost ?? (bindMode == .lan ? "0.0.0.0" : "127.0.0.1")
+    let listenLabel = "\(displayHost):\(actualPort) (\(bindMode.rawValue))"
     let authLabel = serverConfig.bearerToken == nil ? "disabled (loopback only)" : "Bearer token enabled"
     let docsLabel = options.allowOnlineDocs ? "Online Docs opt-in ENABLED" : "Offline Mode"
     let bonjourLabel = options.enableBonjour ? "_endymion._tcp advertised" : "disabled"
+    let embedderLabel = options.embedder == .mlx ? "MLXTextEmbedder (BGE-small, auto-unload)" : "DeterministicHashEmbedder (zero-weight offline)"
 
     print("""
     === Endymion Server Running ===
@@ -223,6 +258,7 @@ do {
     Bonjour:       \(bonjourLabel)
     Hardware Tier: \(hardwareProfile.tier.rawValue) (\(String(format: "%.1f GiB", hardwareProfile.physicalMemoryGiB)), MLX cap \(hardwareProfile.mlxCacheLimitMiB) MiB)
     Model:         \(modelID)
+    Embedder:      \(embedderLabel)
     Docs Policy:   \(docsLabel)
     Database:      \(dbURL.path)
     Press Ctrl+C to stop cleanly.
@@ -232,6 +268,8 @@ do {
     await waitForShutdownSignal()
     print("\n[endymion-server] Shutting down cleanly...")
     await server.stop()
+    await engine.unload()
+    await embedder.unload()
     watchdog.stop()
 } catch {
     fputs("Error: \(error.localizedDescription)\n", stderr)
