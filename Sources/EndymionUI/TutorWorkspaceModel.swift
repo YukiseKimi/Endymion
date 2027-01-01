@@ -1,0 +1,622 @@
+import EndymionCore
+import EndymionInference
+import EndymionMemory
+import EndymionPedagogy
+import EndymionRAG
+import EndymionTools
+import Foundation
+import Observation
+
+/// Typed UI workspace errors surfaced by ``TutorWorkspaceModel``.
+public enum TutorWorkspaceError: Error, LocalizedError, Sendable, Equatable {
+    case emptyMessage
+    case emptyTopicGoal
+    case turnAlreadyInFlight
+
+    public var errorDescription: String? {
+        switch self {
+        case .emptyMessage:
+            return "Message cannot be empty."
+        case .emptyTopicGoal:
+            return "Topic goal cannot be empty."
+        case .turnAlreadyInFlight:
+            return "Wait for the current tutor response to finish before sending another message."
+        }
+    }
+}
+
+/// Single `@MainActor @Observable` source of truth driving Endymion's native macOS 3-column SwiftUI workspace.
+///
+/// Fully decoupled from SwiftUI views and Metal weights via injectable `InferenceEngine`, `MemoryStore`,
+/// and `RAGPipeline` dependencies so headless `swift test` can verify every user workflow deterministically.
+@MainActor
+@Observable
+public final class TutorWorkspaceModel {
+    public typealias EngineFactory = @Sendable (ModelPreset, HardwareProfile) -> any InferenceEngine
+    public typealias WebDocsFetcherFactory = @Sendable (Bool) -> WebDocsFetcher
+
+    // MARK: - Dependencies (Non-Observed)
+
+    @ObservationIgnored public let memoryStore: MemoryStore
+    @ObservationIgnored public let ragPipeline: RAGPipeline
+    @ObservationIgnored public let codeVerifier: CodeSnippetVerifier
+    @ObservationIgnored public let hardwareProfile: HardwareProfile
+    @ObservationIgnored public let watchdog: MemoryPressureWatchdog?
+    @ObservationIgnored private let engineFactory: EngineFactory
+    @ObservationIgnored private let webDocsFetcherFactory: WebDocsFetcherFactory
+    @ObservationIgnored private let watchdogObserverID = UUID()
+
+    @ObservationIgnored private var activeEngine: any InferenceEngine
+    @ObservationIgnored private var activeWebDocsFetcher: WebDocsFetcher
+    @ObservationIgnored private var activeOrchestrator: TutorOrchestrator?
+    @ObservationIgnored private var activeConceptID: String = "general-concept"
+
+    // MARK: - Observable Workspace State
+
+    public private(set) var learnerProfile: LearnerProfile
+    public private(set) var concepts: [ConceptNode] = []
+    public private(set) var dueReviews: [DueReviewItem] = []
+    public private(set) var studyDocuments: [StudyDocument] = []
+
+    /// Offline Mode by default (`false`). Enabling allows `fetch_latest_docs` with SSRF protection.
+    public private(set) var allowOnlineDocs: Bool = false
+
+    /// Working-memory chunk budget persisted directly to `LearnerProfile`.
+    public private(set) var cognitiveBudget: EndymionMemory.CognitiveBudget
+
+    /// Active Qwen 3.5 model preset (e.g., Fast 4B vs. Deep 9B on M4 Mac mini 16 GB).
+    public private(set) var selectedModelPreset: ModelPreset
+
+    public private(set) var activeSession: TutorSession?
+    public private(set) var messages: [TutorMessage] = []
+    public private(set) var activePhase: PedagogicalPhase = .diagnosePrior
+
+    /// Optional 1–3 learner confidence rating submitted on check-in and review turns.
+    public var selectedConfidence: Int? = nil
+
+    /// Dual-coding visual artifacts emitted during the active session.
+    public private(set) var canvasArtifacts: [VisualArtifact] = []
+    /// Stable-identity entries backing the right-hand Dual-Coding Canvas tabs.
+    public private(set) var canvasEntries: [CanvasArtifactEntry] = []
+    /// Currently focused artifact entry ID in the Dual-Coding Canvas.
+    public var selectedArtifactID: String? = nil
+
+    public private(set) var isSending: Bool = false
+    public private(set) var streamingAnswerText: String = ""
+    public private(set) var streamingReasoningText: String = ""
+    public private(set) var memoryPressureLevel: MemoryPressureLevel = .normal
+    public private(set) var statusMessage: String? = nil
+    public private(set) var errorMessage: String? = nil
+
+    // MARK: - Computed Helpers
+
+    /// Current effective `DocsPolicy` enforced by the active `WebDocsFetcher`.
+    public var currentDocsPolicy: DocsPolicy {
+        activeWebDocsFetcher.policy
+    }
+
+    /// Model identifier corresponding to `selectedModelPreset`.
+    public var activeModelID: String {
+        selectedModelPreset.modelID
+    }
+
+    /// Shows the 1–3 confidence picker whenever the learner is answering a retrieval check,
+    /// warm-up recall, hint prompt, misconception repair, or transfer challenge.
+    public var shouldShowConfidencePicker: Bool {
+        switch activePhase {
+        case .warmUpReview, .activeCheck, .hintLadder, .repairMisconception, .transferChallenge:
+            return true
+        case .diagnosePrior, .intuitionAndAnchor, .concreteTrace, .formalizeAndName, .consolidate:
+            return false
+        }
+    }
+
+    /// Currently selected Dual-Coding Canvas entry, falling back to the most recent emitted artifact.
+    public var selectedCanvasEntry: CanvasArtifactEntry? {
+        if let selectedArtifactID,
+           let matched = canvasEntries.first(where: { $0.id == selectedArtifactID })
+        {
+            return matched
+        }
+        return canvasEntries.last
+    }
+
+    // MARK: - Initializers
+
+    /// Primary initializer supporting dynamic model-preset switching via `engineFactory`.
+    public init(
+        memoryStore: MemoryStore,
+        ragPipeline: RAGPipeline,
+        engineFactory: @escaping EngineFactory,
+        codeVerifier: CodeSnippetVerifier = CodeSnippetVerifier(),
+        webDocsFetcherFactory: WebDocsFetcherFactory? = nil,
+        hardwareProfile: HardwareProfile = .detect(),
+        watchdog: MemoryPressureWatchdog? = nil,
+        initialModelPreset: ModelPreset? = nil,
+        allowOnlineDocs: Bool = false
+    ) {
+        let resolvedPreset = initialModelPreset ?? ModelPreset.recommended(for: hardwareProfile)
+        let resolvedFetcherFactory: WebDocsFetcherFactory = webDocsFetcherFactory ?? { allowOnline in
+            WebDocsFetcher(policy: DocsPolicy(allowOnlineDocs: allowOnline))
+        }
+        let initialProfile = (try? memoryStore.fetchOrCreateDefaultProfile()) ?? LearnerProfile()
+
+        self.memoryStore = memoryStore
+        self.ragPipeline = ragPipeline
+        self.codeVerifier = codeVerifier
+        self.hardwareProfile = hardwareProfile
+        self.watchdog = watchdog
+        self.engineFactory = engineFactory
+        self.webDocsFetcherFactory = resolvedFetcherFactory
+        self.selectedModelPreset = resolvedPreset
+        self.allowOnlineDocs = allowOnlineDocs
+        self.activeEngine = engineFactory(resolvedPreset, hardwareProfile)
+        self.activeWebDocsFetcher = resolvedFetcherFactory(allowOnlineDocs)
+        self.learnerProfile = initialProfile
+        self.cognitiveBudget = initialProfile.cognitiveBudget
+
+        if let watchdog {
+            self.memoryPressureLevel = watchdog.currentLevel
+            watchdog.addObserver(id: watchdogObserverID) { [weak self] level in
+                Task { @MainActor [weak self] in
+                    self?.memoryPressureLevel = level
+                }
+            }
+        }
+    }
+
+    /// Convenience initializer injecting a single pre-built `InferenceEngine` (ideal for headless tests).
+    public convenience init(
+        memoryStore: MemoryStore,
+        ragPipeline: RAGPipeline,
+        engine: any InferenceEngine,
+        codeVerifier: CodeSnippetVerifier = CodeSnippetVerifier(),
+        webDocsFetcher: WebDocsFetcher? = nil,
+        hardwareProfile: HardwareProfile = .detect(),
+        watchdog: MemoryPressureWatchdog? = nil,
+        initialModelPreset: ModelPreset? = nil,
+        allowOnlineDocs: Bool = false
+    ) {
+        let fetcherFactory: WebDocsFetcherFactory
+        if let webDocsFetcher {
+            fetcherFactory = { allow in
+                allow == webDocsFetcher.policy.allowOnlineDocs
+                    ? webDocsFetcher
+                    : WebDocsFetcher(policy: DocsPolicy(allowOnlineDocs: allow))
+            }
+        } else {
+            fetcherFactory = { allow in
+                WebDocsFetcher(policy: DocsPolicy(allowOnlineDocs: allow))
+            }
+        }
+        self.init(
+            memoryStore: memoryStore,
+            ragPipeline: ragPipeline,
+            engineFactory: { _, _ in engine },
+            codeVerifier: codeVerifier,
+            webDocsFetcherFactory: fetcherFactory,
+            hardwareProfile: hardwareProfile,
+            watchdog: watchdog,
+            initialModelPreset: initialModelPreset,
+            allowOnlineDocs: allowOnlineDocs
+        )
+    }
+
+    deinit {
+        watchdog?.removeObserver(watchdogObserverID)
+    }
+
+    // MARK: - State Loading & Refresh
+
+    /// Loads `learnerProfile`, topological `concepts`, FSRS `dueReviews`, and indexed `studyDocuments`.
+    public func loadInitialState(now: Date = Date()) async throws {
+        let profile = try memoryStore.fetchOrCreateDefaultProfile(now: now)
+        self.learnerProfile = profile
+        self.cognitiveBudget = profile.cognitiveBudget
+        try refreshSidebarData(now: now)
+    }
+
+    /// Refreshes topological concept tree, due FSRS warm-up queue, and indexed library list.
+    public func refreshSidebarData(now: Date = Date()) throws {
+        self.concepts = try memoryStore.topologicalOrder()
+        self.studyDocuments = try memoryStore.listStudyDocuments()
+
+        let dueCards = try memoryStore.dueReviewCards(asOf: now, limit: 25)
+        self.dueReviews = try dueCards.map { card in
+            let concept = try memoryStore.fetchConcept(id: card.conceptID)
+            let overdueDays = max(0.0, now.timeIntervalSince(card.dueAt) / 86_400.0)
+            return DueReviewItem(
+                card: card,
+                conceptTitle: concept?.title ?? card.conceptID,
+                conceptDomain: concept?.domain ?? "general",
+                masteryScore: concept?.masteryScore ?? 0.0,
+                overdueDays: overdueDays
+            )
+        }
+    }
+
+    // MARK: - Session Lifecycle & Messaging
+
+    /// Starts a fresh tutoring session for `topicGoal` and resets chat/canvas state.
+    @discardableResult
+    public func startNewSession(
+        topicGoal: String,
+        conceptID: String? = nil,
+        initialPhase: PedagogicalPhase? = nil,
+        now: Date = Date()
+    ) async throws -> TutorSession {
+        let trimmedGoal = topicGoal.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedGoal.isEmpty else {
+            throw TutorWorkspaceError.emptyTopicGoal
+        }
+
+        let resolvedConceptID = Self.resolveConceptID(explicit: conceptID, topicGoal: trimmedGoal)
+        let session = TutorSession(
+            profileID: learnerProfile.id,
+            topicGoal: trimmedGoal,
+            modelID: selectedModelPreset.modelID,
+            startedAt: now
+        )
+
+        let orchestrator = try makeOrchestrator(
+            session: session,
+            initialConceptID: resolvedConceptID,
+            initialPhase: initialPhase,
+            now: now
+        )
+
+        self.activeSession = session
+        self.activeConceptID = resolvedConceptID
+        self.activeOrchestrator = orchestrator
+        self.messages = []
+        self.canvasArtifacts = []
+        self.canvasEntries = []
+        self.selectedArtifactID = nil
+        self.selectedConfidence = nil
+        self.streamingAnswerText = ""
+        self.streamingReasoningText = ""
+        self.errorMessage = nil
+        self.activePhase = await orchestrator.currentPedagogicalState.phase
+        self.statusMessage = "Started session: \(trimmedGoal)"
+        try refreshSidebarData(now: now)
+        return session
+    }
+
+    /// 1-click warm-up session launcher from the FSRS "Due Today" sidebar queue.
+    @discardableResult
+    public func startWarmUpSession(
+        for reviewItem: DueReviewItem,
+        now: Date = Date()
+    ) async throws -> TutorSession {
+        try await startNewSession(
+            topicGoal: "Warm-Up Review: \(reviewItem.conceptTitle)",
+            conceptID: reviewItem.card.conceptID,
+            initialPhase: .warmUpReview,
+            now: now
+        )
+    }
+
+    /// Sends a learner message through `TutorOrchestrator`, streams output, updates the Dual-Coding Canvas,
+    /// persists turns to SQLite, and refreshes concept/FSRS state.
+    @discardableResult
+    public func sendMessage(
+        _ text: String,
+        now: Date = Date()
+    ) async throws -> TutorTurnResult {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw TutorWorkspaceError.emptyMessage
+        }
+        guard !isSending else {
+            throw TutorWorkspaceError.turnAlreadyInFlight
+        }
+
+        if activeOrchestrator == nil {
+            let autoGoal = String(trimmed.prefix(80))
+            _ = try await startNewSession(topicGoal: autoGoal, conceptID: nil, now: now)
+        }
+
+        guard let orchestrator = activeOrchestrator else {
+            throw TutorWorkspaceError.emptyTopicGoal
+        }
+
+        let submittedConfidence = selectedConfidence.map { min(max($0, 1), 3) }
+        selectedConfidence = nil
+        isSending = true
+        streamingAnswerText = ""
+        streamingReasoningText = ""
+        errorMessage = nil
+
+        defer {
+            isSending = false
+            streamingAnswerText = ""
+            streamingReasoningText = ""
+        }
+
+        do {
+            let result = try await orchestrator.handleUserMessage(
+                trimmed,
+                learnerConfidence: submittedConfidence,
+                now: now,
+                onChunk: { [weak self] chunk in
+                    Task { @MainActor [weak self] in
+                        self?.streamingAnswerText.append(chunk)
+                    }
+                },
+                onReasoning: { [weak self] reasoning in
+                    Task { @MainActor [weak self] in
+                        self?.streamingReasoningText.append(reasoning)
+                    }
+                }
+            )
+
+            let userPhase = result.userTurn.phase.flatMap(PedagogicalPhase.init(storageRawValue:))
+            let assistantPhase = result.assistantTurn.phase.flatMap(PedagogicalPhase.init(storageRawValue:))
+
+            let userMessage = TutorMessage(
+                turnID: result.userTurn.id,
+                role: .user,
+                phase: userPhase,
+                content: result.userTurn.content,
+                createdAt: result.userTurn.createdAt
+            )
+            let assistantMessage = TutorMessage(
+                turnID: result.assistantTurn.id,
+                role: .assistant,
+                phase: assistantPhase ?? result.pedagogicalState.phase,
+                content: result.answerText,
+                reasoningText: result.reasoningText,
+                isGoldExample: result.assistantTurn.isGoldExample,
+                editedGoldContent: result.assistantTurn.editedGoldContent,
+                visualArtifacts: result.visualArtifacts,
+                telemetry: result.telemetry,
+                createdAt: result.assistantTurn.createdAt
+            )
+
+            messages.append(userMessage)
+            messages.append(assistantMessage)
+
+            if !result.visualArtifacts.isEmpty {
+                canvasArtifacts.append(contentsOf: result.visualArtifacts)
+                let newEntries = result.visualArtifacts.enumerated().map { offset, artifact in
+                    CanvasArtifactEntry(
+                        id: "\(result.assistantTurn.id)#artifact-\(offset)",
+                        turnID: result.assistantTurn.id,
+                        artifact: artifact,
+                        createdAt: result.assistantTurn.createdAt
+                    )
+                }
+                canvasEntries.append(contentsOf: newEntries)
+                selectedArtifactID = newEntries.last?.id
+            }
+
+            activePhase = result.pedagogicalState.phase
+            activeConceptID = result.pedagogicalState.conceptID
+
+            // Ensure non-blocking SQLite bookkeeping lands before refreshing sidebar mastery/phases.
+            await orchestrator.flushBookkeeping()
+            self.learnerProfile = try memoryStore.fetchOrCreateProfile(id: learnerProfile.id, now: now)
+            self.cognitiveBudget = learnerProfile.cognitiveBudget
+            try refreshSidebarData(now: now)
+
+            return result
+        } catch {
+            self.errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    // MARK: - Study Library Import & Search
+
+    /// Imports dropped or file-picked PDF, Markdown, DocC, or text files (and directories)
+    /// into `RAGPipeline` and refreshes `studyDocuments`.
+    @discardableResult
+    public func importStudyFiles(urls: [URL]) async throws -> [StudyDocument] {
+        var imported: [StudyDocument] = []
+        errorMessage = nil
+
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer {
+                if scoped {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
+
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else {
+                continue
+            }
+
+            if isDirectory.boolValue {
+                let batch = try await ragPipeline.indexDirectory(at: url)
+                imported.append(contentsOf: batch)
+            } else {
+                let document = try await ragPipeline.indexFile(at: url)
+                imported.append(document)
+            }
+        }
+
+        try refreshSidebarData()
+        if !imported.isEmpty {
+            statusMessage = "Indexed \(imported.count) study document(s) into local RAG library."
+        }
+        return imported
+    }
+
+    /// Runs hybrid BM25 + Accelerate `Int8` cosine search across indexed study documents.
+    public func searchStudyLibrary(
+        query: String,
+        domain: String? = nil,
+        toolVersion: String? = nil,
+        topK: Int = RAGPipeline.defaultTopK
+    ) async throws -> [RAGSearchHit] {
+        try await ragPipeline.search(
+            query: query,
+            domain: domain,
+            toolVersion: toolVersion,
+            topK: topK
+        )
+    }
+
+    // MARK: - Gold Turn Capture & Export
+
+    /// Promotes a persisted turn to a Gold training example, optionally storing human-edited text.
+    public func markGoldTurn(turnID: String, editedContent: String? = nil) throws {
+        let normalizedEdit: String?
+        if let raw = editedContent {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            normalizedEdit = trimmed.isEmpty ? nil : trimmed
+        } else {
+            normalizedEdit = nil
+        }
+
+        try memoryStore.markTurnGold(turnID: turnID, editedContent: normalizedEdit)
+        if let index = messages.firstIndex(where: { $0.turnID == turnID }) {
+            messages[index].isGoldExample = true
+            messages[index].editedGoldContent = normalizedEdit
+        }
+        statusMessage = normalizedEdit == nil
+            ? "Marked turn as Gold example."
+            : "Saved edited Gold turn for dataset export."
+    }
+
+    /// Exports all Gold-tagged tutoring sessions as Qwen/OpenAI chat JSONL for offline `mlx-lm` LoRA training.
+    public func exportGoldJSONL() throws -> String {
+        try memoryStore.exportGoldSessionsJSONL()
+    }
+
+    // MARK: - Policy, Budget, Model & Profile Controls
+
+    /// Toggles Offline Mode (`false`) vs. Opt-In Online Docs (`true`), updating `DocsPolicy`
+    /// and rebinding any active session orchestrator cleanly.
+    public func toggleOnlineDocs(_ enabled: Bool) {
+        guard allowOnlineDocs != enabled else { return }
+        allowOnlineDocs = enabled
+        activeWebDocsFetcher = webDocsFetcherFactory(enabled)
+        rebuildActiveOrchestratorIfNeeded()
+        statusMessage = enabled
+            ? "Online Docs opt-in enabled (HTTPS official docs only)."
+            : "Offline Mode enabled (zero outbound network requests)."
+    }
+
+    /// Persists a working-memory cognitive budget change (`short` / `deepFocus`) to `LearnerProfile`.
+    public func setCognitiveBudget(_ budget: EndymionMemory.CognitiveBudget, now: Date = Date()) throws {
+        guard cognitiveBudget != budget || learnerProfile.cognitiveBudget != budget else { return }
+        let updated = try memoryStore.updatePreference(
+            field: "cognitive_budget",
+            value: budget.rawValue,
+            profileID: learnerProfile.id,
+            now: now
+        )
+        learnerProfile = updated
+        cognitiveBudget = updated.cognitiveBudget
+        statusMessage = budget == .short
+            ? "Switched to Short cognitive load (~100 words/turn)."
+            : "Switched to Deep Focus cognitive load."
+    }
+
+    /// Switches the active Qwen 3.5 model preset (e.g., Fast 4B ↔ Deep 9B on M4 Mac mini).
+    public func selectModelPreset(_ preset: ModelPreset) {
+        guard selectedModelPreset != preset else { return }
+        selectedModelPreset = preset
+        activeEngine = engineFactory(preset, hardwareProfile)
+        if var session = activeSession {
+            session.modelID = preset.modelID
+            activeSession = session
+        }
+        rebuildActiveOrchestratorIfNeeded()
+        statusMessage = "Selected model preset: \(preset.shortLabel)"
+    }
+
+    /// Saves full `LearnerProfile` changes from macOS Settings and refreshes local state.
+    public func updateLearnerProfile(_ updated: LearnerProfile, now: Date = Date()) throws {
+        var toSave = updated
+        toSave.updatedAt = now
+        try memoryStore.saveProfile(toSave)
+        learnerProfile = toSave
+        cognitiveBudget = toSave.cognitiveBudget
+        rebuildActiveOrchestratorIfNeeded()
+        statusMessage = "Saved learner profile preferences."
+    }
+
+    /// Focuses the first canvas artifact belonging to `turnID`, if any.
+    public func focusArtifacts(forTurnID turnID: String) {
+        if let first = canvasEntries.first(where: { $0.turnID == turnID }) {
+            selectedArtifactID = first.id
+        }
+    }
+
+    /// Clears transient error message banners.
+    public func clearError() {
+        errorMessage = nil
+    }
+
+    // MARK: - Internal Orchestrator Construction
+
+    private func makeOrchestrator(
+        session: TutorSession,
+        initialConceptID: String,
+        initialPhase: PedagogicalPhase?,
+        now: Date
+    ) throws -> TutorOrchestrator {
+        let toolRouter = ToolRouter(
+            memoryStore: memoryStore,
+            codeVerifier: codeVerifier,
+            webDocsFetcher: activeWebDocsFetcher,
+            studySourceSearcher: RAGStudySourceSearcher(pipeline: ragPipeline),
+            profileID: learnerProfile.id
+        )
+        let config = TutorOrchestratorConfiguration(
+            allowOnlineDocs: allowOnlineDocs,
+            hardwareProfile: hardwareProfile
+        )
+        return try TutorOrchestrator(
+            session: session,
+            initialConceptID: initialConceptID,
+            initialPhase: initialPhase,
+            memoryStore: memoryStore,
+            toolRouter: toolRouter,
+            engine: activeEngine,
+            watchdog: watchdog,
+            configuration: config,
+            now: now
+        )
+    }
+
+    private func rebuildActiveOrchestratorIfNeeded() {
+        guard let session = activeSession else { return }
+        if let rebuilt = try? makeOrchestrator(
+            session: session,
+            initialConceptID: activeConceptID,
+            initialPhase: activePhase,
+            now: Date()
+        ) {
+            activeOrchestrator = rebuilt
+        }
+    }
+
+    private static func resolveConceptID(explicit: String?, topicGoal: String) -> String {
+        if let explicit = explicit?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty
+        {
+            return explicit
+        }
+        let lowered = topicGoal.lowercased()
+        var slug = ""
+        var previousWasDash = false
+        for scalar in lowered.unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) {
+                slug.unicodeScalars.append(scalar)
+                previousWasDash = false
+            } else if !previousWasDash && !slug.isEmpty {
+                slug.append("-")
+                previousWasDash = true
+            }
+        }
+        while slug.hasSuffix("-") {
+            slug.removeLast()
+        }
+        return slug.isEmpty ? "general-concept" : String(slug.prefix(64))
+    }
+}
