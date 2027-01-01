@@ -300,10 +300,20 @@ class ScenarioSpec:
 
 
 def _is_private_or_loopback_ip(ip_text: str) -> bool:
+    """Allow RFC1918/ULA/loopback and IPv6 link-local (`.local` mDNS); reject IMDS 169.254/16 & unspecified."""
+    cleaned = ip_text.strip().split("%", 1)[0]
     try:
-        addr = ipaddress.ip_address(ip_text)
+        addr = ipaddress.ip_address(cleaned)
     except ValueError:
         return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.is_unspecified or addr.is_multicast or addr.is_reserved:
+        return False
+    if isinstance(addr, ipaddress.IPv4Address):
+        if addr.is_link_local:
+            return False
+        return bool(addr.is_loopback or addr.is_private)
     return bool(addr.is_loopback or addr.is_private or addr.is_link_local)
 
 

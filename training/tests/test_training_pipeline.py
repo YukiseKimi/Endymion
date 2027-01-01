@@ -656,6 +656,20 @@ class TestValidateDataset(unittest.TestCase):
             p2.write_text(json.dumps(rec_rung4_ok) + "\n", encoding="utf-8")
             p3.write_text(json.dumps(rec_no_visual) + "\n", encoding="utf-8")
 
+            # Non-hint phase carrying `hint_rung: 0` (matching Swift PromptCompiler output) must NOT
+            # be treated as a hint turn or falsely reject "the solution is" prose!
+            rec_formalize_rung0 = _valid_tutor_record(
+                "Struct alignment formalization",
+                phase="formalizeAndName",
+                extra_user_suffix=" [phase: formalizeAndName, hint_rung: 0]",
+                assistant_reply=(
+                    "Formally, the solution is to align each counter to a 64-byte boundary so two cores never share "
+                    "a cache line. Can you state the invariant in one sentence?"
+                ),
+            )
+            p4 = Path(tmp) / "formalize_rung0.jsonl"
+            p4.write_text(json.dumps(rec_formalize_rung0) + "\n", encoding="utf-8")
+
             s1, _ = validate_dataset.validate_dataset([(p1, "train", False)], strict_provenance=True)
             self.assertIn("hint_ladder_spoiler", {i.code for i in s1.issues})
 
@@ -664,6 +678,9 @@ class TestValidateDataset(unittest.TestCase):
 
             s3, _ = validate_dataset.validate_dataset([(p3, "train", False)], strict_provenance=True)
             self.assertIn("missing_dual_coding_artifact", {i.code for i in s3.issues})
+
+            s4, _ = validate_dataset.validate_dataset([(p4, "train", False)], strict_provenance=True)
+            self.assertTrue(s4.passed, f"Non-hint formalizeAndName with hint_rung: 0 should pass: {s4.issues}")
 
     def test_detects_exact_near_duplicate_and_valid_test_split_leakage(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1195,15 +1212,25 @@ class TestGenerateSynthetic(unittest.TestCase):
                     0,
                     f"Expected URL '{bad_url}' to be rejected",
                 )
-            # Public IP / hostname rejected even under --allow-lan-endpoint
-            self.assertNotEqual(
-                generate_synthetic.main(["--dry-run", "--base-url", "http://8.8.8.8:8080/v1", "--allow-lan-endpoint"]),
-                0,
-            )
-            self.assertNotEqual(
-                generate_synthetic.main(["--dry-run", "--base-url", "http://example.com:8080/v1", "--allow-lan-endpoint"]),
-                0,
-            )
+            # Public IP, cloud IMDS 169.254.169.254, and unspecified 0.0.0.0 / :: rejected even under --allow-lan-endpoint
+            for blocked_lan_url in (
+                "http://8.8.8.8:8080/v1",
+                "http://example.com:8080/v1",
+                "http://169.254.169.254/v1",
+                "http://0.0.0.0:8080/v1",
+                "http://[::]:8080/v1",
+                "http://[::ffff:169.254.169.254]/v1",
+            ):
+                self.assertNotEqual(
+                    generate_synthetic.main(["--dry-run", "--base-url", blocked_lan_url, "--allow-lan-endpoint"]),
+                    0,
+                    f"Expected '{blocked_lan_url}' to be rejected under --allow-lan-endpoint",
+                )
+
+        # Scoped IPv6 link-local (macOS `.local` mDNS resolution) parses cleanly
+        self.assertTrue(generate_synthetic._is_private_or_loopback_ip("fe80::1%en0"))
+        self.assertFalse(generate_synthetic._is_private_or_loopback_ip("169.254.169.254"))
+        self.assertFalse(generate_synthetic._is_private_or_loopback_ip("0.0.0.0"))
 
         # Private RFC1918 LAN IP succeeds with --allow-lan-endpoint
         with contextlib.redirect_stdout(io.StringIO()):

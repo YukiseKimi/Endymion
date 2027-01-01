@@ -1580,8 +1580,12 @@ def validate_record(
                             idx,
                         )
 
-                    # Hint Ladder Rungs 1–3 spoiler guard (clamp rung to 1..4 matching Swift TurnComplianceAuditor)
-                    is_hint_turn = (phase in ("hint_ladder", "hintladder")) or (hint_rung is not None)
+                    # Hint Ladder Rungs 1–3 spoiler guard (clamp rung to 1..4 matching Swift TurnComplianceAuditor).
+                    # Guard `hint_rung >= 1` so non-hint PromptCompiler turns carrying `hint_rung: 0`
+                    # (e.g. `phase: formalizeAndName, hint_rung: 0`) are not misclassified as hint turns.
+                    is_hint_turn = (phase in ("hint_ladder", "hintladder")) or (
+                        hint_rung is not None and hint_rung >= 1
+                    )
                     if is_hint_turn:
                         raw_rung = hint_rung if hint_rung is not None else 1
                         clamped_rung = min(max(raw_rung, 1), 4)
