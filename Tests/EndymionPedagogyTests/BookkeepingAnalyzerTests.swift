@@ -113,6 +113,56 @@ struct BookkeepingAnalyzerTests {
         #expect(underconfidentBias >= -1.0)
     }
 
+    @Test("Misconception detection caps FSRS at .again (and triggers highConfidenceRepair when confidence == 3), even if surface answer is correct")
+    func misconceptionDetectedCapsFSRSRatingAndTriggersRepair() {
+        let highConfLucky = BookkeepingAnalyzer.analyze(
+            conceptID: "raft-election",
+            phase: .activeCheck,
+            correct: true,
+            confidence: 3,
+            previousCalibrationBias: 0.0,
+            consecutiveErrors: 0,
+            misconceptionDetected: true
+        )
+        #expect(highConfLucky.recommendedFSRSRating == .again)
+        #expect(highConfLucky.shouldLogMisconception)
+        #expect(highConfLucky.updatedCalibrationBias > 0.0)
+        if case .highConfidenceRepair(let weight) = highConfLucky.hypercorrectionAction {
+            #expect(weight >= 2.0)
+        } else {
+            Issue.record("Expected .highConfidenceRepair on high-confidence misconception, got \(highConfLucky.hypercorrectionAction)")
+        }
+
+        let medConfLucky = BookkeepingAnalyzer.analyze(
+            conceptID: "raft-election",
+            phase: .activeCheck,
+            correct: true,
+            confidence: 2,
+            previousCalibrationBias: 0.0,
+            consecutiveErrors: 0,
+            misconceptionDetected: true
+        )
+        #expect(medConfLucky.recommendedFSRSRating == .again)
+        #expect(medConfLucky.hypercorrectionAction == .reinforce)
+        #expect(medConfLucky.shouldLogMisconception)
+    }
+
+    @Test("Scaffolded recoveries in hintLadder and repairMisconception cap FSRS rating at .hard")
+    func scaffoldedPhasesCapFSRSRatingAtHard() {
+        for phase in [PedagogicalPhase.hintLadder, .repairMisconception] {
+            let analysis = BookkeepingAnalyzer.analyze(
+                conceptID: "tlb-shootdown",
+                phase: phase,
+                correct: true,
+                confidence: 3,
+                previousCalibrationBias: 0.0,
+                consecutiveErrors: 0,
+                misconceptionDetected: false
+            )
+            #expect(analysis.recommendedFSRSRating == .hard)
+        }
+    }
+
     @Test("Missing confidence preserves previous calibration bias unchanged and emits .none hypercorrection")
     func missingConfidencePreservesBias() {
         let result = BookkeepingAnalyzer.analyze(

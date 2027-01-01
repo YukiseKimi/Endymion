@@ -104,17 +104,6 @@ public enum HintLadder {
         return .exhausted(lastRung: current)
     }
 
-    /// Convenience overload operating on raw integer rung indices (`0...4`).
-    public static func escalate(fromRawRung rawRung: Int) -> HintEscalation {
-        if rawRung <= inactiveRung {
-            return .advanced(.rung1ConceptualNudge)
-        }
-        guard let current = HintRung(rawValue: rawRung) else {
-            return .exhausted(lastRung: .rung4WorkedSolutionAndTransfer)
-        }
-        return escalate(from: current)
-    }
-
     /// Returns the explicit tutoring instruction and prohibitions for `rung`.
     public static func guidance(for rung: HintRung) -> HintGuidance {
         switch rung {

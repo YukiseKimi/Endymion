@@ -106,8 +106,10 @@ public enum BookkeepingAnalyzer {
 
         if let confidence = clampedConfidence {
             // Map 1 -> 0.0, 2 -> 0.5, 3 -> 1.0 subjective accuracy expectation.
+            // A diagnosed misconception means the underlying mental model was wrong even if
+            // the surface guess happened to match.
             let expectedAccuracy = Double(confidence - 1) / 2.0
-            let actualAccuracy = input.correct ? 1.0 : 0.0
+            let actualAccuracy = (input.correct && !input.misconceptionDetected) ? 1.0 : 0.0
             let error = expectedAccuracy - actualAccuracy
             sampleError = error
 
@@ -128,11 +130,13 @@ public enum BookkeepingAnalyzer {
 
         let rating = recommendFSRSRating(
             correct: input.correct,
+            phase: input.phase,
             clampedConfidence: clampedConfidence,
-            consecutiveErrors: input.consecutiveErrors
+            consecutiveErrors: input.consecutiveErrors,
+            misconceptionDetected: input.misconceptionDetected
         )
 
-        let isHighConfidenceMiss = !input.correct && clampedConfidence == 3
+        let isHighConfidenceMiss = (!input.correct || input.misconceptionDetected) && clampedConfidence == 3
         let shouldLogMisconception = input.misconceptionDetected || isHighConfidenceMiss
 
         return BookkeepingAnalysis(
@@ -182,10 +186,11 @@ public enum BookkeepingAnalyzer {
             return .none
         }
 
-        if !correct {
+        if !correct || misconceptionDetected {
             switch confidence {
             case 3:
-                // High-confidence miss: strong hypercorrection repair with scaled extra FSRS review weight.
+                // High-confidence miss or high-confidence misconception: strong hypercorrection
+                // repair with scaled extra FSRS review weight.
                 let baseWeight = misconceptionDetected ? 2.0 : 1.5
                 let streakBonus = 0.25 * Double(max(consecutiveErrors - 1, 0))
                 let totalWeight = min(baseWeight + streakBonus, 3.0)
@@ -206,11 +211,17 @@ public enum BookkeepingAnalyzer {
 
     private static func recommendFSRSRating(
         correct: Bool,
+        phase: PedagogicalPhase,
         clampedConfidence: Int?,
-        consecutiveErrors: Int
+        consecutiveErrors: Int,
+        misconceptionDetected: Bool
     ) -> RecommendedFSRSRating {
-        guard correct else {
+        guard correct && !misconceptionDetected else {
             return .again
+        }
+        // Scaffolded recoveries during hint ladder or misconception repair cap at `.hard`.
+        if phase == .hintLadder || phase == .repairMisconception {
+            return .hard
         }
         if clampedConfidence == 1 || consecutiveErrors > 0 {
             return .hard

@@ -73,12 +73,25 @@ public enum PedagogicalEvent: Sendable, Equatable, Hashable {
     case resetToConcept(conceptID: String)
 }
 
+/// Phase from which the learner entered `.hintLadder`, determining where a successful
+/// recovery returns once the learner resolves the block.
+public enum HintOrigin: String, Sendable, Equatable, Hashable, Codable {
+    /// Entered hint ladder during `.activeCheck`; rungs 1–3 advance to `.formalizeAndName`,
+    /// while rung 4 returns to `.activeCheck` for unassisted verification.
+    case activeCheck
+    /// Entered hint ladder during `.transferChallenge`; rungs 1–3 advance to `.consolidate`,
+    /// while rung 4 returns to `.transferChallenge` for unassisted verification.
+    case transferChallenge
+}
+
 /// Immutable snapshot of the active tutoring state for a concept.
 public struct PedagogicalState: Sendable, Equatable, Codable {
     public let phase: PedagogicalPhase
     public let conceptID: String
     /// Active hint ladder rung (`0` outside `.hintLadder`, `1...4` inside `.hintLadder`).
     public let hintRung: Int
+    /// Origin phase when currently inside `.hintLadder`; strictly `nil` outside `.hintLadder`.
+    public let hintOrigin: HintOrigin?
     /// Count of explanation turns delivered since the last active retrieval check.
     public let conceptsExplainedSinceLastCheck: Int
     /// Learner's self-reported confidence (`1` = low, `2` = medium, `3` = high), if supplied.
@@ -90,6 +103,7 @@ public struct PedagogicalState: Sendable, Equatable, Codable {
         phase: PedagogicalPhase,
         conceptID: String,
         hintRung: Int = HintLadder.inactiveRung,
+        hintOrigin: HintOrigin? = nil,
         conceptsExplainedSinceLastCheck: Int = 0,
         lastConfidence: Int? = nil,
         consecutiveErrors: Int = 0
@@ -101,8 +115,10 @@ public struct PedagogicalState: Sendable, Equatable, Codable {
                 max(hintRung, HintRung.rung1ConceptualNudge.rawValue),
                 HintRung.rung4WorkedSolutionAndTransfer.rawValue
             )
+            self.hintOrigin = hintOrigin ?? .activeCheck
         } else {
             self.hintRung = HintLadder.inactiveRung
+            self.hintOrigin = nil
         }
         self.conceptsExplainedSinceLastCheck = max(conceptsExplainedSinceLastCheck, 0)
         self.lastConfidence = lastConfidence.map { min(max($0, 1), 3) }
@@ -114,6 +130,7 @@ public struct PedagogicalState: Sendable, Equatable, Codable {
         let phase = try container.decode(PedagogicalPhase.self, forKey: .phase)
         let conceptID = try container.decode(String.self, forKey: .conceptID)
         let hintRung = try container.decodeIfPresent(Int.self, forKey: .hintRung) ?? HintLadder.inactiveRung
+        let hintOrigin = try container.decodeIfPresent(HintOrigin.self, forKey: .hintOrigin)
         let explained = try container.decodeIfPresent(Int.self, forKey: .conceptsExplainedSinceLastCheck) ?? 0
         let confidence = try container.decodeIfPresent(Int.self, forKey: .lastConfidence)
         let errors = try container.decodeIfPresent(Int.self, forKey: .consecutiveErrors) ?? 0
@@ -121,6 +138,7 @@ public struct PedagogicalState: Sendable, Equatable, Codable {
             phase: phase,
             conceptID: conceptID,
             hintRung: hintRung,
+            hintOrigin: hintOrigin,
             conceptsExplainedSinceLastCheck: explained,
             lastConfidence: confidence,
             consecutiveErrors: errors
@@ -318,9 +336,6 @@ public enum PedagogicalStateMachine {
             guard state.phase == .formalizeAndName else {
                 return ignored(state, reason: "formalizationLocked is only valid during formalizeAndName.")
             }
-            if state.conceptsExplainedSinceLastCheck >= maxExplanationsWithoutCheck {
-                return forceActiveCheck(from: state)
-            }
             let next = PedagogicalState(
                 phase: .transferChallenge,
                 conceptID: state.conceptID,
@@ -356,10 +371,25 @@ public enum PedagogicalStateMachine {
         misconceptionDetected: Bool
     ) -> PedagogicalTransition {
         let clampedConfidence = confidence.map { min(max($0, 1), 3) }
-        let isHypercorrection = !correct && clampedConfidence == 3
+        let isHighConfidenceFailure = (!correct || misconceptionDetected) && clampedConfidence == 3
 
         switch state.phase {
         case .activeCheck:
+            if misconceptionDetected {
+                let next = PedagogicalState(
+                    phase: .repairMisconception,
+                    conceptID: state.conceptID,
+                    hintRung: HintLadder.reset(),
+                    conceptsExplainedSinceLastCheck: 0,
+                    lastConfidence: clampedConfidence,
+                    consecutiveErrors: state.consecutiveErrors + 1
+                )
+                let directive: TransitionDirective = isHighConfidenceFailure
+                    ? .triggerHypercorrectionContrast
+                    : .repairMisconception
+                return PedagogicalTransition(previousState: state, nextState: next, directive: directive)
+            }
+
             if correct {
                 let next = PedagogicalState(
                     phase: .formalizeAndName,
@@ -372,7 +402,24 @@ public enum PedagogicalStateMachine {
                 return PedagogicalTransition(previousState: state, nextState: next, directive: .proceed)
             }
 
-            let nextErrors = state.consecutiveErrors + 1
+            let startRung = HintLadder.start()
+            let next = PedagogicalState(
+                phase: .hintLadder,
+                conceptID: state.conceptID,
+                hintRung: startRung.rawValue,
+                hintOrigin: .activeCheck,
+                conceptsExplainedSinceLastCheck: 0,
+                lastConfidence: clampedConfidence,
+                consecutiveErrors: state.consecutiveErrors + 1
+            )
+            let directive: TransitionDirective = isHighConfidenceFailure
+                ? .triggerHypercorrectionContrast
+                : .deliverHint(startRung)
+            return PedagogicalTransition(previousState: state, nextState: next, directive: directive)
+
+        case .hintLadder:
+            let origin = state.hintOrigin ?? .activeCheck
+
             if misconceptionDetected {
                 let next = PedagogicalState(
                     phase: .repairMisconception,
@@ -380,35 +427,24 @@ public enum PedagogicalStateMachine {
                     hintRung: HintLadder.reset(),
                     conceptsExplainedSinceLastCheck: 0,
                     lastConfidence: clampedConfidence,
-                    consecutiveErrors: nextErrors
+                    consecutiveErrors: state.consecutiveErrors + 1
                 )
-                let directive: TransitionDirective = isHypercorrection
+                let directive: TransitionDirective = isHighConfidenceFailure
                     ? .triggerHypercorrectionContrast
                     : .repairMisconception
                 return PedagogicalTransition(previousState: state, nextState: next, directive: directive)
             }
 
-            let startRung = HintLadder.start()
-            let next = PedagogicalState(
-                phase: .hintLadder,
-                conceptID: state.conceptID,
-                hintRung: startRung.rawValue,
-                conceptsExplainedSinceLastCheck: 0,
-                lastConfidence: clampedConfidence,
-                consecutiveErrors: nextErrors
-            )
-            let directive: TransitionDirective = isHypercorrection
-                ? .triggerHypercorrectionContrast
-                : .deliverHint(startRung)
-            return PedagogicalTransition(previousState: state, nextState: next, directive: directive)
-
-        case .hintLadder:
             if correct {
                 if state.activeHintRung == .rung4WorkedSolutionAndTransfer {
                     // Rung 4 revealed the worked solution: require one clean unassisted check
-                    // before locking formalization.
+                    // back in the originating challenge phase before advancing.
+                    let returnPhase: PedagogicalPhase = switch origin {
+                    case .activeCheck: .activeCheck
+                    case .transferChallenge: .transferChallenge
+                    }
                     let next = PedagogicalState(
-                        phase: .activeCheck,
+                        phase: returnPhase,
                         conceptID: state.conceptID,
                         hintRung: HintLadder.reset(),
                         conceptsExplainedSinceLastCheck: 0,
@@ -422,44 +458,48 @@ public enum PedagogicalStateMachine {
                     )
                 }
 
-                let next = PedagogicalState(
-                    phase: .formalizeAndName,
-                    conceptID: state.conceptID,
-                    hintRung: HintLadder.reset(),
-                    conceptsExplainedSinceLastCheck: 1,
-                    lastConfidence: clampedConfidence,
-                    consecutiveErrors: 0
-                )
-                return PedagogicalTransition(previousState: state, nextState: next, directive: .proceed)
+                switch origin {
+                case .activeCheck:
+                    let next = PedagogicalState(
+                        phase: .formalizeAndName,
+                        conceptID: state.conceptID,
+                        hintRung: HintLadder.reset(),
+                        conceptsExplainedSinceLastCheck: 1,
+                        lastConfidence: clampedConfidence,
+                        consecutiveErrors: 0
+                    )
+                    return PedagogicalTransition(previousState: state, nextState: next, directive: .proceed)
+
+                case .transferChallenge:
+                    let next = PedagogicalState(
+                        phase: .consolidate,
+                        conceptID: state.conceptID,
+                        hintRung: HintLadder.reset(),
+                        conceptsExplainedSinceLastCheck: 0,
+                        lastConfidence: clampedConfidence,
+                        consecutiveErrors: 0
+                    )
+                    return PedagogicalTransition(
+                        previousState: state,
+                        nextState: next,
+                        directive: .consolidateMastery
+                    )
+                }
             }
 
             let nextErrors = state.consecutiveErrors + 1
-            if misconceptionDetected {
-                let next = PedagogicalState(
-                    phase: .repairMisconception,
-                    conceptID: state.conceptID,
-                    hintRung: HintLadder.reset(),
-                    conceptsExplainedSinceLastCheck: 0,
-                    lastConfidence: clampedConfidence,
-                    consecutiveErrors: nextErrors
-                )
-                let directive: TransitionDirective = isHypercorrection
-                    ? .triggerHypercorrectionContrast
-                    : .repairMisconception
-                return PedagogicalTransition(previousState: state, nextState: next, directive: directive)
-            }
-
             switch HintLadder.escalate(from: state.activeHintRung) {
             case .advanced(let nextRung):
                 let next = PedagogicalState(
                     phase: .hintLadder,
                     conceptID: state.conceptID,
                     hintRung: nextRung.rawValue,
+                    hintOrigin: origin,
                     conceptsExplainedSinceLastCheck: 0,
                     lastConfidence: clampedConfidence,
                     consecutiveErrors: nextErrors
                 )
-                let directive: TransitionDirective = isHypercorrection
+                let directive: TransitionDirective = isHighConfidenceFailure
                     ? .triggerHypercorrectionContrast
                     : .deliverHint(nextRung)
                 return PedagogicalTransition(previousState: state, nextState: next, directive: directive)
@@ -473,39 +513,54 @@ public enum PedagogicalStateMachine {
                     lastConfidence: clampedConfidence,
                     consecutiveErrors: nextErrors
                 )
-                let directive: TransitionDirective = isHypercorrection
+                let directive: TransitionDirective = isHighConfidenceFailure
                     ? .triggerHypercorrectionContrast
                     : .repairMisconception
                 return PedagogicalTransition(previousState: state, nextState: next, directive: directive)
             }
 
         case .repairMisconception:
-            if correct {
+            if misconceptionDetected || !correct {
                 let next = PedagogicalState(
-                    phase: .activeCheck,
+                    phase: .repairMisconception,
                     conceptID: state.conceptID,
                     hintRung: HintLadder.reset(),
                     conceptsExplainedSinceLastCheck: 0,
                     lastConfidence: clampedConfidence,
-                    consecutiveErrors: 0
+                    consecutiveErrors: state.consecutiveErrors + 1
                 )
-                return PedagogicalTransition(previousState: state, nextState: next, directive: .proceed)
+                let directive: TransitionDirective = isHighConfidenceFailure
+                    ? .triggerHypercorrectionContrast
+                    : .repairMisconception
+                return PedagogicalTransition(previousState: state, nextState: next, directive: directive)
             }
 
             let next = PedagogicalState(
-                phase: .repairMisconception,
+                phase: .activeCheck,
                 conceptID: state.conceptID,
                 hintRung: HintLadder.reset(),
                 conceptsExplainedSinceLastCheck: 0,
                 lastConfidence: clampedConfidence,
-                consecutiveErrors: state.consecutiveErrors + 1
+                consecutiveErrors: 0
             )
-            let directive: TransitionDirective = isHypercorrection
-                ? .triggerHypercorrectionContrast
-                : .repairMisconception
-            return PedagogicalTransition(previousState: state, nextState: next, directive: directive)
+            return PedagogicalTransition(previousState: state, nextState: next, directive: .proceed)
 
         case .transferChallenge:
+            if misconceptionDetected {
+                let next = PedagogicalState(
+                    phase: .repairMisconception,
+                    conceptID: state.conceptID,
+                    hintRung: HintLadder.reset(),
+                    conceptsExplainedSinceLastCheck: 0,
+                    lastConfidence: clampedConfidence,
+                    consecutiveErrors: state.consecutiveErrors + 1
+                )
+                let directive: TransitionDirective = isHighConfidenceFailure
+                    ? .triggerHypercorrectionContrast
+                    : .repairMisconception
+                return PedagogicalTransition(previousState: state, nextState: next, directive: directive)
+            }
+
             if correct {
                 let next = PedagogicalState(
                     phase: .consolidate,
@@ -522,32 +577,17 @@ public enum PedagogicalStateMachine {
                 )
             }
 
-            let nextErrors = state.consecutiveErrors + 1
-            if misconceptionDetected {
-                let next = PedagogicalState(
-                    phase: .repairMisconception,
-                    conceptID: state.conceptID,
-                    hintRung: HintLadder.reset(),
-                    conceptsExplainedSinceLastCheck: 0,
-                    lastConfidence: clampedConfidence,
-                    consecutiveErrors: nextErrors
-                )
-                let directive: TransitionDirective = isHypercorrection
-                    ? .triggerHypercorrectionContrast
-                    : .repairMisconception
-                return PedagogicalTransition(previousState: state, nextState: next, directive: directive)
-            }
-
             let startRung = HintLadder.start()
             let next = PedagogicalState(
                 phase: .hintLadder,
                 conceptID: state.conceptID,
                 hintRung: startRung.rawValue,
+                hintOrigin: .transferChallenge,
                 conceptsExplainedSinceLastCheck: 0,
                 lastConfidence: clampedConfidence,
-                consecutiveErrors: nextErrors
+                consecutiveErrors: state.consecutiveErrors + 1
             )
-            let directive: TransitionDirective = isHypercorrection
+            let directive: TransitionDirective = isHighConfidenceFailure
                 ? .triggerHypercorrectionContrast
                 : .deliverHint(startRung)
             return PedagogicalTransition(previousState: state, nextState: next, directive: directive)
@@ -559,11 +599,16 @@ public enum PedagogicalStateMachine {
                 hintRung: HintLadder.reset(),
                 conceptsExplainedSinceLastCheck: 0,
                 lastConfidence: clampedConfidence,
-                consecutiveErrors: correct ? 0 : state.consecutiveErrors + 1
+                consecutiveErrors: (!correct || misconceptionDetected) ? state.consecutiveErrors + 1 : 0
             )
-            let directive: TransitionDirective = isHypercorrection
-                ? .triggerHypercorrectionContrast
-                : .proceed
+            let directive: TransitionDirective
+            if isHighConfidenceFailure {
+                directive = .triggerHypercorrectionContrast
+            } else if misconceptionDetected {
+                directive = .repairMisconception
+            } else {
+                directive = .proceed
+            }
             return PedagogicalTransition(previousState: state, nextState: next, directive: directive)
 
         case .diagnosePrior, .intuitionAndAnchor, .concreteTrace, .formalizeAndName, .consolidate:
@@ -576,12 +621,30 @@ public enum PedagogicalStateMachine {
 
     private static func handleHintEscalated(_ state: PedagogicalState) -> PedagogicalTransition {
         switch state.phase {
-        case .activeCheck, .transferChallenge:
+        case .activeCheck:
             let startRung = HintLadder.start()
             let next = PedagogicalState(
                 phase: .hintLadder,
                 conceptID: state.conceptID,
                 hintRung: startRung.rawValue,
+                hintOrigin: .activeCheck,
+                conceptsExplainedSinceLastCheck: 0,
+                lastConfidence: state.lastConfidence,
+                consecutiveErrors: state.consecutiveErrors
+            )
+            return PedagogicalTransition(
+                previousState: state,
+                nextState: next,
+                directive: .deliverHint(startRung)
+            )
+
+        case .transferChallenge:
+            let startRung = HintLadder.start()
+            let next = PedagogicalState(
+                phase: .hintLadder,
+                conceptID: state.conceptID,
+                hintRung: startRung.rawValue,
+                hintOrigin: .transferChallenge,
                 conceptsExplainedSinceLastCheck: 0,
                 lastConfidence: state.lastConfidence,
                 consecutiveErrors: state.consecutiveErrors
@@ -593,12 +656,14 @@ public enum PedagogicalStateMachine {
             )
 
         case .hintLadder:
+            let origin = state.hintOrigin ?? .activeCheck
             switch HintLadder.escalate(from: state.activeHintRung) {
             case .advanced(let nextRung):
                 let next = PedagogicalState(
                     phase: .hintLadder,
                     conceptID: state.conceptID,
                     hintRung: nextRung.rawValue,
+                    hintOrigin: origin,
                     conceptsExplainedSinceLastCheck: 0,
                     lastConfidence: state.lastConfidence,
                     consecutiveErrors: state.consecutiveErrors

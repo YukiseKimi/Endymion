@@ -45,32 +45,149 @@ struct PedagogicalStateMachineTests {
         #expect(transition.nextState.lastConfidence == nil)
     }
 
-    @Test("PedagogicalState makes illegal hintRung/phase combinations impossible across init and JSON decoding")
+    @Test("PedagogicalState makes illegal hintRung/hintOrigin/phase combinations impossible across init and JSON decoding")
     func pedagogicalStateNormalizesIllegalCombinations() throws {
-        // Non-hint phase forces hintRung to 0; hintLadder phase forces hintRung into 1...4.
-        let nonHint = PedagogicalState(phase: .formalizeAndName, conceptID: "wal", hintRung: 3)
+        // Non-hint phase forces hintRung to 0 and hintOrigin to nil; hintLadder forces 1...4 and non-nil origin.
+        let nonHint = PedagogicalState(
+            phase: .formalizeAndName,
+            conceptID: "wal",
+            hintRung: 3,
+            hintOrigin: .transferChallenge
+        )
         #expect(nonHint.hintRung == 0)
         #expect(nonHint.activeHintRung == nil)
+        #expect(nonHint.hintOrigin == nil)
 
         let zeroHint = PedagogicalState(phase: .hintLadder, conceptID: "wal", hintRung: 0)
         #expect(zeroHint.hintRung == 1)
         #expect(zeroHint.activeHintRung == .rung1ConceptualNudge)
+        #expect(zeroHint.hintOrigin == .activeCheck)
 
-        let corruptedJSON = Data("""
+        let corruptedNonHintJSON = Data("""
             {
                 "phase": "formalizeAndName",
                 "conceptID": "wal",
                 "hintRung": 4,
+                "hintOrigin": "transferChallenge",
                 "conceptsExplainedSinceLastCheck": -5,
                 "lastConfidence": 9,
                 "consecutiveErrors": -2
             }
             """.utf8)
-        let decoded = try JSONDecoder().decode(PedagogicalState.self, from: corruptedJSON)
-        #expect(decoded.hintRung == 0)
-        #expect(decoded.conceptsExplainedSinceLastCheck == 0)
-        #expect(decoded.lastConfidence == 3)
-        #expect(decoded.consecutiveErrors == 0)
+        let decodedNonHint = try JSONDecoder().decode(PedagogicalState.self, from: corruptedNonHintJSON)
+        #expect(decodedNonHint.hintRung == 0)
+        #expect(decodedNonHint.hintOrigin == nil)
+        #expect(decodedNonHint.conceptsExplainedSinceLastCheck == 0)
+        #expect(decodedNonHint.lastConfidence == 3)
+        #expect(decodedNonHint.consecutiveErrors == 0)
+
+        // Decoding .hintLadder without hintOrigin defaults hintOrigin to .activeCheck and clamps hintRung into 1...4.
+        let missingOriginJSON = Data("""
+            {
+                "phase": "hintLadder",
+                "conceptID": "wal",
+                "hintRung": 0
+            }
+            """.utf8)
+        let decodedHint = try JSONDecoder().decode(PedagogicalState.self, from: missingOriginJSON)
+        #expect(decodedHint.hintRung == 1)
+        #expect(decodedHint.hintOrigin == .activeCheck)
+    }
+
+    @Test("Transfer-origin hint ladder returns to consolidate on rungs 1-3 and transferChallenge on rung 4")
+    func transferOriginHintLadderRouting() {
+        let transferState = PedagogicalState(phase: .transferChallenge, conceptID: "raft-quorum")
+
+        // Entering hint ladder from transferChallenge records .transferChallenge origin.
+        let miss = PedagogicalStateMachine.transition(
+            transferState,
+            on: .learnerAnswered(correct: false, confidence: 2, misconceptionDetected: false)
+        )
+        #expect(miss.nextState.phase == .hintLadder)
+        #expect(miss.nextState.hintRung == 1)
+        #expect(miss.nextState.hintOrigin == .transferChallenge)
+
+        // Escalating preserves .transferChallenge origin.
+        let rung2 = PedagogicalStateMachine.transition(miss.nextState, on: .hintEscalated)
+        #expect(rung2.nextState.phase == .hintLadder)
+        #expect(rung2.nextState.hintRung == 2)
+        #expect(rung2.nextState.hintOrigin == .transferChallenge)
+
+        // Solving on rung 1-3 with .transferChallenge origin advances directly to .consolidate.
+        for rung in 1...3 {
+            let hintState = PedagogicalState(
+                phase: .hintLadder,
+                conceptID: "raft-quorum",
+                hintRung: rung,
+                hintOrigin: .transferChallenge
+            )
+            let solved = PedagogicalStateMachine.transition(
+                hintState,
+                on: .learnerAnswered(correct: true, confidence: 2, misconceptionDetected: false)
+            )
+            #expect(solved.nextState.phase == .consolidate)
+            #expect(solved.nextState.hintOrigin == nil)
+            #expect(solved.nextState.hintRung == 0)
+            #expect(solved.directive == .consolidateMastery)
+        }
+
+        // Solving on rung 4 with .transferChallenge origin routes back to .transferChallenge for unassisted check.
+        let rung4Transfer = PedagogicalState(
+            phase: .hintLadder,
+            conceptID: "raft-quorum",
+            hintRung: 4,
+            hintOrigin: .transferChallenge
+        )
+        let rung4Solved = PedagogicalStateMachine.transition(
+            rung4Transfer,
+            on: .learnerAnswered(correct: true, confidence: 2, misconceptionDetected: false)
+        )
+        #expect(rung4Solved.nextState.phase == .transferChallenge)
+        #expect(rung4Solved.nextState.hintOrigin == nil)
+        #expect(rung4Solved.nextState.hintRung == 0)
+        #expect(rung4Solved.directive == .requireFollowUpTransferCheck)
+    }
+
+    @Test("Diagnosed misconception overrides surface-correct answers and triggers hypercorrection when confidence == 3")
+    func misconceptionDetectedOverridesCorrectAnswer() {
+        let phases: [PedagogicalState] = [
+            PedagogicalState(phase: .activeCheck, conceptID: "mutex"),
+            PedagogicalState(phase: .hintLadder, conceptID: "mutex", hintRung: 2, hintOrigin: .activeCheck),
+            PedagogicalState(phase: .transferChallenge, conceptID: "mutex"),
+            PedagogicalState(phase: .repairMisconception, conceptID: "mutex")
+        ]
+
+        for state in phases {
+            // Right final answer for the wrong conceptual reason at confidence 2 -> repairMisconception.
+            let midConf = PedagogicalStateMachine.transition(
+                state,
+                on: .learnerAnswered(correct: true, confidence: 2, misconceptionDetected: true)
+            )
+            #expect(midConf.nextState.phase == .repairMisconception)
+            #expect(midConf.nextState.hintRung == 0)
+            #expect(midConf.nextState.hintOrigin == nil)
+            #expect(midConf.directive == .repairMisconception)
+
+            // Right final answer with high-confidence misconception (confidence 3) -> hypercorrection contrast.
+            let highConf = PedagogicalStateMachine.transition(
+                state,
+                on: .learnerAnswered(correct: true, confidence: 3, misconceptionDetected: true)
+            )
+            #expect(highConf.nextState.phase == .repairMisconception)
+            #expect(highConf.directive == .triggerHypercorrectionContrast)
+        }
+    }
+
+    @Test("formalizationLocked always transitions formalizeAndName to transferChallenge without detouring to activeCheck")
+    func formalizationLockedAlwaysAdvancesToTransferChallenge() {
+        let state = PedagogicalState(
+            phase: .formalizeAndName,
+            conceptID: "b-tree",
+            conceptsExplainedSinceLastCheck: 3
+        )
+        let result = PedagogicalStateMachine.transition(state, on: .formalizationLocked)
+        #expect(result.nextState.phase == .transferChallenge)
+        #expect(result.directive == .proceed)
     }
 
     @Test("Wrong answer escalates through hint ladder rungs 1..4, then repairs misconception and returns to activeCheck")

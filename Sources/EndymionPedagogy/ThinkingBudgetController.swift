@@ -33,6 +33,15 @@ public struct ThinkingDirective: Sendable, Equatable, Codable {
         self.reason = reason
     }
 
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            enabled: try container.decode(Bool.self, forKey: .enabled),
+            maxTokens: try container.decode(Int.self, forKey: .maxTokens),
+            reason: try container.decode(String.self, forKey: .reason)
+        )
+    }
+
     public static func disabled(reason: String) -> ThinkingDirective {
         ThinkingDirective(enabled: false, maxTokens: 0, reason: reason)
     }
@@ -63,13 +72,22 @@ public enum ThinkingBudgetController {
         ceiling: HardwareThinkingCeiling,
         depthTarget: DepthTarget = .engineeringImplementation
     ) -> ThinkingDirective {
+        let normalizedHintRung: Int = if phase == .hintLadder {
+            min(
+                max(hintRung, HintRung.rung1ConceptualNudge.rawValue),
+                HintRung.rung4WorkedSolutionAndTransfer.rawValue
+            )
+        } else {
+            HintLadder.inactiveRung
+        }
+
         // Universally disabled turns across every hardware tier:
         switch phase {
         case .warmUpReview:
             return .disabled(reason: "Warm-up FSRS recall should feel instant without internal thinking.")
         case .consolidate:
             return .disabled(reason: "Consolidation recap summarizes mastered points without deep deliberation.")
-        case .hintLadder where hintRung <= HintRung.rung1ConceptualNudge.rawValue:
+        case .hintLadder where normalizedHintRung <= HintRung.rung1ConceptualNudge.rawValue:
             return .disabled(reason: "Hint ladder rung 1 conceptual nudge is lightweight and latency-sensitive.")
         default:
             break
@@ -79,11 +97,11 @@ public enum ThinkingBudgetController {
         case .companion16GB:
             return companionDirective(phase: phase, ceiling: ceiling, depthTarget: depthTarget)
         case .midMemory:
-            return midMemoryDirective(phase: phase, hintRung: hintRung, ceiling: ceiling)
+            return midMemoryDirective(phase: phase, hintRung: normalizedHintRung, ceiling: ceiling)
         case .workstation64GB:
             return workstationDirective(
                 phase: phase,
-                hintRung: hintRung,
+                hintRung: normalizedHintRung,
                 ceiling: ceiling,
                 depthTarget: depthTarget
             )

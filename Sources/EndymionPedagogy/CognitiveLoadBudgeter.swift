@@ -93,6 +93,18 @@ public struct TurnBudget: Sendable, Equatable, Codable {
         self.requiresCheckInQuestion = requiresCheckInQuestion
         self.toneGuidance = toneGuidance
     }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            maxNewIdeas: try container.decode(Int.self, forKey: .maxNewIdeas),
+            minWords: try container.decode(Int.self, forKey: .minWords),
+            maxWords: try container.decode(Int.self, forKey: .maxWords),
+            requiresVisualArtifact: try container.decode(Bool.self, forKey: .requiresVisualArtifact),
+            requiresCheckInQuestion: try container.decode(Bool.self, forKey: .requiresCheckInQuestion),
+            toneGuidance: try container.decode(String.self, forKey: .toneGuidance)
+        )
+    }
 }
 
 /// Computes per-turn cognitive-load budgets grounded in Sweller's Cognitive Load Theory
@@ -108,8 +120,13 @@ public enum CognitiveLoadBudgeter {
         conceptMastery: Double = 0.0
     ) -> TurnBudget {
         let mastery = conceptMastery.isFinite ? min(max(conceptMastery, 0.0), 1.0) : 0.0
-        let isOverloaded = preferences.cognitiveBudget == .shortTired || state.consecutiveErrors >= 1
-        let isHighMastery = !isOverloaded && mastery >= expertiseReversalMasteryThreshold
+        let isStruggling = state.phase == .hintLadder || state.phase == .repairMisconception
+        let isRepairOrEscalatedHint = state.phase == .repairMisconception
+            || (state.phase == .hintLadder && state.hintRung >= HintRung.rung2Analogy.rawValue)
+        let isOverloaded = preferences.cognitiveBudget == .shortTired
+            || state.consecutiveErrors >= 1
+            || isRepairOrEscalatedHint
+        let isHighMastery = !isOverloaded && !isStruggling && mastery >= expertiseReversalMasteryThreshold
 
         let maxNewIdeas: Int
         var minWords: Int
@@ -124,6 +141,8 @@ public enum CognitiveLoadBudgeter {
                 loadTone = "Ultra-concise, encouraging, single micro-step; learner is both fatigued and hitting errors."
             } else if state.consecutiveErrors >= 1 {
                 loadTone = "Calm, reassuring, isolate one single invariant; learner hit recent errors."
+            } else if isRepairOrEscalatedHint {
+                loadTone = "Calm, micro-stepped scaffolding; isolate one single invariant during repair or escalated hints."
             } else {
                 loadTone = "Micro-chunked, gentle pace, zero fluff; learner selected Short/Tired budget."
             }
@@ -275,6 +294,22 @@ public enum TurnComplianceAuditor {
         "full worked solution"
     ]
 
+    /// Audits a tutor reply against its validated ``PedagogicalState``, emitted dual-coding artifacts, and ``TurnBudget``.
+    public static func audit(
+        replyText: String,
+        emittedArtifactCount: Int,
+        state: PedagogicalState,
+        budget: TurnBudget
+    ) -> TurnComplianceReport {
+        audit(
+            replyText: replyText,
+            emittedArtifactCount: emittedArtifactCount,
+            phase: state.phase,
+            hintRung: state.hintRung,
+            budget: budget
+        )
+    }
+
     /// Audits a tutor reply against its active phase, hint rung, emitted dual-coding artifacts, and ``TurnBudget``.
     public static func audit(
         replyText: String,
@@ -303,11 +338,18 @@ public enum TurnComplianceAuditor {
             violations.append(.missingVisualArtifact)
         }
 
-        if phase == .hintLadder,
-           let rung = HintRung(rawValue: hintRung),
-           !rung.allowsFinalSolutionReveal,
-           let matchedPhrase = detectSpoilerPhrase(in: visibleText) {
-            violations.append(.hintLadderSpoiler(rung: rung, matchedPhrase: matchedPhrase))
+        if phase == .hintLadder {
+            // Clamp raw hintRung into 1...4 so passing 0 or out-of-range values
+            // can never silently bypass spoiler detection.
+            let clampedRungRaw = min(
+                max(hintRung, HintRung.rung1ConceptualNudge.rawValue),
+                HintRung.rung4WorkedSolutionAndTransfer.rawValue
+            )
+            if let rung = HintRung(rawValue: clampedRungRaw),
+               !rung.allowsFinalSolutionReveal,
+               let matchedPhrase = detectSpoilerPhrase(in: visibleText) {
+                violations.append(.hintLadderSpoiler(rung: rung, matchedPhrase: matchedPhrase))
+            }
         }
 
         return TurnComplianceReport(
@@ -322,20 +364,29 @@ public enum TurnComplianceAuditor {
 
     // MARK: - Text Inspection Helpers
 
-    /// Removes `<think>...</think>` blocks so internal model reasoning never distorts
-    /// visible word counts or question detection.
+    /// Removes `<think>...</think>` blocks—including Qwen 3.5 pre-filled `<think>\n` outputs
+    /// that begin mid-thought and emit a leading `</think>`—replacing each stripped span with
+    /// a space so adjacent words never concatenate.
     private static func stripThinkingBlocks(from text: String) -> String {
         var result = text
+
+        if let firstClose = result.range(of: "</think>", options: .caseInsensitive) {
+            let firstOpen = result.range(of: "<think>", options: .caseInsensitive)
+            if firstOpen == nil || firstClose.lowerBound < firstOpen!.lowerBound {
+                result.replaceSubrange(result.startIndex..<firstClose.upperBound, with: " ")
+            }
+        }
+
         while let openRange = result.range(of: "<think>", options: .caseInsensitive) {
             if let closeRange = result.range(
                 of: "</think>",
                 options: .caseInsensitive,
                 range: openRange.upperBound..<result.endIndex
             ) {
-                result.removeSubrange(openRange.lowerBound..<closeRange.upperBound)
+                result.replaceSubrange(openRange.lowerBound..<closeRange.upperBound, with: " ")
             } else {
                 // Unclosed thinking block: exclude everything from `<think>` onward from visible prose.
-                result.removeSubrange(openRange.lowerBound..<result.endIndex)
+                result.replaceSubrange(openRange.lowerBound..<result.endIndex, with: " ")
             }
         }
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -362,33 +413,129 @@ public enum TurnComplianceAuditor {
         return false
     }
 
+    /// CommonMark-accurate fenced code block stripper matching fence character (` or ~),
+    /// fence length (>= 3), valid opening info string, and empty trailing closing fence.
     private static func stripFencedCodeBlocks(from text: String) -> String {
         var lines: [Substring] = []
-        var insideFence = false
+        var activeFence: (character: Character, length: Int)? = nil
+
         for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
-                insideFence.toggle()
+            let strippedIndent = dropUpToThreeLeadingSpaces(from: line)
+
+            if let fence = activeFence {
+                if isClosingFence(strippedIndent, matching: fence.character, minimumLength: fence.length) {
+                    activeFence = nil
+                }
                 continue
             }
-            if !insideFence {
-                lines.append(line)
+
+            if let opened = parseOpeningFence(strippedIndent) {
+                activeFence = opened
+                continue
             }
+
+            lines.append(line)
         }
         return lines.joined(separator: "\n")
     }
 
+    private static func dropUpToThreeLeadingSpaces(from line: Substring) -> Substring {
+        var index = line.startIndex
+        var dropped = 0
+        while index < line.endIndex && dropped < 3 && line[index] == " " {
+            index = line.index(after: index)
+            dropped += 1
+        }
+        return line[index...]
+    }
+
+    private static func parseOpeningFence(_ line: Substring) -> (character: Character, length: Int)? {
+        guard let first = line.first, first == "`" || first == "~" else {
+            return nil
+        }
+        var index = line.startIndex
+        var count = 0
+        while index < line.endIndex && line[index] == first {
+            index = line.index(after: index)
+            count += 1
+        }
+        guard count >= 3 else {
+            return nil
+        }
+        let infoString = line[index...]
+        // Per CommonMark, backtick fence info strings may not contain backtick characters.
+        if first == "`" && infoString.contains("`") {
+            return nil
+        }
+        return (first, count)
+    }
+
+    private static func isClosingFence(
+        _ line: Substring,
+        matching character: Character,
+        minimumLength: Int
+    ) -> Bool {
+        var index = line.startIndex
+        var count = 0
+        while index < line.endIndex && line[index] == character {
+            index = line.index(after: index)
+            count += 1
+        }
+        guard count >= minimumLength else {
+            return false
+        }
+        return line[index...].allSatisfy { $0 == " " || $0 == "\t" || $0 == "\r" }
+    }
+
+    /// CommonMark-accurate inline code span stripper: an opening run of N backticks closes
+    /// only on an exact run of N backticks, and unmatched backtick runs remain literal prose.
     private static func stripInlineCodeSpans(from text: String) -> String {
         var result = ""
         result.reserveCapacity(text.count)
-        var insideBackticks = false
-        for character in text {
-            if character == "`" {
-                insideBackticks.toggle()
-                continue
-            }
-            if !insideBackticks {
-                result.append(character)
+        var index = text.startIndex
+
+        while index < text.endIndex {
+            if text[index] == "`" {
+                let openStart = index
+                var openEnd = index
+                var tickCount = 0
+                while openEnd < text.endIndex && text[openEnd] == "`" {
+                    openEnd = text.index(after: openEnd)
+                    tickCount += 1
+                }
+
+                // Search for the next exact run of `tickCount` backticks.
+                var scan = openEnd
+                var closingEnd: String.Index? = nil
+                while scan < text.endIndex {
+                    if text[scan] == "`" {
+                        var runEnd = scan
+                        var runCount = 0
+                        while runEnd < text.endIndex && text[runEnd] == "`" {
+                            runEnd = text.index(after: runEnd)
+                            runCount += 1
+                        }
+                        if runCount == tickCount {
+                            closingEnd = runEnd
+                            break
+                        }
+                        scan = runEnd
+                    } else {
+                        scan = text.index(after: scan)
+                    }
+                }
+
+                if let closingEnd {
+                    result.append(" ")
+                    index = closingEnd
+                } else {
+                    // Unmatched backtick run: keep verbatim as literal prose.
+                    result.append(contentsOf: text[openStart..<openEnd])
+                    index = openEnd
+                }
+            } else {
+                result.append(text[index])
+                index = text.index(after: index)
             }
         }
         return result

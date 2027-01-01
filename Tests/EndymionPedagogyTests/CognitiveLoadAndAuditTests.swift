@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import EndymionPedagogy
 
@@ -69,6 +70,24 @@ struct CognitiveLoadAndAuditTests {
         let guardedBudget = CognitiveLoadBudgeter.budget(for: strugglingExpert, preferences: prefs, conceptMastery: 0.95)
         #expect(guardedBudget.maxNewIdeas == 1)
         #expect(guardedBudget.maxWords == 120)
+
+        // Struggling phases (.repairMisconception and .hintLadder) disable expertise reversal even with 0 errors.
+        let deepPrefs = LearnerCognitivePreferences(cognitiveBudget: .deepFocus)
+        let repairExpert = PedagogicalState(phase: .repairMisconception, conceptID: "lock-free-cas")
+        let repairBudget = CognitiveLoadBudgeter.budget(for: repairExpert, preferences: deepPrefs, conceptMastery: 0.95)
+        #expect(repairBudget.maxNewIdeas == 1)
+        #expect(repairBudget.maxWords == 120)
+        #expect(!repairBudget.toneGuidance.localizedCaseInsensitiveContains("expertise reversal"))
+
+        let escalatedHintExpert = PedagogicalState(phase: .hintLadder, conceptID: "lock-free-cas", hintRung: 2)
+        let escalatedHintBudget = CognitiveLoadBudgeter.budget(for: escalatedHintExpert, preferences: deepPrefs, conceptMastery: 0.95)
+        #expect(escalatedHintBudget.maxNewIdeas == 1)
+        #expect(escalatedHintBudget.maxWords == 120)
+
+        let rung1HintExpert = PedagogicalState(phase: .hintLadder, conceptID: "lock-free-cas", hintRung: 1)
+        let rung1Budget = CognitiveLoadBudgeter.budget(for: rung1HintExpert, preferences: prefs, conceptMastery: 0.95)
+        #expect(rung1Budget.maxWords == 180)
+        #expect(!rung1Budget.toneGuidance.localizedCaseInsensitiveContains("expertise reversal"))
     }
 
     @Test("Dual Coding requires visual artifact exclusively on intuitionAndAnchor, concreteTrace, repairMisconception, and formalizeAndName")
@@ -206,6 +225,125 @@ struct CognitiveLoadAndAuditTests {
         )
         #expect(!invalidRung4Report.isCompliant)
         #expect(invalidRung4Report.violations.contains(.missingCheckInQuestion))
+    }
+
+    @Test("TurnComplianceAuditor handles Qwen 3.5 pre-filled </think> outputs and separates words around <think> blocks")
+    func auditorHandlesPrefilledClosingThinkAndWordBoundaries() {
+        let state = PedagogicalState(phase: .activeCheck, conceptID: "cache-coherence")
+        let budget = CognitiveLoadBudgeter.budget(for: state, preferences: .default)
+
+        // Qwen 3.5 pre-filled `<think>\n` template: output begins mid-thought with a closing `</think>` only.
+        let longPrefilledThoughts = Array(repeating: "deliberation", count: 250).joined(separator: " ")
+        let prefilledReply = "\(longPrefilledThoughts)</think>Which core invalidates the shared line?"
+        let prefilledReport = TurnComplianceAuditor.audit(
+            replyText: prefilledReply,
+            emittedArtifactCount: 0,
+            state: state,
+            budget: budget
+        )
+        #expect(prefilledReport.isCompliant)
+        #expect(prefilledReport.wordCount == 6)
+        #expect(prefilledReport.hasCheckInQuestion)
+
+        // Adjacent words separated by `<think>...</think>` must remain distinct words, not concatenate.
+        let inlineThinkReply = "hello<think>internal reasoning</think>world?"
+        let inlineReport = TurnComplianceAuditor.audit(
+            replyText: inlineThinkReply,
+            emittedArtifactCount: 0,
+            state: state,
+            budget: budget
+        )
+        #expect(inlineReport.isCompliant)
+        #expect(inlineReport.wordCount == 2)
+    }
+
+    @Test("TurnComplianceAuditor obeys CommonMark double-backtick spans, unmatched backticks, and nested code fences")
+    func auditorHandlesCommonMarkInlineAndNestedFences() {
+        let state = PedagogicalState(phase: .activeCheck, conceptID: "markdown-parsing")
+        let budget = CognitiveLoadBudgeter.budget(for: state, preferences: .default)
+
+        // Double-backtick inline code containing single backticks + `?` and nested 3-backtick fence inside 4-backtick fence.
+        let nestedCodeNoQuestion = """
+            Use `` `Int?` `` to represent optional values.
+            ````markdown
+            ```swift
+            let x = ready ? 1 : 0
+            ```
+            ````
+            ~~~text
+            ```
+            still inside tilde fence?
+            ~~~
+            No real question follows.
+            """
+        let noQuestionReport = TurnComplianceAuditor.audit(
+            replyText: nestedCodeNoQuestion,
+            emittedArtifactCount: 0,
+            state: state,
+            budget: budget
+        )
+        #expect(!noQuestionReport.hasCheckInQuestion)
+        #expect(noQuestionReport.violations.contains(.missingCheckInQuestion))
+
+        // Unmatched literal backtick before a real check-in question must NOT swallow the question.
+        let unmatchedBacktickWithQuestion = "Notice the stray ` token in the output. What invariant broke?"
+        let questionReport = TurnComplianceAuditor.audit(
+            replyText: unmatchedBacktickWithQuestion,
+            emittedArtifactCount: 0,
+            state: state,
+            budget: budget
+        )
+        #expect(questionReport.hasCheckInQuestion)
+        #expect(questionReport.isCompliant)
+    }
+
+    @Test("TurnComplianceAuditor clamps raw hintRung into 1...4 so hintRung: 0 cannot bypass spoiler detection")
+    func auditorClampsRawHintRungOnHintLadder() {
+        let state = PedagogicalState(phase: .hintLadder, conceptID: "deadlock", hintRung: 1)
+        let budget = CognitiveLoadBudgeter.budget(for: state, preferences: .default)
+
+        let spoilerReply = "The answer is to sort lock acquisition order. Make sense?"
+        let rawZeroReport = TurnComplianceAuditor.audit(
+            replyText: spoilerReply,
+            emittedArtifactCount: 0,
+            phase: .hintLadder,
+            hintRung: 0,
+            budget: budget
+        )
+        #expect(!rawZeroReport.isCompliant)
+        #expect(rawZeroReport.violations.contains { violation in
+            if case .hintLadderSpoiler(let rung, _) = violation {
+                return rung == .rung1ConceptualNudge
+            }
+            return false
+        })
+
+        // Primary PedagogicalState overload catches the same violation cleanly.
+        let stateReport = TurnComplianceAuditor.audit(
+            replyText: spoilerReply,
+            emittedArtifactCount: 0,
+            state: state,
+            budget: budget
+        )
+        #expect(stateReport.violations == rawZeroReport.violations)
+    }
+
+    @Test("TurnBudget preserves clamping invariants when decoded from corrupted JSON")
+    func turnBudgetDecodablePreservesClamping() throws {
+        let corruptedJSON = Data("""
+            {
+                "maxNewIdeas": 99,
+                "minWords": -10,
+                "maxWords": 0,
+                "requiresVisualArtifact": false,
+                "requiresCheckInQuestion": true,
+                "toneGuidance": "concise"
+            }
+            """.utf8)
+        let decoded = try JSONDecoder().decode(TurnBudget.self, from: corruptedJSON)
+        #expect(decoded.maxNewIdeas == 3)
+        #expect(decoded.minWords == 1)
+        #expect(decoded.maxWords >= decoded.minWords)
     }
 
     @Test("TurnComplianceAuditor flags empty or think-only replies as emptyReply")
