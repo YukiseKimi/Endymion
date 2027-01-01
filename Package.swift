@@ -24,6 +24,10 @@ let package = Package(
             name: "EndymionTools",
             targets: ["EndymionTools"]
         ),
+        .library(
+            name: "EndymionRAG",
+            targets: ["EndymionRAG"]
+        ),
         .executable(
             name: "endymion-cli",
             targets: ["EndymionCLI"]
@@ -78,6 +82,19 @@ let package = Package(
             name: "EndymionTools",
             dependencies: []
         ),
+        .target(
+            name: "EndymionRAG",
+            dependencies: [
+                "EndymionMemory",
+                "EndymionTools",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXEmbedders", package: "mlx-swift-lm"),
+                .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+                .product(name: "MLXHuggingFace", package: "mlx-swift-lm"),
+                .product(name: "HuggingFace", package: "swift-huggingface"),
+                .product(name: "Tokenizers", package: "swift-transformers")
+            ]
+        ),
         .executableTarget(
             name: "EndymionCLI",
             dependencies: [
@@ -106,6 +123,14 @@ let package = Package(
         .testTarget(
             name: "EndymionToolsTests",
             dependencies: [
+                "EndymionTools"
+            ]
+        ),
+        .testTarget(
+            name: "EndymionRAGTests",
+            dependencies: [
+                "EndymionRAG",
+                "EndymionMemory",
                 "EndymionTools"
             ]
         )
