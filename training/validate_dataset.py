@@ -1702,13 +1702,17 @@ def validate_record(
         if tool_calls is not None and role != "assistant":
             add_issue("misplaced_tool_calls", f"Role '{role}' cannot carry 'tool_calls'.", idx)
 
+        turn_pedagogy: Optional[
+            Tuple[Optional[str], Optional[int], Optional[int], bool, Optional[bool], Optional[bool], Optional[bool]]
+        ] = None
+        if role == "assistant":
+            turn_pedagogy = _infer_turn_pedagogy(record, messages, idx)
+
         if tool_calls is not None:
             if not isinstance(tool_calls, list) or not tool_calls:
                 add_issue("invalid_tool_calls", "'tool_calls' must be a non-empty array of tool call objects.", idx)
             else:
-                turn_explicit_requires_visual: Optional[bool] = None
-                if role == "assistant":
-                    _, _, _, _, turn_explicit_requires_visual, _, _ = _infer_turn_pedagogy(record, messages, idx)
+                turn_explicit_requires_visual = turn_pedagogy[4] if turn_pedagogy is not None else None
                 for call in tool_calls:
                     t_name, t_args, t_err = _extract_tool_call_info(call)
                     if t_err is not None:
@@ -1788,21 +1792,49 @@ def validate_record(
                     "Consecutive 'assistant' messages violate chat role alternation.",
                     idx,
                 )
-            awaiting_tool_response = has_valid_tool_calls and not content.strip()
+            assert turn_pedagogy is not None
+            (
+                phase,
+                hint_rung,
+                turn_max_words,
+                requires_visual,
+                _,
+                explicit_requires_check,
+                explicit_thinking_enabled,
+            ) = turn_pedagogy
+
+            visible_after_think = strip_thinking_blocks(content) if content.strip() else ""
+            awaiting_tool_response = has_valid_tool_calls and not visible_after_think
             prev_assistant_had_tools = has_valid_tool_calls
+
+            next_is_tool = (
+                idx + 1 < len(messages)
+                and isinstance(messages[idx + 1], dict)
+                and messages[idx + 1].get("role") == "tool"
+            )
+            is_tool_prefix_target = allow_prefix_tool_targets and has_valid_tool_calls and idx == len(messages) - 1
+            is_final_prose_turn = bool(visible_after_think) and not (
+                has_valid_tool_calls and (next_is_tool or is_tool_prefix_target)
+            )
+
+            # Enforce `### Thinking Budget` contract on assistant `tool_calls` turns as well
+            # (keeps Qwen 3.5 `<think>\n` BPE alignment identical across tool calls and final prose).
+            if has_valid_tool_calls and not is_final_prose_turn:
+                if explicit_thinking_enabled is True and not has_closed_nonempty_think_block(content):
+                    add_issue(
+                        "missing_think_block_when_enabled",
+                        "Turn has `### Thinking Budget` with `enabled: true`, but assistant tool-call turn lacks a non-empty closed `<think>...</think>` block.",
+                        idx,
+                    )
+                elif explicit_thinking_enabled is False and contains_think_tags(content):
+                    add_issue(
+                        "unexpected_think_block_when_disabled",
+                        "Turn has `### Thinking Budget` with `enabled: false`, but assistant tool-call turn contains `<think>` tags.",
+                        idx,
+                    )
 
             # Pedagogical checks apply to learner-facing assistant prose turns
             if content.strip():
-                visible_after_think = strip_thinking_blocks(content)
-                next_is_tool = (
-                    idx + 1 < len(messages)
-                    and isinstance(messages[idx + 1], dict)
-                    and messages[idx + 1].get("role") == "tool"
-                )
-                is_tool_prefix_target = allow_prefix_tool_targets and has_valid_tool_calls and idx == len(messages) - 1
-                is_final_prose_turn = bool(visible_after_think) and not (
-                    has_valid_tool_calls and (next_is_tool or is_tool_prefix_target)
-                )
                 if not visible_after_think and not has_valid_tool_calls:
                     assistant_turns_checked += 1
                     add_issue(
@@ -1811,15 +1843,6 @@ def validate_record(
                         idx,
                     )
                 elif visible_after_think:
-                    (
-                        phase,
-                        hint_rung,
-                        turn_max_words,
-                        requires_visual,
-                        _,
-                        explicit_requires_check,
-                        explicit_thinking_enabled,
-                    ) = _infer_turn_pedagogy(record, messages, idx)
                     effective_cap = turn_max_words if turn_max_words is not None else max_words
                     prose_words = count_prose_words(content)
                     if prose_words > effective_cap:

@@ -52,9 +52,12 @@ from validate_dataset import (  # noqa: E402
     CANONICAL_ENDYMION_TOOLS,
     ENDYMION_TOOL_SCHEMAS,
     ENDYMION_TURN_CONTEXT_RE,
+    INLINE_PHASE_RE,
     INLINE_REQUIRES_VISUAL_RE,
+    INLINE_THINKING_BUDGET_ENABLED_RE,
     OFFLINE_ENDYMION_TOOL_SCHEMAS,
     LoadedRecord,
+    check_provenance,
     contains_think_tags,
     count_prose_words,
     estimate_token_length_conservative,
@@ -2376,6 +2379,200 @@ def _normalize_saved_think_block(
     return candidate
 
 
+def _extract_tool_call_name_and_args(call: Any) -> Tuple[Optional[str], Dict[str, Any]]:
+    """Extract `(tool_name, parsed_arguments_dict)` from an OpenAI/Qwen tool_call dict."""
+    if not isinstance(call, dict):
+        return None, {}
+    fn = call.get("function") if "function" in call else call
+    if not isinstance(fn, dict):
+        return None, {}
+    raw_name = fn.get("name")
+    name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+    raw_args = fn.get("arguments", {})
+    parsed_args: Dict[str, Any] = {}
+    if isinstance(raw_args, dict):
+        parsed_args = raw_args
+    elif isinstance(raw_args, str) and raw_args.strip():
+        try:
+            decoded = json.loads(raw_args)
+            if isinstance(decoded, dict):
+                parsed_args = decoded
+        except json.JSONDecodeError:
+            parsed_args = {}
+    return name, parsed_args
+
+
+def _sanitize_think_fragment(value: Any) -> str:
+    """Strip any `<think>`/`</think>` tags (to a fixed point) and collapse whitespace in a fragment."""
+    cleaned = str(value or "")
+    while True:
+        next_cleaned = re.sub(r"</?think>", "", cleaned, flags=re.IGNORECASE)
+        if next_cleaned == cleaned:
+            break
+        cleaned = next_cleaned
+    return " ".join(cleaned.split()).strip()
+
+
+def _build_tool_call_think_block(
+    raw_content: str,
+    tool_calls: Sequence[Dict[str, Any]],
+    *,
+    phase_id: str,
+    max_words: int = 20,
+) -> str:
+    """Build a concise closed `<think>...</think>` block with ZERO visible prose for `enabled: true` tool turns.
+
+    - If `raw_content` already contains a closed non-empty `<think>...</think>` block, compacts its inner
+      reasoning to `<= max_words` and discards all visible prose outside `</think>`.
+    - Otherwise synthesizes a factual 1-sentence planning thought (`<= 18` words) grounded in the
+      actual tool call(s) being emitted.
+    """
+    word_cap = max(4, int(max_words))
+    raw = str(raw_content or "").strip()
+    if raw:
+        close_match = re.search(r"</think>", raw, flags=re.IGNORECASE)
+        if close_match is not None:
+            open_match = re.search(r"<think>", raw, flags=re.IGNORECASE)
+            raw_think = (
+                raw[open_match.end() : close_match.start()]
+                if (open_match is not None and open_match.end() <= close_match.start())
+                else raw[: close_match.start()]
+            )
+            cleaned_inner = _sanitize_think_fragment(raw_think)
+            if cleaned_inner:
+                compacted = _compact_think_text(cleaned_inner, max_words=word_cap)
+                if compacted:
+                    return f"<think>\n{compacted}\n</think>"
+
+    synth_cap = min(18, word_cap)
+    parsed_calls: List[Tuple[str, Dict[str, Any]]] = []
+    ordered_names: List[str] = []
+    for call in tool_calls:
+        t_name, t_args = _extract_tool_call_name_and_args(call)
+        if t_name:
+            parsed_calls.append((t_name, t_args))
+            if t_name not in ordered_names:
+                ordered_names.append(t_name)
+
+    phase_clean = _sanitize_think_fragment(phase_id)
+    phase_phrase = f"this {phase_clean} turn" if phase_clean else "this turn"
+
+    if len(parsed_calls) == 1:
+        t_name, t_args = parsed_calls[0]
+        if t_name == "emit_visual_artifact":
+            kind = _sanitize_think_fragment(t_args.get("kind") or "structured") or "structured"
+            title = _sanitize_think_fragment(t_args.get("title") or "").replace("'", "")
+            long_no_title = f"Emit a compact {kind} visual to ground {phase_phrase} before writing concise prose."
+            if title:
+                long_with_title = (
+                    f"Emit a compact {kind} visual ('{title}') to ground {phase_phrase} before writing concise prose."
+                )
+                short_with_title = f"Emit a compact {kind} visual ('{title}') to ground {phase_phrase}."
+                if len(long_with_title.split()) <= synth_cap:
+                    thought = long_with_title
+                elif len(short_with_title.split()) <= synth_cap:
+                    thought = short_with_title
+                else:
+                    thought = long_no_title
+            else:
+                thought = long_no_title
+        elif t_name == "verify_code_snippet":
+            lang = _sanitize_think_fragment(t_args.get("language") or "code") or "code"
+            thought = f"Run verify_code_snippet ({lang}) first to verify the code trace before explaining."
+        elif t_name == "search_study_sources":
+            thought = "Search indexed local study sources first before answering."
+        else:
+            thought = f"Call {t_name} first to gather verified context before replying."
+    elif len(ordered_names) > 1:
+        names_label = " and ".join(ordered_names[:2]) if len(ordered_names) == 2 else ", ".join(ordered_names[:4])
+        thought = f"Call {names_label} first to gather verified context before replying."
+    elif len(ordered_names) == 1:
+        thought = f"Call {ordered_names[0]} first to gather verified context before replying."
+    else:
+        thought = "Call the required tool first to gather verified context before replying."
+
+    thought = _sanitize_think_fragment(thought)
+    if len(thought.split()) > synth_cap:
+        thought = _compact_think_text(thought, max_words=synth_cap)
+    return f"<think>\n{thought}\n</think>"
+
+
+def _parse_exchange_think_and_phase(user_content: Any) -> Tuple[Optional[bool], str]:
+    """Parse `(explicit_thinking_enabled, phase_id)` from `<endymion_turn_context>` in a user turn."""
+    if not isinstance(user_content, str):
+        return None, ""
+    ctx_match = ENDYMION_TURN_CONTEXT_RE.search(user_content)
+    if ctx_match is None:
+        return None, ""
+    ctx_body = ctx_match.group(1)
+    m_think = INLINE_THINKING_BUDGET_ENABLED_RE.search(ctx_body)
+    explicit_enabled = (m_think.group(1).lower() == "true") if m_think else None
+    m_phase = INLINE_PHASE_RE.search(ctx_body)
+    phase_id = m_phase.group(1).strip() if m_phase else ""
+    return explicit_enabled, phase_id
+
+
+def backfill_enabled_tool_call_thinks(
+    records: Sequence[Dict[str, Any]],
+    *,
+    max_words: int = 20,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Deterministically backfill `<think>...</think>` onto `enabled: true` assistant `tool_calls` turns.
+
+    Leaves `enabled: false` tool turns, legacy/Gold records without `### Thinking Budget`, and
+    already-valid `enabled: true` tool turns untouched (non-mutating and idempotent).
+    Returns `(updated_records, updated_tool_turn_count)`.
+    """
+    out_records: List[Dict[str, Any]] = []
+    updated_turns = 0
+
+    for rec in records:
+        rec_copy = copy.deepcopy(rec)
+        messages = rec_copy.get("messages") if isinstance(rec_copy, dict) else None
+        if not isinstance(messages, list):
+            out_records.append(rec_copy)
+            continue
+
+        active_thinking_enabled: Optional[bool] = None
+        active_phase_id = ""
+        for msg_idx, msg in enumerate(messages):
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            if role == "system":
+                active_thinking_enabled = None
+                active_phase_id = ""
+            elif role == "user":
+                active_thinking_enabled, active_phase_id = _parse_exchange_think_and_phase(msg.get("content"))
+            elif role == "assistant":
+                tool_calls = msg.get("tool_calls")
+                has_tools = isinstance(tool_calls, list) and len(tool_calls) > 0
+                if not (has_tools and active_thinking_enabled is True):
+                    continue
+                raw_content = str(msg.get("content") or "")
+                next_is_tool = (
+                    msg_idx + 1 < len(messages)
+                    and isinstance(messages[msg_idx + 1], dict)
+                    and messages[msg_idx + 1].get("role") == "tool"
+                )
+                is_tool_only_turn = next_is_tool or not strip_thinking_blocks(raw_content)
+                if not is_tool_only_turn:
+                    continue
+                if has_closed_nonempty_think_block(raw_content) and not strip_thinking_blocks(raw_content):
+                    continue
+                msg["content"] = _build_tool_call_think_block(
+                    raw_content,
+                    tool_calls,
+                    phase_id=active_phase_id,
+                    max_words=max_words,
+                )
+                updated_turns += 1
+
+        out_records.append(rec_copy)
+
+    return out_records, updated_turns
+
+
 def _build_runtime_turn_state(
     scenario: ScenarioSpec,
     turn_idx: int,
@@ -2539,8 +2736,8 @@ def _drafting_system_messages(
     )
     think_rule = (
         f"REQUIRED: emit a concise, closed `<think>...</think>` block (strictly <= {TARGET_DRAFT_THINK_WORDS} words, "
-        "1–2 crisp sentences max) BEFORE your final learner-facing reply; never write long `<think>` essays, "
-        "and never include `<think>` prose on tool-call turns."
+        "1–2 crisp sentences max) before your reply or tool call; never write long `<think>` essays, "
+        "and keep zero visible prose alongside tool calls."
         if enable_thinking
         else "Do NOT emit `<think>` blocks on this turn; respond directly."
     )
@@ -2657,7 +2854,7 @@ def _has_excessive_consecutive_tool_rounds(
                 and isinstance(messages[idx + 1], dict)
                 and messages[idx + 1].get("role") == "tool"
             )
-            if has_tools and (next_is_tool or not str(msg.get("content") or "").strip()):
+            if has_tools and (next_is_tool or not strip_thinking_blocks(str(msg.get("content") or ""))):
                 consecutive += 1
                 if consecutive > max_rounds:
                     return True
@@ -2904,11 +3101,20 @@ def draft_roleplay_dialogue(
                     return None
                 tool_rounds_used += 1
                 extra_drafting_reminder = None
-                # Clean Qwen 3.5 / mlx_lm tool-call convention: always save `content: ""` on
-                # `tool_calls` turns (strips verbose `<think>` / filler prose and saves ~150–250 tokens).
+                # Preserve exact Qwen 3.5 `<think>\n` (id=198) alignment on `enabled: true` tool-call turns
+                # with a concise closed `<think>...</think>` and zero visible prose; keep `content: ""` when disabled.
+                tool_turn_content = (
+                    _build_tool_call_think_block(
+                        tutor_content,
+                        normalized_calls,
+                        phase_id=str(step.get("phase") or ""),
+                    )
+                    if effective_enable_thinking
+                    else ""
+                )
                 tutor_messages.append({
                     "role": "assistant",
-                    "content": "",
+                    "content": tool_turn_content,
                     "tool_calls": normalized_calls,
                 })
                 tutor_messages.extend(tool_responses)
@@ -3091,7 +3297,7 @@ def judge_and_finalize_dialogue(
 
     # Fast deterministic pre-validation BEFORE spending 27B GPU time judging invalid drafts!
     # Also enforces `missing_think_block_when_enabled` and `unexpected_think_block_when_disabled`
-    # on every final prose assistant turn whose `<endymion_turn_context>` declares `### Thinking Budget`.
+    # on every assistant turn (both tool-call and final prose) whose `<endymion_turn_context>` declares `### Thinking Budget`.
     preliminary_record: Dict[str, Any] = {
         "messages": tutor_messages,
         "metadata": {
@@ -3310,6 +3516,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Deterministic random seed for scenario generation (default: 42).",
     )
     parser.add_argument(
+        "--backfill-tool-thinks",
+        type=Path,
+        default=None,
+        help="Deterministically backfill `<think>...</think>` onto `enabled: true` `tool_calls` turns from an existing JSONL file into --output (zero LLM calls).",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Plan scenarios and verify prompts, tool schemas, and Apache 2.0 provenance guards with zero network/model load.",
@@ -3325,6 +3537,62 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+
+    if args.backfill_tool_thinks is not None:
+        src_path: Path = args.backfill_tool_thinks
+        if not src_path.is_file():
+            print(f"Backfill Error: input file not found: {src_path}", file=sys.stderr)
+            return 2
+        raw_records: List[Dict[str, Any]] = []
+        with src_path.open("r", encoding="utf-8") as fh:
+            for line_no, raw_line in enumerate(fh, start=1):
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    parsed = json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    print(f"Backfill Error: invalid JSON at {src_path}:{line_no}: {exc}", file=sys.stderr)
+                    return 2
+                if not isinstance(parsed, dict):
+                    print(f"Backfill Error: expected JSON object at {src_path}:{line_no}", file=sys.stderr)
+                    return 2
+                prov_issues = check_provenance(parsed, strict_provenance=False)
+                if prov_issues:
+                    first_code, first_msg = prov_issues[0]
+                    print(
+                        f"Backfill Provenance Error at {src_path}:{line_no} [{first_code}]: {first_msg}",
+                        file=sys.stderr,
+                    )
+                    return 2
+                raw_records.append(parsed)
+        updated_records, updated_turns = backfill_enabled_tool_call_thinks(raw_records)
+        if not args.dry_run:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            with args.output.open("w", encoding="utf-8") as fh:
+                for rec in updated_records:
+                    fh.write(json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n")
+        backfill_summary = {
+            "backfill_tool_thinks": True,
+            "dry_run": bool(args.dry_run),
+            "input": str(src_path),
+            "output": str(args.output),
+            "records_processed": len(updated_records),
+            "tool_turns_updated": updated_turns,
+        }
+        if args.json:
+            print(json.dumps(backfill_summary, indent=2, sort_keys=True))
+        elif args.dry_run:
+            print(
+                f"[DRY RUN] Would backfill {updated_turns} enabled-thinking tool-call turn(s) across "
+                f"{len(updated_records)} record(s) (no file written)."
+            )
+        else:
+            print(
+                f"Backfilled {updated_turns} enabled-thinking tool-call turn(s) across "
+                f"{len(updated_records)} record(s) -> {args.output}"
+            )
+        return 0
 
     try:
         validate_open_weight_provenance(
