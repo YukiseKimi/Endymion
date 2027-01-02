@@ -35,6 +35,7 @@ import copy
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -71,7 +72,7 @@ ENDYMION_TOOL_SCHEMAS: Tuple[Dict[str, Any], ...] = (
         "function": {
             "name": "read_learner_profile",
             "description": "Fetch the learner's anchor domains, pacing, depth target, cognitive budget, and effective analogies.",
-            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+            "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         },
     },
     {
@@ -93,7 +94,10 @@ ENDYMION_TOOL_SCHEMAS: Tuple[Dict[str, Any], ...] = (
                             "effective_analogies",
                         ],
                     },
-                    "value": {"type": "string"},
+                    "value": {
+                        "type": "string",
+                        "description": "New value (snake_case for enum fields: bottom_up|top_down, socratic|guided|rapid_review, practical_intuition|engineering_implementation|cs_rigor_and_proofs, short|deep_focus).",
+                    },
                     "reason": {"type": "string"},
                 },
                 "required": ["field", "value", "reason"],
@@ -162,7 +166,7 @@ ENDYMION_TOOL_SCHEMAS: Tuple[Dict[str, Any], ...] = (
                     "query": {"type": "string"},
                     "domain": {"type": "string"},
                     "tool_version": {"type": "string"},
-                    "top_k": {"type": "integer", "minimum": 1, "maximum": 10},
+                    "top_k": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
                 },
                 "required": ["query"],
                 "additionalProperties": False,
@@ -230,6 +234,110 @@ ENDYMION_TOOL_SCHEMAS: Tuple[Dict[str, Any], ...] = (
         },
     },
 )
+
+# Canonical 7 offline Endymion tool schemas matching Swift's
+# `EndymionToolCatalog.schemas(includeOnlineTools: false)` (omits `fetch_latest_docs`).
+OFFLINE_ENDYMION_TOOL_SCHEMAS: Tuple[Dict[str, Any], ...] = tuple(
+    schema
+    for schema in ENDYMION_TOOL_SCHEMAS
+    if schema["function"]["name"] != "fetch_latest_docs"
+)
+
+OFFLINE_ENDYMION_TOOLS = frozenset(
+    schema["function"]["name"] for schema in OFFLINE_ENDYMION_TOOL_SCHEMAS
+)
+
+ENDYMION_TOOL_SCHEMA_BY_NAME: Dict[str, Dict[str, Any]] = {
+    schema["function"]["name"]: schema for schema in ENDYMION_TOOL_SCHEMAS
+}
+
+# Discrete allowed values per `update_learner_preference.field` matching `ToolSchemas.swift`.
+LEARNER_PREFERENCE_ALLOWED_VALUES: Dict[str, Tuple[str, ...]] = {
+    "abstraction_direction": ("bottom_up", "top_down"),
+    "pacing_mode": ("socratic", "guided", "rapid_review"),
+    "depth_target": ("practical_intuition", "engineering_implementation", "cs_rigor_and_proofs"),
+    "cognitive_budget": ("short", "deep_focus"),
+}
+
+# String parameters that are allowed to be empty strings (all others must be non-blank per ToolSchemas.swift).
+_OPTIONAL_EMPTY_STRING_TOOL_FIELDS = frozenset({
+    ("verify_code_snippet", "expected_output"),
+})
+
+
+def validate_tool_call_arguments(tool_name: str, args: Dict[str, Any]) -> List[str]:
+    """Validate a decoded tool_call arguments dict against ENDYMION_TOOL_SCHEMAS constraints."""
+    schema = ENDYMION_TOOL_SCHEMA_BY_NAME.get(tool_name)
+    if schema is None:
+        return [f"Unknown tool '{tool_name}'."]
+
+    params = schema.get("function", {}).get("parameters", {})
+    properties = params.get("properties") or {}
+    required = params.get("required") or []
+    additional_allowed = params.get("additionalProperties", True)
+    errors: List[str] = []
+
+    missing_keys = [k for k in required if k not in args or args[k] is None]
+    if missing_keys:
+        errors.append(
+            f"Tool '{tool_name}' missing required argument key(s): {', '.join(sorted(missing_keys))}."
+        )
+
+    if additional_allowed is False:
+        extra_keys = sorted(k for k in args.keys() if k not in properties)
+        if extra_keys:
+            errors.append(
+                f"Tool '{tool_name}' received disallowed extra key(s): {', '.join(extra_keys)} "
+                f"(allowed: {', '.join(sorted(properties.keys()))})."
+            )
+
+    for key, val in args.items():
+        if key not in properties:
+            continue
+        if val is None and key not in required:
+            continue
+        prop = properties[key]
+        expected_type = prop.get("type")
+        if expected_type == "string":
+            if not isinstance(val, str):
+                errors.append(f"Tool '{tool_name}' argument '{key}' must be a string (got {type(val).__name__}).")
+                continue
+            if (tool_name, key) not in _OPTIONAL_EMPTY_STRING_TOOL_FIELDS and not val.strip():
+                errors.append(f"Tool '{tool_name}' argument '{key}' must be a non-empty string.")
+                continue
+        elif expected_type == "integer":
+            if not isinstance(val, int) or isinstance(val, bool):
+                errors.append(f"Tool '{tool_name}' argument '{key}' must be an integer (got {type(val).__name__}).")
+                continue
+            min_v = prop.get("minimum")
+            max_v = prop.get("maximum")
+            if min_v is not None and val < min_v:
+                errors.append(f"Tool '{tool_name}' argument '{key}'={val} is below minimum {min_v}.")
+            if max_v is not None and val > max_v:
+                errors.append(f"Tool '{tool_name}' argument '{key}'={val} exceeds maximum {max_v}.")
+
+        enum_vals = prop.get("enum")
+        if isinstance(enum_vals, list) and val not in enum_vals:
+            errors.append(
+                f"Tool '{tool_name}' argument '{key}'={val!r} must be one of {enum_vals}."
+            )
+
+    if tool_name == "update_learner_preference":
+        field_name = args.get("field")
+        field_val = args.get("value")
+        if (
+            isinstance(field_name, str)
+            and isinstance(field_val, str)
+            and field_name in LEARNER_PREFERENCE_ALLOWED_VALUES
+            and field_val not in LEARNER_PREFERENCE_ALLOWED_VALUES[field_name]
+        ):
+            allowed = list(LEARNER_PREFERENCE_ALLOWED_VALUES[field_name])
+            errors.append(
+                f"Tool 'update_learner_preference' value={field_val!r} for field '{field_name}' "
+                f"must be one of {allowed}."
+            )
+
+    return errors
 
 VALID_ROLES = frozenset({"system", "user", "assistant", "tool"})
 
@@ -307,6 +415,22 @@ INLINE_PHASE_RE = re.compile(
 INLINE_HINT_RUNG_RE = re.compile(
     r"(?:\bhint[_\s-]*rung\s*[:=]\s*|\brung\s*[:=#]?\s*)(-?\d+)\b",
     re.IGNORECASE,
+)
+INLINE_TARGET_WORDS_RE = re.compile(
+    r"\btarget_words\s*[:=]\s*(\d+)\s*(?:\.\.\.|-|–|to)\s*(\d+)\b",
+    re.IGNORECASE,
+)
+INLINE_REQUIRES_VISUAL_RE = re.compile(
+    r"\brequires_visual_artifact\s*[:=]\s*(true|false)\b",
+    re.IGNORECASE,
+)
+INLINE_REQUIRES_CHECK_RE = re.compile(
+    r"\brequires_check_in_question\s*[:=]\s*(true|false)\b",
+    re.IGNORECASE,
+)
+ENDYMION_TURN_CONTEXT_RE = re.compile(
+    r"<endymion_turn_context>(.*?)</endymion_turn_context>",
+    re.DOTALL | re.IGNORECASE,
 )
 
 # Markers in fenced code info strings indicating intentionally buggy/non-runnable snippets
@@ -1366,8 +1490,8 @@ def _infer_turn_pedagogy(
     record: Dict[str, Any],
     messages: Sequence[Dict[str, Any]],
     turn_idx: int,
-) -> Tuple[Optional[str], Optional[int], Optional[int], bool]:
-    """Infer `(phase, hint_rung, per_turn_max_words, requires_visual_artifact)` for an assistant turn."""
+) -> Tuple[Optional[str], Optional[int], Optional[int], bool, Optional[bool], Optional[bool]]:
+    """Infer `(phase, hint_rung, per_turn_max_words, requires_visual_artifact, explicit_requires_visual, explicit_requires_check)`."""
     msg = messages[turn_idx]
     meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
 
@@ -1375,6 +1499,8 @@ def _infer_turn_pedagogy(
     hint_rung: Optional[int] = None
     turn_max_words: Optional[int] = None
     requires_visual = False
+    explicit_requires_visual: Optional[bool] = None
+    explicit_requires_check: Optional[bool] = None
 
     if isinstance(msg.get("phase"), str):
         phase = msg["phase"].strip().lower()
@@ -1382,8 +1508,11 @@ def _infer_turn_pedagogy(
         hint_rung = msg["hint_rung"]
     if isinstance(msg.get("max_words"), int) and not isinstance(msg.get("max_words"), bool):
         turn_max_words = msg["max_words"]
-    if msg.get("requires_visual_artifact") is True:
-        requires_visual = True
+    if isinstance(msg.get("requires_visual_artifact"), bool):
+        explicit_requires_visual = msg["requires_visual_artifact"]
+        requires_visual = explicit_requires_visual
+    if isinstance(msg.get("requires_check_in_question"), bool):
+        explicit_requires_check = msg["requires_check_in_question"]
 
     turn_phases = meta.get("turn_phases")
     if isinstance(turn_phases, dict) and str(turn_idx) in turn_phases:
@@ -1395,8 +1524,11 @@ def _infer_turn_pedagogy(
                 phase = entry["phase"].strip().lower()
             if hint_rung is None and isinstance(entry.get("hint_rung"), int) and not isinstance(entry.get("hint_rung"), bool):
                 hint_rung = entry["hint_rung"]
-            if entry.get("requires_visual_artifact") is True:
-                requires_visual = True
+            if explicit_requires_visual is None and isinstance(entry.get("requires_visual_artifact"), bool):
+                explicit_requires_visual = entry["requires_visual_artifact"]
+                requires_visual = explicit_requires_visual
+            if explicit_requires_check is None and isinstance(entry.get("requires_check_in_question"), bool):
+                explicit_requires_check = entry["requires_check_in_question"]
 
     if phase is None and isinstance(meta.get("phase"), str):
         phase = meta["phase"].strip().lower()
@@ -1408,22 +1540,47 @@ def _infer_turn_pedagogy(
         if prev_role == "user":
             prev_text = messages[back].get("content", "")
             if isinstance(prev_text, str):
+                # When Swift PromptCompiler's `<endymion_turn_context>` block is present,
+                # restrict metadata regexes strictly to that block so learner prose like
+                # "phase: prepare" or "rung 2" never corrupts turn pedagogy detection.
+                ctx_match = ENDYMION_TURN_CONTEXT_RE.search(prev_text)
+                metadata_text = ctx_match.group(1) if ctx_match is not None else prev_text
                 if phase is None:
-                    m_phase = INLINE_PHASE_RE.search(prev_text)
+                    m_phase = INLINE_PHASE_RE.search(metadata_text)
                     if m_phase:
                         phase = m_phase.group(1).strip().lower()
                 if hint_rung is None:
-                    m_rung = INLINE_HINT_RUNG_RE.search(prev_text)
+                    m_rung = INLINE_HINT_RUNG_RE.search(metadata_text)
                     if m_rung:
                         hint_rung = int(m_rung.group(1))
+                if (
+                    "### Turn Budget" in metadata_text
+                    or "target_words:" in metadata_text
+                    or "requires_visual_artifact:" in metadata_text
+                ):
+                    if turn_max_words is None:
+                        m_words = INLINE_TARGET_WORDS_RE.search(metadata_text)
+                        if m_words:
+                            parsed_hi = int(m_words.group(2))
+                            if parsed_hi > 0:
+                                turn_max_words = parsed_hi
+                    if explicit_requires_visual is None:
+                        m_vis = INLINE_REQUIRES_VISUAL_RE.search(metadata_text)
+                        if m_vis:
+                            explicit_requires_visual = m_vis.group(1).lower() == "true"
+                            requires_visual = explicit_requires_visual
+                    if explicit_requires_check is None:
+                        m_chk = INLINE_REQUIRES_CHECK_RE.search(metadata_text)
+                        if m_chk:
+                            explicit_requires_check = m_chk.group(1).lower() == "true"
             break
         if prev_role == "system":
             break
 
-    if phase in CORE_EXPLANATION_PHASES:
+    if explicit_requires_visual is None and phase in CORE_EXPLANATION_PHASES:
         requires_visual = True
 
-    return phase, hint_rung, turn_max_words, requires_visual
+    return phase, hint_rung, turn_max_words, requires_visual, explicit_requires_visual, explicit_requires_check
 
 
 def validate_record(
@@ -1466,6 +1623,20 @@ def validate_record(
         add_issue("missing_messages", "Record must contain a non-empty 'messages' list.")
         return issues, 0, 0, 0, 0
 
+    declared_tool_names: Optional[Set[str]] = None
+    raw_tools = record.get("tools")
+    if isinstance(raw_tools, list) and raw_tools:
+        parsed_declared = {
+            t["function"]["name"].strip()
+            for t in raw_tools
+            if isinstance(t, dict)
+            and isinstance(t.get("function"), dict)
+            and isinstance(t["function"].get("name"), str)
+            and t["function"]["name"].strip()
+        }
+        if parsed_declared:
+            declared_tool_names = parsed_declared
+
     has_user = False
     has_assistant = False
     awaiting_tool_response = False
@@ -1497,16 +1668,41 @@ def validate_record(
             if not isinstance(tool_calls, list) or not tool_calls:
                 add_issue("invalid_tool_calls", "'tool_calls' must be a non-empty array of tool call objects.", idx)
             else:
+                turn_explicit_requires_visual: Optional[bool] = None
+                if role == "assistant":
+                    _, _, _, _, turn_explicit_requires_visual, _ = _infer_turn_pedagogy(record, messages, idx)
                 for call in tool_calls:
-                    t_name, _, t_err = _extract_tool_call_info(call)
+                    t_name, t_args, t_err = _extract_tool_call_info(call)
                     if t_err is not None:
                         add_issue("invalid_tool_call_entry", t_err, idx)
-                    elif strict_tools and t_name not in CANONICAL_ENDYMION_TOOLS:
-                        add_issue(
-                            "unknown_tool_name",
-                            f"Tool '{t_name}' is not one of the 8 canonical Endymion tools.",
-                            idx,
-                        )
+                    else:
+                        if strict_tools:
+                            if t_name not in CANONICAL_ENDYMION_TOOLS:
+                                add_issue(
+                                    "unknown_tool_name",
+                                    f"Tool '{t_name}' is not one of the 8 canonical Endymion tools.",
+                                    idx,
+                                )
+                            else:
+                                if declared_tool_names is not None and t_name not in declared_tool_names:
+                                    add_issue(
+                                        "undeclared_tool_call",
+                                        f"Tool '{t_name}' is not declared in this record's `tools` list ({sorted(declared_tool_names)}).",
+                                        idx,
+                                    )
+                                if t_name is not None and isinstance(t_args, dict):
+                                    for arg_err in validate_tool_call_arguments(t_name, t_args):
+                                        add_issue("invalid_tool_arguments", arg_err, idx)
+                        if (
+                            role == "assistant"
+                            and t_name == "emit_visual_artifact"
+                            and turn_explicit_requires_visual is False
+                        ):
+                            add_issue(
+                                "spurious_visual_artifact",
+                                "Assistant called `emit_visual_artifact` on a turn with `requires_visual_artifact: false`.",
+                                idx,
+                            )
 
         has_valid_tool_calls = isinstance(tool_calls, list) and len(tool_calls) > 0
         if content is None and role == "assistant" and has_valid_tool_calls:
@@ -1559,19 +1755,33 @@ def validate_record(
 
             # Pedagogical checks apply to learner-facing assistant prose turns
             if content.strip():
-                assistant_turns_checked += 1
                 visible_after_think = strip_thinking_blocks(content)
+                next_is_tool = (
+                    idx + 1 < len(messages)
+                    and isinstance(messages[idx + 1], dict)
+                    and messages[idx + 1].get("role") == "tool"
+                )
+                is_tool_prefix_target = allow_prefix_tool_targets and has_valid_tool_calls and idx == len(messages) - 1
+                is_final_prose_turn = bool(visible_after_think) and not (
+                    has_valid_tool_calls and (next_is_tool or is_tool_prefix_target)
+                )
                 if not visible_after_think and not has_valid_tool_calls:
+                    assistant_turns_checked += 1
                     add_issue(
                         "empty_visible_prose",
                         "Assistant turn has 0 visible words after stripping `<think>` blocks.",
                         idx,
                     )
-                else:
-                    phase, hint_rung, turn_max_words, requires_visual = _infer_turn_pedagogy(
-                        record, messages, idx
-                    )
-                    effective_cap = min(max_words, turn_max_words) if turn_max_words else max_words
+                elif visible_after_think:
+                    (
+                        phase,
+                        hint_rung,
+                        turn_max_words,
+                        requires_visual,
+                        _,
+                        explicit_requires_check,
+                    ) = _infer_turn_pedagogy(record, messages, idx)
+                    effective_cap = turn_max_words if turn_max_words is not None else max_words
                     prose_words = count_prose_words(content)
                     if prose_words > effective_cap:
                         add_issue(
@@ -1597,22 +1807,31 @@ def validate_record(
                                     f"Hint Ladder rung {clamped_rung} reveals answer (matched phrase '{matched}').",
                                     idx,
                                 )
-                        elif clamped_rung == 4 and not contains_check_in_question(content):
+                        elif is_final_prose_turn and clamped_rung == 4 and not contains_check_in_question(content):
                             add_issue(
                                 "rung4_missing_transfer_check",
                                 "Hint Ladder rung 4 worked solution must end with a follow-up transfer check question.",
                                 idx,
                             )
 
-                    turn_has_visual = has_dual_coding_artifact(msg, messages[:idx])
-                    if turn_has_visual:
-                        dual_coding_turns += 1
-                    elif requires_visual:
-                        add_issue(
-                            "missing_dual_coding_artifact",
-                            f"Core explanation phase '{phase}' requires `emit_visual_artifact` or a structured visual/trace block.",
-                            idx,
-                        )
+                    if is_final_prose_turn:
+                        assistant_turns_checked += 1
+                        if explicit_requires_check is True and not contains_check_in_question(content):
+                            add_issue(
+                                "missing_check_in_question",
+                                "Turn budget has `requires_check_in_question: true` but assistant prose lacks a learner-facing question.",
+                                idx,
+                            )
+
+                        turn_has_visual = has_dual_coding_artifact(msg, messages[:idx])
+                        if turn_has_visual:
+                            dual_coding_turns += 1
+                        elif requires_visual:
+                            add_issue(
+                                "missing_dual_coding_artifact",
+                                f"Core explanation phase '{phase}' requires `emit_visual_artifact` or a structured visual/trace block.",
+                                idx,
+                            )
 
             # Verify runnable fenced code blocks in prose
             if verify_code and content.strip():
@@ -1710,16 +1929,26 @@ def _normalize_for_fingerprint(text: str) -> str:
     return " ".join(alnum.split())
 
 
-def _conversation_text(record: Dict[str, Any], roles: Optional[Set[str]] = None) -> str:
+def _conversation_text(
+    record: Dict[str, Any],
+    roles: Optional[Set[str]] = None,
+    *,
+    strip_turn_context: bool = False,
+) -> str:
     parts: List[str] = []
     for msg in record.get("messages") or []:
         if not isinstance(msg, dict):
             continue
-        if roles is not None and msg.get("role") not in roles:
+        role = msg.get("role")
+        if roles is not None and role not in roles:
             continue
         content = msg.get("content")
         if isinstance(content, str) and content.strip():
-            parts.append(strip_thinking_blocks(content))
+            cleaned = strip_thinking_blocks(content)
+            if strip_turn_context and role == "user":
+                cleaned = ENDYMION_TURN_CONTEXT_RE.sub(" ", cleaned).strip()
+            if cleaned:
+                parts.append(cleaned)
     return _normalize_for_fingerprint(" ".join(parts))
 
 
@@ -1747,8 +1976,10 @@ def _jaccard(a: Set[str], b: Set[str]) -> float:
 
 
 def _record_leakage_features(rec: LoadedRecord) -> Tuple[str, Optional[str], Set[str], Set[str]]:
-    full_norm = _conversation_text(rec.raw)
-    user_norm = _conversation_text(rec.raw, roles={"user"})
+    # Exclude shared static `system` prompt and `<endymion_turn_context>` metadata blocks so distinct
+    # dialogues using Endymion's canonical PromptCompiler headers never collapse into one cluster.
+    full_norm = _conversation_text(rec.raw, roles={"user", "assistant"}, strip_turn_context=True)
+    user_norm = _conversation_text(rec.raw, roles={"user"}, strip_turn_context=True)
     full_fp = hashlib.sha256(full_norm.encode("utf-8")).hexdigest()
     user_fp = hashlib.sha256(user_norm.encode("utf-8")).hexdigest() if user_norm else None
     return full_fp, user_fp, _word_shingles(full_norm), _word_shingles(user_norm)
@@ -1881,6 +2112,88 @@ def estimate_token_length(record: Dict[str, Any]) -> int:
     return max(1, int(total_chars / 3.5))
 
 
+def estimate_token_length_conservative(record: Dict[str, Any], *, chars_per_token: float = 3.4) -> int:
+    """Calibrated char/3.4 estimator for max_seq_length filtering when no tokenizer is loaded."""
+    total_chars = 0
+    messages = record.get("messages") or []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content") or ""
+        total_chars += len(str(content)) + 24
+        if msg.get("tool_calls"):
+            total_chars += len(json.dumps(msg["tool_calls"], sort_keys=True)) + 32
+    if record.get("tools"):
+        total_chars += len(json.dumps(record["tools"], sort_keys=True)) + 64
+    return max(1, int(math.ceil(total_chars / chars_per_token)))
+
+
+def load_tokenizer_optional(tokenizer_path: Optional[Path]) -> Tuple[Any, str]:
+    """Load a local tokenizer via `mlx_lm` or `transformers` (offline only); otherwise fall back."""
+    if tokenizer_path is None:
+        return None, "conservative_char_3.4"
+
+    resolved_path = Path(tokenizer_path)
+    try:
+        from mlx_lm.tokenizer_utils import load as mlx_load_tokenizer  # type: ignore
+
+        try:
+            tok = mlx_load_tokenizer(resolved_path, tokenizer_config_extra={"local_files_only": True})
+        except TypeError:
+            tok = mlx_load_tokenizer(resolved_path)
+        return tok, f"mlx_lm:{resolved_path}"
+    except Exception:
+        pass
+
+    try:
+        from transformers import AutoTokenizer  # type: ignore
+
+        tok = AutoTokenizer.from_pretrained(str(resolved_path), local_files_only=True)
+        return tok, f"transformers:{resolved_path}"
+    except Exception as exc:
+        print(
+            f"Warning: could not load tokenizer from '{resolved_path}' ({exc}); "
+            "falling back to conservative char/3.4 token estimator.",
+            file=sys.stderr,
+        )
+        return None, "conservative_char_3.4"
+
+
+def measure_record_token_length(record: Dict[str, Any], tokenizer: Any = None) -> int:
+    """Measure exact chat-templated token count when `tokenizer` is provided, else conservative char/3.4."""
+    if tokenizer is None:
+        return estimate_token_length_conservative(record)
+
+    messages = record.get("messages") or []
+    tools = record.get("tools")
+    if hasattr(tokenizer, "apply_chat_template"):
+        kwargs: Dict[str, Any] = {"tokenize": True, "add_generation_prompt": False}
+        if isinstance(tools, list) and tools:
+            kwargs["tools"] = tools
+        try:
+            rendered = tokenizer.apply_chat_template(messages, **kwargs)
+            if isinstance(rendered, list):
+                return len(rendered)
+            if isinstance(rendered, dict) and isinstance(rendered.get("input_ids"), list):
+                return len(rendered["input_ids"])
+            if hasattr(rendered, "input_ids"):
+                return len(rendered.input_ids)
+        except Exception:
+            try:
+                kwargs["tokenize"] = False
+                text = tokenizer.apply_chat_template(messages, **kwargs)
+                if isinstance(text, str) and hasattr(tokenizer, "encode"):
+                    return len(tokenizer.encode(text))
+            except Exception:
+                pass
+    if hasattr(tokenizer, "encode"):
+        try:
+            return len(tokenizer.encode(json.dumps(record, ensure_ascii=False)))
+        except Exception:
+            pass
+    return estimate_token_length_conservative(record)
+
+
 def bucket_name_for_tokens(token_count: int) -> str:
     for name, low, high in LENGTH_BUCKETS:
         if low <= token_count < high:
@@ -1907,16 +2220,24 @@ def _normalize_tool_call_for_qwen35(raw_call: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def strip_for_mlx_lm(record: Dict[str, Any]) -> Dict[str, Any]:
+def strip_for_mlx_lm(
+    record: Dict[str, Any],
+    *,
+    always_attach_offline_tools: bool = False,
+) -> Dict[str, Any]:
     """Emit a pure OpenAI/Qwen 3.5 chat object ready for `mlx_lm.lora` (no metadata leakage).
 
     - Decodes `tool_calls[].function.arguments` JSON strings into `dict` objects
       (required by Qwen 3.5's `chat_template.jinja`, which iterates `tool_call.arguments|items`).
-    - Preserves `tools` or attaches canonical `ENDYMION_TOOL_SCHEMAS` whenever the record
-      contains `tool_calls` so training matches Swift inference's `# Tools` prompt header.
+    - Always preserves `record["tools"]` whenever present.
+    - When `always_attach_offline_tools=True`, attaches the 7 canonical offline tools
+      (`OFFLINE_ENDYMION_TOOL_SCHEMAS`, or all 8 if `fetch_latest_docs` was called)
+      across ALL records/prefixes — including turns with zero `tool_calls` — so training
+      matches runtime `# Tools` prompt headers 100%.
     """
     clean_messages: List[Dict[str, Any]] = []
     has_any_tool_calls = False
+    called_online_tool = False
     for msg in record.get("messages") or []:
         clean_msg: Dict[str, Any] = {
             "role": msg["role"],
@@ -1924,10 +2245,17 @@ def strip_for_mlx_lm(record: Dict[str, Any]) -> Dict[str, Any]:
         }
         if msg.get("tool_calls"):
             has_any_tool_calls = True
-            clean_msg["tool_calls"] = [
-                _normalize_tool_call_for_qwen35(call) if isinstance(call, dict) else call
-                for call in msg["tool_calls"]
-            ]
+            normalized_calls: List[Any] = []
+            for call in msg["tool_calls"]:
+                if isinstance(call, dict):
+                    norm = _normalize_tool_call_for_qwen35(call)
+                    fn = norm.get("function")
+                    if isinstance(fn, dict) and fn.get("name") == "fetch_latest_docs":
+                        called_online_tool = True
+                    normalized_calls.append(norm)
+                else:
+                    normalized_calls.append(call)
+            clean_msg["tool_calls"] = normalized_calls
         if msg.get("name") and msg["role"] == "tool":
             clean_msg["name"] = msg["name"]
         if msg.get("tool_call_id") and msg["role"] == "tool":
@@ -1937,6 +2265,10 @@ def strip_for_mlx_lm(record: Dict[str, Any]) -> Dict[str, Any]:
     out: Dict[str, Any] = {"messages": clean_messages}
     if isinstance(record.get("tools"), list) and record["tools"]:
         out["tools"] = copy.deepcopy(record["tools"])
+    elif always_attach_offline_tools:
+        out["tools"] = copy.deepcopy(
+            list(ENDYMION_TOOL_SCHEMAS if called_online_tool else OFFLINE_ENDYMION_TOOL_SCHEMAS)
+        )
     elif has_any_tool_calls:
         out["tools"] = copy.deepcopy(list(ENDYMION_TOOL_SCHEMAS))
     return out
@@ -1980,13 +2312,18 @@ def length_bucket_records(
     records: Sequence[LoadedRecord],
     *,
     seed: int = 42,
+    tokenizer: Any = None,
+    use_conservative_estimator: bool = False,
 ) -> Tuple[List[LoadedRecord], Dict[str, int]]:
-    """Group records by estimated token-length bucket with seeded intra-bucket shuffling."""
+    """Group records by token-length bucket with seeded intra-bucket shuffling."""
     rng = random.Random(seed)
     buckets: Dict[str, List[Tuple[int, LoadedRecord]]] = {name: [] for name, _, _ in LENGTH_BUCKETS}
 
     for rec in records:
-        est = estimate_token_length(rec.raw)
+        if tokenizer is not None or use_conservative_estimator:
+            est = measure_record_token_length(rec.raw, tokenizer)
+        else:
+            est = estimate_token_length(rec.raw)
         bname = bucket_name_for_tokens(est)
         buckets[bname].append((est, rec))
 
@@ -2014,12 +2351,31 @@ def prepare_splits(
     seed: int = 42,
     near_dup_threshold: float = 0.80,
     expand_prefixes: bool = True,
+    always_attach_offline_tools: bool = False,
+    max_seq_length: Optional[int] = None,
+    tokenizer_path: Optional[Path] = None,
+    tokenizer: Any = None,
 ) -> Dict[str, Any]:
-    """Deduplicate, cluster per-record near-duplicates, split, expand prefixes, upsample Gold in train, and bucket."""
+    """Deduplicate, cluster per-record near-duplicates, split, expand prefixes, filter max_seq_length, upsample Gold in train, and bucket."""
     if gold_weight < 1:
         raise ValueError("gold_weight must be >= 1")
     if valid_ratio < 0 or test_ratio < 0 or (valid_ratio + test_ratio) >= 0.9:
         raise ValueError("Invalid split ratios: valid_ratio + test_ratio must be in [0, 0.9).")
+    if max_seq_length is not None and max_seq_length <= 0:
+        raise ValueError("max_seq_length must be > 0 when specified.")
+
+    loaded_tokenizer = tokenizer
+    token_length_method = "custom_tokenizer" if tokenizer is not None else "conservative_char_3.4"
+    if loaded_tokenizer is None and max_seq_length is not None:
+        if tokenizer_path is None:
+            print(
+                f"Warning: --max-seq-length={max_seq_length} is using the conservative char/3.4 heuristic "
+                "without --tokenizer-path; pass --tokenizer-path <local-model-dir> for exact Qwen 3.5 token counts.",
+                file=sys.stderr,
+            )
+        loaded_tokenizer, token_length_method = load_tokenizer_optional(tokenizer_path)
+    elif loaded_tokenizer is None and tokenizer_path is not None:
+        loaded_tokenizer, token_length_method = load_tokenizer_optional(tokenizer_path)
 
     # 1. Deduplicate exact conversations (preferring trusted Gold record if an identical copy exists).
     dedup_by_fp: Dict[str, LoadedRecord] = {}
@@ -2124,11 +2480,59 @@ def prepare_splits(
             out.extend(expand_cumulative_assistant_prefixes(dlg))
         return out
 
-    train_expanded_base = expand_list(train_dialogues)
-    valid_expanded = expand_list(valid_dialogues)
-    test_expanded = expand_list(test_dialogues)
+    # Normalize records to their final Qwen 3.5 / mlx-lm payload (decoded tool dict args + tools header)
+    # BEFORE max_seq_length filtering and length-bucketing so measurements reflect exact written payloads.
+    def normalize_and_filter(records: Sequence[LoadedRecord]) -> Tuple[List[LoadedRecord], int]:
+        kept: List[LoadedRecord] = []
+        dropped = 0
+        for r in records:
+            normalized = LoadedRecord(
+                split=r.split,
+                source_file=r.source_file,
+                line_number=r.line_number,
+                raw=strip_for_mlx_lm(
+                    r.raw,
+                    always_attach_offline_tools=always_attach_offline_tools,
+                ),
+                is_gold=r.is_gold,
+            )
+            if max_seq_length is not None:
+                tok_len = measure_record_token_length(normalized.raw, loaded_tokenizer)
+                if tok_len > max_seq_length:
+                    dropped += 1
+                    continue
+            kept.append(normalized)
+        return kept, dropped
 
-    # Upsample `gold_weight`x ONLY in train AND ONLY for records where `rec.is_gold is True`!
+    train_expanded_base, train_dropped = normalize_and_filter(expand_list(train_dialogues))
+    valid_expanded, valid_dropped = normalize_and_filter(expand_list(valid_dialogues))
+    test_expanded, test_dropped = normalize_and_filter(expand_list(test_dialogues))
+    total_dropped_over_max_seq = train_dropped + valid_dropped + test_dropped
+
+    empty_splits: List[str] = []
+    if len(train_expanded_base) == 0:
+        empty_splits.append(
+            f"train (0 surviving records from {len(train_dialogues)} source dialogue(s), "
+            f"dropped {train_dropped} over max_seq_length={max_seq_length})"
+        )
+    if valid_dialogues and len(valid_expanded) == 0:
+        empty_splits.append(
+            f"valid (0 surviving records from {len(valid_dialogues)} source dialogue(s), "
+            f"dropped {valid_dropped} over max_seq_length={max_seq_length})"
+        )
+    if test_dialogues and len(test_expanded) == 0:
+        empty_splits.append(
+            f"test (0 surviving records from {len(test_dialogues)} source dialogue(s), "
+            f"dropped {test_dropped} over max_seq_length={max_seq_length})"
+        )
+    if empty_splits:
+        raise ValueError(
+            "Split preparation failed because filtering left empty split(s): "
+            + "; ".join(empty_splits)
+            + ". Increase --max-seq-length or pass --tokenizer-path for exact Qwen 3.5 token counts."
+        )
+
+    # Upsample `gold_weight`x ONLY in train AND ONLY for surviving records where `rec.is_gold is True`!
     train_final: List[LoadedRecord] = []
     train_unique_gold_records = 0
     train_upsampled_gold_records = 0
@@ -2141,23 +2545,25 @@ def prepare_splits(
         else:
             train_final.append(rec)
 
-    # Normalize records to their final Qwen 3.5 / mlx-lm payload (decoded tool dict args + tools header)
-    # BEFORE length-bucketing so bucket histograms and sequence ordering reflect exact written lengths.
-    def normalize_split(records: Sequence[LoadedRecord]) -> List[LoadedRecord]:
-        return [
-            LoadedRecord(
-                split=r.split,
-                source_file=r.source_file,
-                line_number=r.line_number,
-                raw=strip_for_mlx_lm(r.raw),
-                is_gold=r.is_gold,
-            )
-            for r in records
-        ]
-
-    train_bucketed, train_histogram = length_bucket_records(normalize_split(train_final), seed=seed)
-    valid_bucketed, valid_histogram = length_bucket_records(normalize_split(valid_expanded), seed=seed + 1)
-    test_bucketed, test_histogram = length_bucket_records(normalize_split(test_expanded), seed=seed + 2)
+    use_conservative_for_buckets = max_seq_length is not None and loaded_tokenizer is None
+    train_bucketed, train_histogram = length_bucket_records(
+        train_final,
+        seed=seed,
+        tokenizer=loaded_tokenizer,
+        use_conservative_estimator=use_conservative_for_buckets,
+    )
+    valid_bucketed, valid_histogram = length_bucket_records(
+        valid_expanded,
+        seed=seed + 1,
+        tokenizer=loaded_tokenizer,
+        use_conservative_estimator=use_conservative_for_buckets,
+    )
+    test_bucketed, test_histogram = length_bucket_records(
+        test_expanded,
+        seed=seed + 2,
+        tokenizer=loaded_tokenizer,
+        use_conservative_estimator=use_conservative_for_buckets,
+    )
 
     output_dir.mkdir(parents=True, exist_ok=True)
     split_files: Dict[str, List[LoadedRecord]] = {
@@ -2180,6 +2586,10 @@ def prepare_splits(
         "seed": seed,
         "gold_weight": gold_weight,
         "cumulative_prefix_expanded": bool(expand_prefixes),
+        "always_attach_offline_tools": bool(always_attach_offline_tools),
+        "max_seq_length": max_seq_length,
+        "token_length_method": token_length_method if max_seq_length is not None else None,
+        "dropped_over_max_seq_length": total_dropped_over_max_seq,
         "unique_input_records": len(unique_records),
         "splits": {
             "train": {
@@ -2188,6 +2598,7 @@ def prepare_splits(
                 "unique_gold_dialogues": sum(1 for r in train_dialogues if r.is_gold),
                 "unique_gold_count": train_unique_gold_records,
                 "upsampled_gold_count": train_upsampled_gold_records,
+                "dropped_over_max_seq_length": train_dropped,
                 "length_buckets": train_histogram,
                 "sha256": sha256_map["train.jsonl"],
             },
@@ -2196,6 +2607,7 @@ def prepare_splits(
                 "source_dialogue_count": len(valid_dialogues),
                 "gold_dialogues": sum(1 for r in valid_dialogues if r.is_gold),
                 "gold_count": sum(1 for r in valid_expanded if r.is_gold),
+                "dropped_over_max_seq_length": valid_dropped,
                 "length_buckets": valid_histogram,
                 "sha256": sha256_map["valid.jsonl"],
             },
@@ -2204,6 +2616,7 @@ def prepare_splits(
                 "source_dialogue_count": len(test_dialogues),
                 "gold_dialogues": sum(1 for r in test_dialogues if r.is_gold),
                 "gold_count": sum(1 for r in test_expanded if r.is_gold),
+                "dropped_over_max_seq_length": test_dropped,
                 "length_buckets": test_histogram,
                 "sha256": sha256_map["test.jsonl"],
             },
@@ -2432,6 +2845,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Disable cumulative per-assistant-turn prefix expansion during --prepare-splits.",
     )
     parser.add_argument(
+        "--always-attach-offline-tools",
+        action="store_true",
+        help="Attach all 7 canonical offline Endymion tool schemas to every prepared record/prefix (including no-tool turns).",
+    )
+    parser.add_argument(
+        "--max-seq-length",
+        type=int,
+        default=None,
+        help="Drop any prepared prefix whose token length exceeds this limit (guarantees zero silent truncation).",
+    )
+    parser.add_argument(
+        "--tokenizer-path",
+        type=Path,
+        default=None,
+        help="Optional local HuggingFace/MLX model directory for exact token counting with --max-seq-length.",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=None,
@@ -2524,16 +2954,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not valid_records:
             print("Error: zero valid records available to write splits.", file=sys.stderr)
             return 1
-        manifest = prepare_splits(
-            valid_records,
-            args.output_dir,
-            valid_ratio=args.valid_ratio,
-            test_ratio=args.test_ratio,
-            gold_weight=args.gold_weight,
-            seed=args.seed,
-            near_dup_threshold=args.near_dup_threshold,
-            expand_prefixes=not args.no_expand_prefixes,
-        )
+        try:
+            manifest = prepare_splits(
+                valid_records,
+                args.output_dir,
+                valid_ratio=args.valid_ratio,
+                test_ratio=args.test_ratio,
+                gold_weight=args.gold_weight,
+                seed=args.seed,
+                near_dup_threshold=args.near_dup_threshold,
+                expand_prefixes=not args.no_expand_prefixes,
+                always_attach_offline_tools=args.always_attach_offline_tools,
+                max_seq_length=args.max_seq_length,
+                tokenizer_path=args.tokenizer_path,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
 
     if args.json:
         payload: Dict[str, Any] = {"validation": summary.to_dict()}

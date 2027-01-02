@@ -35,9 +35,10 @@ grad_checkpoint: true
 # Train assistant turns and tool calls only; never memorize system prompts or RAG chunks.
 mask_prompt: true
 
-# Empirically tuned for M1 Max 64 GB (~48 GB Metal cap): mlx-lm's training path unrolls
-# Qwen 3.5's 24 Gated DeltaNet layers in FP32 (`+5 GB` per +512 tokens: 29.9 GB at 2048 vs OOM at 4096).
-max_seq_length: 2048
+# Empirically safe under M1 Max 64 GB (~48 GB Metal cap): mlx-lm's training path unrolls
+# Qwen 3.5's 24 Gated DeltaNet layers in FP32 (`+5 GB` per +512 tokens: ~30-35 GB peak at 2048-2304 vs OOM at 4096).
+# 2304 gives full PromptCompiler static prefix + 7 offline tools + turn suffix breathing room with zero truncation.
+max_seq_length: 2304
 clear_cache_threshold: 2000000000
 
 iters: 1000
@@ -46,12 +47,16 @@ steps_per_report: 10
 steps_per_eval: 100
 save_every: 100
 
-learning_rate: 5.0e-5
+# Calibrated for mlx-lm's LoRALinear (`y + scale * z`, NOT `alpha / rank`):
+# at scale=16.0, lr=1.0e-5 yields effective 1.6e-4 (5.0e-5 overshot val loss 0.918->0.992;
+# 1.0e-5 converged monotonically 0.918->0.775). NOTE: `mlx_lm.lora.train_model` gives
+# `lr_schedule` precedence over CLI `--learning-rate`, so always keep both in sync.
+learning_rate: 1.0e-5
 lr_schedule:
   name: "cosine_decay"
   warmup: 50                  # 5% of 1000 steps
   warmup_init: 1.0e-7
-  arguments: [5.0e-5, 950, 5.0e-6]
+  arguments: [1.0e-5, 950, 1.0e-6]
 
 adapter_path: "runs/qwen35-9b-8bit-lora"
 

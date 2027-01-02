@@ -25,8 +25,9 @@ batch_size: 1
 grad_accumulation_steps: 4
 grad_checkpoint: true
 mask_prompt: true
-# Empirically safe under M1 Max 64 GB (~29.9 GB peak with mlx-lm's FP32 Gated DeltaNet training graph).
-max_seq_length: 2048
+# Empirically safe under M1 Max 64 GB (~30-35 GB peak at 2048-2304 with mlx-lm's FP32 Gated DeltaNet graph;
+# fits full PromptCompiler static prefix + 7 offline tools + turn suffix with zero truncation).
+max_seq_length: 2304
 clear_cache_threshold: 2000000000
 
 iters: 200
@@ -35,12 +36,15 @@ steps_per_report: 10
 steps_per_eval: 50
 save_every: 100
 
-learning_rate: 5.0e-5
+# Calibrated for mlx-lm's LoRALinear (`y + scale * z`, NOT `alpha / rank`):
+# at scale=16.0, lr=1.0e-5 yields effective 1.6e-4 (5.0e-5 overshot val loss 0.918->0.992;
+# 1.0e-5 converged monotonically 0.918->0.775). NOTE: `lr_schedule` overrides CLI `--learning-rate`.
+learning_rate: 1.0e-5
 lr_schedule:
   name: "cosine_decay"
   warmup: 10                  # 5% of 200 bake-off steps
   warmup_init: 1.0e-7
-  arguments: [5.0e-5, 190, 5.0e-6]
+  arguments: [1.0e-5, 190, 1.0e-6]
 
 adapter_path: "runs/qwen35-9b-8bit-lora-bakeoff"
 
