@@ -7,6 +7,7 @@ with zero GPU, zero model weights, and zero external network calls.
 from __future__ import annotations
 
 import contextlib
+import copy
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
@@ -19,7 +20,9 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
+from unittest import mock
 import urllib.error
 from typing import Any, Dict, List
 
@@ -198,7 +201,7 @@ class TestTrainingConfigs(unittest.TestCase):
             self.assertTrue(cfg["mask_prompt"], f"{filename}: mask_prompt must be true")
             self.assertTrue(cfg["grad_checkpoint"], f"{filename}: grad_checkpoint must be true")
             self.assertEqual(cfg["num_layers"], -1, f"{filename}: must adapt all layers (-1)")
-            self.assertEqual(cfg["max_seq_length"], 2048, f"{filename}: expected M1 Max safe max_seq_length=2048")
+            self.assertEqual(cfg["max_seq_length"], 2304, f"{filename}: expected M1 Max safe max_seq_length=2304")
             self.assertEqual(cfg["save_every"], 100, f"{filename}: save_every must be 100")
 
             precision = fuse_quantize_verify.detect_base_model_precision(cfg["model"])
@@ -231,7 +234,9 @@ class TestTrainingConfigs(unittest.TestCase):
         self.assertEqual(cfg_9b["fine_tune_type"], "lora")
         self.assertEqual(cfg_9b["batch_size"], 1)
         self.assertEqual(cfg_9b["grad_accumulation_steps"], 4)
-        self.assertAlmostEqual(float(cfg_9b["learning_rate"]), 5.0e-5)
+        self.assertAlmostEqual(float(cfg_9b["learning_rate"]), 1.0e-5)
+        self.assertAlmostEqual(float(cfg_9b["lr_schedule"]["arguments"][0]), 1.0e-5)
+        self.assertAlmostEqual(float(cfg_9b["lr_schedule"]["arguments"][2]), 1.0e-6)
         self.assertEqual(cfg_9b["iters"], 1000)
 
         cfg_lora_bo = yaml.safe_load((CONFIGS_DIR / "qwen35_9b_m1max_lora_bakeoff.yaml").read_text(encoding="utf-8"))
@@ -240,16 +245,20 @@ class TestTrainingConfigs(unittest.TestCase):
         self.assertEqual(cfg_dora_bo["fine_tune_type"], "dora")
         for shared_key in ("model", "data", "seed", "num_layers", "batch_size", "grad_accumulation_steps", "iters", "steps_per_eval", "learning_rate", "lr_schedule", "lora_parameters"):
             self.assertEqual(cfg_lora_bo[shared_key], cfg_dora_bo[shared_key], f"Bake-off mismatch on {shared_key}")
+        self.assertAlmostEqual(float(cfg_dora_bo["learning_rate"]), 1.0e-5)
         self.assertEqual(cfg_dora_bo["iters"], 200)
         self.assertEqual(cfg_dora_bo["lr_schedule"]["warmup"], 10)
         self.assertEqual(cfg_dora_bo["lr_schedule"]["arguments"][1], 190)
+        self.assertAlmostEqual(float(cfg_dora_bo["lr_schedule"]["arguments"][2]), 1.0e-6)
 
         cfg_4b = yaml.safe_load((CONFIGS_DIR / "qwen35_4b_m1max_bf16.yaml").read_text(encoding="utf-8"))
         self.assertEqual(cfg_4b["model"], "Qwen/Qwen3.5-4B")
         self.assertEqual(cfg_4b["fine_tune_type"], "lora")
-        self.assertEqual(cfg_4b["batch_size"], 2)
+        self.assertEqual(cfg_4b["batch_size"], 1)
         self.assertEqual(cfg_4b["grad_accumulation_steps"], 2)
-        self.assertAlmostEqual(float(cfg_4b["learning_rate"]), 8.0e-5)
+        self.assertAlmostEqual(float(cfg_4b["learning_rate"]), 1.5e-5)
+        self.assertAlmostEqual(float(cfg_4b["lr_schedule"]["arguments"][0]), 1.5e-5)
+        self.assertAlmostEqual(float(cfg_4b["lr_schedule"]["arguments"][2]), 1.5e-6)
         self.assertEqual(cfg_4b["iters"], 1000)
 
 
@@ -1159,6 +1168,567 @@ class TestValidateDataset(unittest.TestCase):
             self.assertEqual(tr["upsampled_gold_count"], 2)
             self.assertEqual(tr["count"], 4)
 
+    def test_turn_budget_per_turn_word_ceiling_spurious_visual_and_check_in_question(self) -> None:
+        user_short_non_visual = (
+            "Quick warm-up review please.\n\n"
+            "<endymion_turn_context>\n"
+            "### Pedagogical State\n"
+            "phase: warmUpReview (Warm-Up Review)\n"
+            "concept_id: cs-warmup-1\n"
+            "hint_rung: 0\n"
+            "explanations_since_last_check: 0\n"
+            "consecutive_errors: 0\n\n"
+            "### Turn Budget\n"
+            "max_new_ideas: 1\n"
+            "target_words: 40...120\n"
+            "requires_visual_artifact: false\n"
+            "requires_check_in_question: true\n"
+            "tone_guidance: Micro-chunked.\n"
+            "</endymion_turn_context>"
+        )
+        user_consolidate = (
+            "Here is my recap.\n\n"
+            "<endymion_turn_context>\n"
+            "### Pedagogical State\n"
+            "phase: consolidate (Consolidate)\n"
+            "concept_id: cs-cons-1\n"
+            "hint_rung: 0\n"
+            "explanations_since_last_check: 0\n"
+            "consecutive_errors: 0\n\n"
+            "### Turn Budget\n"
+            "max_new_ideas: 2\n"
+            "target_words: 40...180\n"
+            "requires_visual_artifact: false\n"
+            "requires_check_in_question: false\n"
+            "tone_guidance: Crisp recap.\n"
+            "</endymion_turn_context>"
+        )
+        meta = {"license": "Apache-2.0", "source": "qwen35_selfplay"}
+
+        # 1. Exceeds per-turn 120-word cap even though global max_words=220
+        rec_over_budget = {
+            "messages": [
+                {"role": "user", "content": user_short_non_visual},
+                {"role": "assistant", "content": " ".join(["word"] * 135) + "?"},
+            ],
+            "metadata": meta,
+        }
+        issues_over, *_ = validate_dataset.validate_record(
+            validate_dataset.LoadedRecord("train", "mem", 1, rec_over_budget),
+            max_words=220,
+        )
+        self.assertIn("word_ceiling_exceeded", {i.code for i in issues_over})
+
+        # 2. Spurious emit_visual_artifact when requires_visual_artifact: false
+        rec_spurious_vis = {
+            "messages": [
+                {"role": "user", "content": user_short_non_visual},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_spur",
+                            "type": "function",
+                            "function": {
+                                "name": "emit_visual_artifact",
+                                "arguments": {"kind": "trace_table", "title": "Unrequested", "body": "| a | b |"},
+                            },
+                        }
+                    ],
+                },
+                {"role": "tool", "name": "emit_visual_artifact", "tool_call_id": "call_spur", "content": '{"rendered": true}'},
+                {"role": "assistant", "content": "Quick recall: what happens on a TLB miss?"},
+            ],
+            "metadata": meta,
+        }
+        issues_spur, *_ = validate_dataset.validate_record(
+            validate_dataset.LoadedRecord("train", "mem", 2, rec_spurious_vis),
+            max_words=220,
+            strict_tools=True,
+        )
+        self.assertIn("spurious_visual_artifact", {i.code for i in issues_spur})
+
+        # 3. Missing check-in question when requires_check_in_question: true
+        rec_no_q = {
+            "messages": [
+                {"role": "user", "content": user_short_non_visual},
+                {"role": "assistant", "content": "A TLB caches recent virtual-to-physical page translations."},
+            ],
+            "metadata": meta,
+        }
+        issues_noq, *_ = validate_dataset.validate_record(
+            validate_dataset.LoadedRecord("train", "mem", 3, rec_no_q),
+            max_words=220,
+        )
+        self.assertIn("missing_check_in_question", {i.code for i in issues_noq})
+
+        # 4. Clean short non-visual turn passes with zero tools
+        rec_ok_short = {
+            "messages": [
+                {"role": "user", "content": user_short_non_visual},
+                {"role": "assistant", "content": "Quick warm-up: when a virtual page misses in the TLB, what structure does the CPU consult next?"},
+            ],
+            "metadata": meta,
+        }
+        issues_ok, *_ = validate_dataset.validate_record(
+            validate_dataset.LoadedRecord("train", "mem", 4, rec_ok_short),
+            max_words=220,
+        )
+        self.assertEqual(issues_ok, [])
+
+        # 5. Consolidate turn (requires_check_in_question: false) passes declaratively with no '?'
+        rec_ok_cons = {
+            "messages": [
+                {"role": "user", "content": user_consolidate},
+                {"role": "assistant", "content": "Great summary: you captured how TLB hits bypass RAM walks. Next review is scheduled in 3 days."},
+            ],
+            "metadata": meta,
+        }
+        issues_cons, *_ = validate_dataset.validate_record(
+            validate_dataset.LoadedRecord("train", "mem", 5, rec_ok_cons),
+            max_words=220,
+        )
+        self.assertEqual(issues_cons, [])
+
+    def test_strict_tools_validates_argument_schemas_required_keys_additional_properties_and_enums(self) -> None:
+        def _make_tool_rec(tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+            return {
+                "messages": [
+                    {"role": "user", "content": "Check state."},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": tool_name, "arguments": args},
+                            }
+                        ],
+                    },
+                    {"role": "tool", "name": tool_name, "tool_call_id": "call_1", "content": '{"ok": true}'},
+                    {"role": "assistant", "content": "Checked and noted. Ready to continue?"},
+                ],
+                "metadata": {"license": "Apache-2.0", "source": "qwen35_selfplay"},
+            }
+
+        bad_cases = [
+            # camelCase phase instead of snake_case LearningEventPhase
+            ("record_learning_event", {"concept_id": "c1", "phase": "intuitionAndAnchor", "outcome": "correct"}),
+            # missing required key
+            ("record_learning_event", {"concept_id": "c1", "phase": "active_check"}),
+            # disallowed extra key (additionalProperties: false)
+            ("get_concept_state", {"concept_query": "wal", "extra_flag": True}),
+            # out-of-range integer & bool-as-int
+            ("record_learning_event", {"concept_id": "c1", "phase": "active_check", "outcome": "correct", "learner_confidence": 5}),
+            ("record_learning_event", {"concept_id": "c1", "phase": "active_check", "outcome": "correct", "learner_confidence": True}),
+            # invalid visual artifact enum
+            ("emit_visual_artifact", {"kind": "flowchart", "title": "Bad", "body": "A -> B"}),
+            # invalid language enum
+            ("verify_code_snippet", {"language": "rust", "code": "fn main() {}"}),
+            # invalid discrete preference value
+            ("update_learner_preference", {"field": "cognitive_budget", "value": "ultra", "reason": "test"}),
+        ]
+        for t_name, t_args in bad_cases:
+            rec = _make_tool_rec(t_name, t_args)
+            issues, *_ = validate_dataset.validate_record(
+                validate_dataset.LoadedRecord("train", "mem", 1, rec),
+                strict_tools=True,
+            )
+            self.assertIn(
+                "invalid_tool_arguments",
+                {i.code for i in issues},
+                f"Expected invalid_tool_arguments for {t_name}({t_args}), got {issues}",
+            )
+
+        good_cases = [
+            ("read_learner_profile", {}),
+            ("get_concept_state", {"concept_query": "raft_leader_election"}),
+            ("record_learning_event", {"concept_id": "c1", "phase": "active_check", "outcome": "correct", "learner_confidence": 2}),
+            ("emit_visual_artifact", {"kind": "comparison_table", "title": "Sync", "body": "| A | B |\n|---|---|\n| 1 | 2 |"}),
+            ("verify_code_snippet", {"language": "python", "code": "print(1)", "expected_output": ""}),
+            ("search_study_sources", {"query": "mixed_4_6", "top_k": 15}),
+            ("update_learner_preference", {"field": "cognitive_budget", "value": "short", "reason": "learner is tired"}),
+        ]
+        for t_name, t_args in good_cases:
+            rec = _make_tool_rec(t_name, t_args)
+            issues, *_ = validate_dataset.validate_record(
+                validate_dataset.LoadedRecord("train", "mem", 1, rec),
+                strict_tools=True,
+            )
+            self.assertEqual(issues, [], f"Expected valid {t_name}({t_args}), got {issues}")
+
+    def test_always_attach_offline_tools_and_max_seq_length_filtering_in_prepare_splits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = Path(tmp) / "no_tools_records.jsonl"
+            out_dir = Path(tmp) / "prepared"
+
+            records: List[Dict[str, Any]] = []
+            for i in range(6):
+                # Multi-turn records with ZERO tool_calls and NO top-level `tools` field.
+                # Turn 2 contains a large fenced code block on i==0 so prefix 2 exceeds max_seq_length!
+                long_code = "\n".join(f"x_{k} = {k} # padding token sequence line for topic {i}" for k in range(120)) if i == 0 else ""
+                turn2_reply = (
+                    f"Concrete trace for distinct concept {i}.\n```python\n{long_code}\n```\nWhat happens next?"
+                    if long_code
+                    else f"Nice work on distinct concept {i}. What edge case breaks this?"
+                )
+                records.append({
+                    "messages": [
+                        {"role": "system", "content": "You are Endymion."},
+                        {"role": "user", "content": f"Quick check on unique topic alpha-{i}."},
+                        {"role": "assistant", "content": f"Let's test unique topic alpha-{i}: what changes first?"},
+                        {"role": "user", "content": f"My guess for alpha-{i} is the index shifts."},
+                        {"role": "assistant", "content": turn2_reply},
+                    ],
+                    "metadata": {"license": "Apache-2.0", "source": "qwen35_selfplay"},
+                })
+            raw.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = validate_dataset.main([
+                    "--input",
+                    str(raw),
+                    "--strict-provenance",
+                    "--prepare-splits",
+                    "--always-attach-offline-tools",
+                    "--max-seq-length",
+                    "1200",
+                    "--valid-ratio",
+                    "0.20",
+                    "--test-ratio",
+                    "0.15",
+                    "--output-dir",
+                    str(out_dir),
+                    "--seed",
+                    "42",
+                    "--json",
+                ])
+            self.assertEqual(rc, 0)
+            manifest = json.loads((out_dir / "dataset_manifest.json").read_text(encoding="utf-8"))
+            self.assertTrue(manifest["always_attach_offline_tools"])
+            self.assertEqual(manifest["max_seq_length"], 1200)
+            self.assertGreaterEqual(manifest["dropped_over_max_seq_length"], 1)
+
+            total_written = 0
+            for split_name in ("train", "valid", "test"):
+                for line in (out_dir / f"{split_name}.jsonl").read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    total_written += 1
+                    obj = json.loads(line)
+                    self.assertIn("tools", obj, f"{split_name} record missing offline tools on no-tool turn")
+                    self.assertEqual(len(obj["tools"]), 7)
+                    tool_names = {t["function"]["name"] for t in obj["tools"]}
+                    self.assertNotIn("fetch_latest_docs", tool_names)
+                    self.assertLessEqual(validate_dataset.measure_record_token_length(obj), 1200)
+            self.assertGreater(total_written, 0)
+
+            # Verify custom tokenizer hook in measure_record_token_length
+            class FakeTokenizer:
+                def apply_chat_template(self, messages: Any, **kwargs: Any) -> List[int]:
+                    tool_bonus = 500 if kwargs.get("tools") else 0
+                    return [0] * (len(messages) * 40 + tool_bonus)
+
+            sample_with_tools = validate_dataset.strip_for_mlx_lm(
+                records[1],
+                always_attach_offline_tools=True,
+            )
+            self.assertEqual(
+                validate_dataset.measure_record_token_length(sample_with_tools, FakeTokenizer()),
+                5 * 40 + 500,
+            )
+
+    def test_max_seq_length_2304_preserves_aligned_prompt_fails_on_empty_split_and_buckets_with_tokenizer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = Path(tmp) / "aligned.jsonl"
+            out_ok = Path(tmp) / "prepared_ok"
+            out_empty = Path(tmp) / "prepared_empty"
+            out_tok = Path(tmp) / "prepared_tok"
+
+            distinct_pairs = [
+                ("Explain TLB translation misses during page walks.", "When a virtual address misses the TLB, what memory table does the MMU consult first?"),
+                ("Walk me through Raft leader election split votes.", "If two candidates request votes simultaneously in term 4, how do randomized timeouts break the tie?"),
+                ("Quiz me on write-ahead logging crash recovery.", "Before modifying a dirty heap page on disk, which append-only record must reach fsync first?"),
+                ("Check my intuition on TCP fast recovery windows.", "After three duplicate ACKs arrive, how does cwnd adjust compared to a full retransmission timeout?"),
+                ("Review Bayes theorem with rare medical prevalence.", "Why can a 99% accurate screening test still produce mostly false positives at 0.1% prevalence?"),
+                ("Test my grasp of competitive enzyme inhibition.", "When substrate concentration climbs far above Km, what happens to Vmax under reversible competition?"),
+                ("Review ARC strong reference cycles in Swift closures.", "Why does capturing self strongly inside an owned closure keep its retain count above zero?"),
+                ("Check my recall of entropy and microstate counts.", "Why does thermal energy flow from hot pans into cool countertops without violating energy conservation?"),
+            ]
+            records: List[Dict[str, Any]] = []
+            for i, (u_text, a_text) in enumerate(distinct_pairs):
+                profile = copy.deepcopy(generate_synthetic.LEARNER_PROFILES[i % len(generate_synthetic.LEARNER_PROFILES)])
+                profile["anchor_domains"] = ["Cooking", "Music/Audio"]
+                sys_prompt = generate_synthetic.compile_static_prefix(profile)
+                budget = generate_synthetic.compute_turn_budget("warmUpReview", profile)
+                thinking = generate_synthetic.compute_thinking_directive("warmUpReview", ceiling="workstation64GB")
+                user_msg = generate_synthetic.compile_turn_suffix(
+                    u_text,
+                    phase="warmUpReview",
+                    concept_id=f"cs-align-{i}",
+                    budget=budget,
+                    thinking=thinking,
+                    due_reviews=[{"concept_id": f"due-{i}", "title": f"Aligned concept #{i}", "overdue_days": 2.0}],
+                )
+                records.append({
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": user_msg},
+                        {"role": "assistant", "content": a_text},
+                    ],
+                    "tools": list(validate_dataset.OFFLINE_ENDYMION_TOOL_SCHEMAS),
+                    "metadata": {"license": "Apache-2.0", "source": "qwen35_selfplay"},
+                })
+            raw.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+            # 1. Real aligned PromptCompiler + 7 offline tools records survive under max_seq_length=2304
+            #    and emit a stderr warning when --tokenizer-path is omitted.
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc_ok = validate_dataset.main([
+                    "--input",
+                    str(raw),
+                    "--strict-provenance",
+                    "--strict-tools",
+                    "--prepare-splits",
+                    "--always-attach-offline-tools",
+                    "--max-seq-length",
+                    "2304",
+                    "--valid-ratio",
+                    "0.20",
+                    "--test-ratio",
+                    "0.15",
+                    "--output-dir",
+                    str(out_ok),
+                    "--seed",
+                    "42",
+                    "--json",
+                ])
+            self.assertEqual(rc_ok, 0, f"stderr: {err_buf.getvalue()}")
+            self.assertIn("--tokenizer-path", err_buf.getvalue())
+            manifest_ok = json.loads((out_ok / "dataset_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest_ok["dropped_over_max_seq_length"], 0)
+            self.assertGreater(manifest_ok["splits"]["train"]["count"], 0)
+            self.assertGreater(manifest_ok["splits"]["valid"]["count"], 0)
+            self.assertGreater(manifest_ok["splits"]["test"]["count"], 0)
+            recheck_aligned, _ = validate_dataset.validate_dataset(
+                [
+                    (out_ok / "train.jsonl", "train", False),
+                    (out_ok / "valid.jsonl", "valid", False),
+                    (out_ok / "test.jsonl", "test", False),
+                ],
+                strict_tools=True,
+            )
+            self.assertTrue(recheck_aligned.passed, f"Aligned split re-validation failed: {recheck_aligned.issues}")
+            self.assertEqual(recheck_aligned.near_dup_leakage_pairs, 0)
+
+            # 2. Fails non-zero when --max-seq-length drops all records to 0!
+            out_empty_buf = io.StringIO()
+            err_empty_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_empty_buf), contextlib.redirect_stderr(err_empty_buf):
+                rc_empty = validate_dataset.main([
+                    "--input",
+                    str(raw),
+                    "--strict-provenance",
+                    "--prepare-splits",
+                    "--max-seq-length",
+                    "200",
+                    "--output-dir",
+                    str(out_empty),
+                ])
+            self.assertEqual(rc_empty, 1)
+            self.assertIn("empty split", err_empty_buf.getvalue().lower())
+
+            # 3. Verify loaded_tokenizer drives BOTH filtering AND length_bucket_records histograms!
+            class FixedBucketTokenizer:
+                def apply_chat_template(self, messages: Any, **kwargs: Any) -> List[int]:
+                    # Return 700 tokens -> must land in "512-1024" bucket (not heuristic 1024-2048!)
+                    return [0] * 700
+
+            _, loaded_valid = validate_dataset.validate_dataset([(raw, "train", False)])
+            manifest_tok = validate_dataset.prepare_splits(
+                loaded_valid,
+                out_tok,
+                valid_ratio=0.0,
+                test_ratio=0.0,
+                max_seq_length=2304,
+                tokenizer=FixedBucketTokenizer(),
+            )
+            self.assertEqual(manifest_tok["splits"]["train"]["length_buckets"]["512-1024"], len(loaded_valid))
+            self.assertEqual(manifest_tok["splits"]["train"]["length_buckets"]["1024-2048"], 0)
+
+    def test_revalidation_of_cumulative_tool_prefix_with_short_preamble_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = Path(tmp) / "tool_preamble.jsonl"
+            out_dir = Path(tmp) / "prepared"
+            profile = dict(generate_synthetic.LEARNER_PROFILES[1], anchor_domains=["Cooking", "Music/Audio"])
+            budget = generate_synthetic.compute_turn_budget("intuitionAndAnchor", profile)
+            thinking = generate_synthetic.compute_thinking_directive("intuitionAndAnchor", ceiling="workstation64GB")
+            user_msg = generate_synthetic.compile_turn_suffix(
+                "Explain cache lines using cooking.",
+                phase="intuitionAndAnchor",
+                concept_id="cs-preamble-1",
+                budget=budget,
+                thinking=thinking,
+            )
+            rec = {
+                "messages": [
+                    {"role": "system", "content": generate_synthetic.compile_static_prefix(profile)},
+                    {"role": "user", "content": user_msg},
+                    {
+                        "role": "assistant",
+                        "content": "Let me inspect your concept state first.",
+                        "tool_calls": [
+                            {
+                                "id": "call_state",
+                                "type": "function",
+                                "function": {"name": "get_concept_state", "arguments": {"concept_query": "cache lines"}},
+                            }
+                        ],
+                    },
+                    {"role": "tool", "name": "get_concept_state", "tool_call_id": "call_state", "content": '{"ok": true}'},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_vis",
+                                "type": "function",
+                                "function": {
+                                    "name": "emit_visual_artifact",
+                                    "arguments": {"kind": "memory_layout", "title": "64B Line", "body": "| a (0..7) | b (8..15) |"},
+                                },
+                            }
+                        ],
+                    },
+                    {"role": "tool", "name": "emit_visual_artifact", "tool_call_id": "call_vis", "content": '{"rendered": true}'},
+                    {
+                        "role": "assistant",
+                        "content": "Think of a 64-byte cache line like one shared cutting board (unlike real wood, MESI keeps edits valid while slowing cores down). What happens if two counters sit side by side?",
+                    },
+                ],
+                "tools": list(validate_dataset.OFFLINE_ENDYMION_TOOL_SCHEMAS),
+                "metadata": {"license": "Apache-2.0", "source": "qwen35_selfplay"},
+            }
+            raw.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+
+            s_raw, valid_recs = validate_dataset.validate_dataset([(raw, "train", False)], strict_tools=True)
+            self.assertTrue(s_raw.passed, f"Raw preamble record should pass: {s_raw.issues}")
+
+            validate_dataset.prepare_splits(
+                valid_recs,
+                out_dir,
+                valid_ratio=0.0,
+                test_ratio=0.0,
+                expand_prefixes=True,
+                always_attach_offline_tools=True,
+            )
+            recheck, _ = validate_dataset.validate_dataset(
+                [(out_dir / "train.jsonl", "train", False)],
+                strict_tools=True,
+            )
+            self.assertTrue(recheck.passed, f"Re-validating prepared tool prefix with preamble failed: {recheck.issues}")
+
+    def test_infer_turn_pedagogy_ignores_learner_prose_outside_endymion_turn_context_and_honors_high_mastery_cap(self) -> None:
+        # Learner prose contains "phase: prepare" and "rung 2" BEFORE `<endymion_turn_context>`
+        # while the real Turn Context is `formalizeAndName`, `hint_rung: 0`, and high-mastery `170...260`!
+        user_msg = (
+            "In phase: prepare on rung 2 of the protocol, I think I get alignment.\n\n"
+            "<endymion_turn_context>\n"
+            "### Pedagogical State\n"
+            "phase: formalizeAndName (Formalize & Name)\n"
+            "concept_id: cs-align-high\n"
+            "hint_rung: 0\n"
+            "explanations_since_last_check: 0\n"
+            "consecutive_errors: 0\n\n"
+            "### Turn Budget\n"
+            "max_new_ideas: 3\n"
+            "target_words: 170...260\n"
+            "requires_visual_artifact: true\n"
+            "requires_check_in_question: true\n"
+            "tone_guidance: Crisp peer-level density.\n"
+            "</endymion_turn_context>"
+        )
+        # 245 words + "the solution is" (would trigger BOTH word_ceiling_exceeded at 220 AND
+        # hint_ladder_spoiler if learner prose "rung 2" leaked out of `<endymion_turn_context>`!)
+        prose_245 = "Formally, the solution is to align each struct field to its natural boundary. " + " ".join(["invariant"] * 230) + " Ready?"
+        rec_ok = {
+            "messages": [
+                {"role": "user", "content": user_msg},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "v1",
+                        "type": "function",
+                        "function": {"name": "emit_visual_artifact", "arguments": {"kind": "memory_layout", "title": "Align", "body": "| 0..7 |"}},
+                    }],
+                },
+                {"role": "tool", "name": "emit_visual_artifact", "tool_call_id": "v1", "content": '{"rendered": true}'},
+                {"role": "assistant", "content": prose_245},
+            ],
+            "tools": list(validate_dataset.OFFLINE_ENDYMION_TOOL_SCHEMAS),
+            "metadata": {"license": "Apache-2.0", "source": "qwen35_selfplay"},
+        }
+        issues_ok, *_ = validate_dataset.validate_record(
+            validate_dataset.LoadedRecord("train", "mem", 1, rec_ok),
+            max_words=220,
+            strict_tools=True,
+        )
+        self.assertEqual(issues_ok, [], f"Expected high-mastery 245-word formalizeAndName to pass: {issues_ok}")
+
+        # Exceeding the explicit 260 ceiling still fails!
+        rec_over = copy.deepcopy(rec_ok)
+        rec_over["messages"][-1]["content"] = " ".join(["invariant"] * 265) + "?"
+        issues_over, *_ = validate_dataset.validate_record(
+            validate_dataset.LoadedRecord("train", "mem", 2, rec_over),
+            max_words=220,
+            strict_tools=True,
+        )
+        self.assertIn("word_ceiling_exceeded", {i.code for i in issues_over})
+
+    def test_offline_undeclared_tool_rejected_and_schema_defaults_present(self) -> None:
+        # 1. Schema metadata checks (Minor #7)
+        by_name = validate_dataset.ENDYMION_TOOL_SCHEMA_BY_NAME
+        self.assertEqual(by_name["read_learner_profile"]["function"]["parameters"]["required"], [])
+        self.assertEqual(by_name["search_study_sources"]["function"]["parameters"]["properties"]["top_k"]["default"], 5)
+        self.assertIn(
+            "snake_case",
+            by_name["update_learner_preference"]["function"]["parameters"]["properties"]["value"]["description"],
+        )
+
+        # 2. Record declaring only the 7 offline tools calling `fetch_latest_docs` MUST fail `undeclared_tool_call`
+        rec_online_leak = {
+            "messages": [
+                {"role": "user", "content": "Check latest Swift docs."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_web",
+                        "type": "function",
+                        "function": {
+                            "name": "fetch_latest_docs",
+                            "arguments": {"url_or_query": "https://swift.org", "tool_name": "swift", "tool_version": "6.5"},
+                        },
+                    }],
+                },
+                {"role": "tool", "name": "fetch_latest_docs", "tool_call_id": "call_web", "content": '{"ok": false}'},
+                {"role": "assistant", "content": "Offline mode blocks online fetches. Want to check local notes?"},
+            ],
+            "tools": list(validate_dataset.OFFLINE_ENDYMION_TOOL_SCHEMAS),
+            "metadata": {"license": "Apache-2.0", "source": "qwen35_selfplay"},
+        }
+        issues, *_ = validate_dataset.validate_record(
+            validate_dataset.LoadedRecord("train", "mem", 1, rec_online_leak),
+            strict_tools=True,
+        )
+        self.assertIn("undeclared_tool_call", {i.code for i in issues})
+
 
 class TestGenerateSynthetic(unittest.TestCase):
     """Test Apache 2.0 synthetic generator --dry-run, SSRF/provenance guards, XML tool parsing & multi-round recovery."""
@@ -1423,7 +1993,14 @@ class TestGenerateSynthetic(unittest.TestCase):
         assert record is not None
         self.assertEqual(record["metadata"]["license"], "Apache-2.0")
         self.assertIn("tools", record)
-        self.assertEqual(len(record["tools"]), 8)
+        self.assertEqual(len(record["tools"]), 7)
+        self.assertNotIn("fetch_latest_docs", {t["function"]["name"] for t in record["tools"]})
+        self.assertIn("## Core Tutoring Contract", record["messages"][0]["content"])
+        self.assertIn("## Stable Learner Profile", record["messages"][0]["content"])
+        self.assertIn("Effective Past Analogies:", record["messages"][0]["content"])
+        self.assertNotIn("[Drafting Discipline", record["messages"][0]["content"])
+        self.assertIn("<endymion_turn_context>", record["messages"][1]["content"])
+        self.assertIn("### Thinking Budget", record["messages"][1]["content"])
 
         tool_msgs = [m for m in record["messages"] if m.get("role") == "tool" and m.get("name") == "verify_code_snippet"]
         self.assertEqual(len(tool_msgs), 2)
@@ -1432,6 +2009,362 @@ class TestGenerateSynthetic(unittest.TestCase):
         self.assertEqual(tool_msgs[1]["tool_call_id"], "call_try2")
         self.assertTrue(json.loads(tool_msgs[1]["content"])["succeeded"])
         self.assertEqual(json.loads(tool_msgs[1]["content"])["stdout"].strip(), "7")
+
+    def test_prompt_compiler_and_cognitive_load_budgeter_parity_across_all_10_phases(self) -> None:
+        profile = {
+            "anchor_domains": ["Cooking", "Music/Audio"],
+            "abstraction_direction": "bottomUp",
+            "pacing_mode": "socratic",
+            "depth_target": "engineeringImplementation",
+            "cognitive_budget": "shortTired",
+            "effective_analogies": ["Cache lines: shared cutting board"],
+        }
+        prefix = generate_synthetic.compile_static_prefix(profile)
+        self.assertIn("## Core Tutoring Contract", prefix)
+        self.assertIn("## Concrete-Representational-Abstract (CRA) Progression", prefix)
+        self.assertIn("## Tool Usage Rules", prefix)
+        self.assertIn("## Stable Learner Profile", prefix)
+        self.assertIn("- Anchor Domains: Cooking, Music/Audio", prefix)
+        self.assertIn("- Cognitive Budget: shortTired", prefix)
+        self.assertIn("- Effective Past Analogies: Cache lines: shared cutting board", prefix)
+        self.assertNotIn("fetch_latest_docs", prefix)
+
+        # Tool list in compile_static_prefix must be sorted alphabetically (matching PromptCompiler.swift)
+        expected_sorted_tools = "\n".join(
+            f"- `{name}`"
+            for name in sorted(t["function"]["name"] for t in validate_dataset.OFFLINE_ENDYMION_TOOL_SCHEMAS)
+        )
+        self.assertIn(expected_sorted_tools, prefix)
+
+        expected_visual = {"intuitionAndAnchor", "concreteTrace", "repairMisconception", "formalizeAndName"}
+        self.assertEqual(len(generate_synthetic.PEDAGOGICAL_PHASES), 10)
+        for phase, meta in generate_synthetic.PEDAGOGICAL_PHASES.items():
+            self.assertEqual(meta["requires_visual_artifact"], phase in expected_visual, phase)
+            self.assertEqual(meta["requires_check_in_question"], phase != "consolidate", phase)
+
+            rung = 2 if phase == "hintLadder" else 0
+            budget = generate_synthetic.compute_turn_budget(phase, profile, hint_rung=rung)
+            thinking = generate_synthetic.compute_thinking_directive(phase, hint_rung=rung, ceiling="workstation64GB")
+            suffix = generate_synthetic.compile_turn_suffix(
+                "Learner turn text.",
+                phase=phase,
+                concept_id="concept-1",
+                budget=budget,
+                thinking=thinking,
+                hint_rung=rung,
+                explanations_since_last_check=2 if phase == "activeCheck" else 0,
+                consecutive_errors=1 if phase in ("hintLadder", "repairMisconception") else 0,
+                last_confidence=3 if phase == "repairMisconception" else None,
+                due_reviews=[{"concept_id": "due-1", "title": "TLB", "overdue_days": 2.0}] if phase == "warmUpReview" else None,
+                unresolved_misconceptions=[{
+                    "concept_id": "concept-1",
+                    "false_belief": "TLB miss hits disk",
+                    "corrective_contrast": "TLB miss walks page table in RAM",
+                    "confidence_at_error": 3,
+                }] if phase == "repairMisconception" else None,
+            )
+            self.assertIn("<endymion_turn_context>", suffix)
+            self.assertIn("</endymion_turn_context>", suffix)
+            self.assertIn(f"phase: {phase} ({meta['display_name']})", suffix)
+            self.assertIn("explanations_since_last_check:", suffix)
+            self.assertIn("consecutive_errors:", suffix)
+            self.assertIn("### Turn Budget", suffix)
+            self.assertIn("### Thinking Budget", suffix)
+            if phase == "warmUpReview":
+                self.assertIn("### Due FSRS Reviews", suffix)
+                self.assertIn("enabled: false", suffix)
+                self.assertIn("directive: /no_think", suffix)
+            if phase == "repairMisconception":
+                self.assertIn("### Unresolved Misconceptions", suffix)
+                self.assertIn("last_confidence: 3/3", suffix)
+                self.assertIn("enabled: true", suffix)
+            if phase == "consolidate":
+                self.assertIn("requires_check_in_question: false", suffix)
+                self.assertIn("directive: /no_think", suffix)
+
+        # Verify all 4 Hint Ladder rungs emit exact guidance + prohibitions
+        for rung in (1, 2, 3, 4):
+            budget = generate_synthetic.compute_turn_budget("hintLadder", profile, hint_rung=rung, consecutive_errors=1)
+            thinking = generate_synthetic.compute_thinking_directive("hintLadder", hint_rung=rung, ceiling="workstation64GB")
+            suffix = generate_synthetic.compile_turn_suffix(
+                "Still stuck.",
+                phase="hintLadder",
+                concept_id="c-hint",
+                budget=budget,
+                thinking=thinking,
+                hint_rung=rung,
+                consecutive_errors=1,
+            )
+            self.assertIn("### Active Hint Ladder Constraints", suffix)
+            self.assertIn("prohibitions:", suffix)
+            expected_reveal = "true" if rung == 4 else "false"
+            self.assertIn(f"allows_final_solution_reveal: {expected_reveal}", suffix)
+            self.assertIn(f"requires_follow_up_transfer_check: {expected_reveal}", suffix)
+            if rung == 1:
+                self.assertIn("directive: /no_think", suffix)
+
+        # Verify CognitiveLoadBudgeter exact word ceilings
+        bal_profile = {**profile, "cognitive_budget": "balanced"}
+        deep_profile = {**profile, "cognitive_budget": "deepFocus"}
+        self.assertEqual(generate_synthetic.compute_turn_budget("intuitionAndAnchor", profile)["max_words"], 120)
+        self.assertEqual(generate_synthetic.compute_turn_budget("repairMisconception", deep_profile)["max_words"], 120)
+        self.assertEqual(generate_synthetic.compute_turn_budget("hintLadder", deep_profile, hint_rung=2)["max_words"], 120)
+        self.assertEqual(generate_synthetic.compute_turn_budget("intuitionAndAnchor", bal_profile)["max_words"], 180)
+        self.assertEqual(generate_synthetic.compute_turn_budget("intuitionAndAnchor", deep_profile)["max_words"], 220)
+        self.assertEqual(generate_synthetic.compute_turn_budget("transferChallenge", deep_profile, concept_mastery=0.9)["max_words"], 260)
+        self.assertLessEqual(generate_synthetic.compute_turn_budget("warmUpReview", deep_profile)["min_words"], 40)
+
+    def test_dry_run_140_diversifies_all_10_phases_budgets_and_non_cs_anchors(self) -> None:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(TRAINING_DIR / "generate_synthetic.py"),
+                "--dry-run",
+                "--count",
+                "140",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"stderr: {proc.stderr}")
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["offline_tool_schema_count"], 7)
+        self.assertNotIn("fetch_latest_docs", payload["offline_tool_names"])
+
+        plan = payload["plan"]
+        self.assertEqual(plan["total_scenarios"], 140)
+        self.assertEqual(set(plan["starting_phases"].keys()), set(generate_synthetic.PEDAGOGICAL_PHASES.keys()))
+        self.assertEqual(set(plan["hint_rungs"].keys()), {"1", "2", "3", "4"})
+        self.assertEqual(set(plan["cognitive_budgets"].keys()), {"shortTired", "balanced", "deepFocus"})
+        self.assertIn("Cooking", plan["anchor_domains"])
+        self.assertIn("Music/Audio", plan["anchor_domains"])
+        self.assertIn("Swift/iOS", plan["anchor_domains"])
+        self.assertGreaterEqual(plan["visual_vs_non_visual"]["non_visual"], 50)
+        self.assertGreaterEqual(plan["visual_vs_non_visual"]["visual"], 55)
+        self.assertTrue(all(int(t) <= 4 for t in plan["target_turns_distribution"].keys()))
+
+    def test_judge_prevalidation_rejects_excessive_tool_rounds_and_spurious_visuals(self) -> None:
+        scenario = generate_synthetic.ScenarioSpec(
+            scenario_id="test-nonvis-1",
+            slice_name="deep_cs",
+            pillar_or_domain="os_and_virtual_memory",
+            topic="TLB misses",
+            anchor_domains=["Cooking", "Music/Audio"],
+            learner_profile=dict(generate_synthetic.LEARNER_PROFILES[0], anchor_domains=["Cooking", "Music/Audio"]),
+            target_turns=2,
+            scenario_directive="Warm up without visual.",
+            starting_phase="warmUpReview",
+        )
+
+        class NeverCalledJudgeClient:
+            def chat(self, **kwargs: Any) -> Dict[str, Any]:
+                raise AssertionError("Judge should NOT be called when deterministic pre-validation fails")
+
+        sys_msg = {"role": "system", "content": generate_synthetic._build_tutor_system_prompt(scenario)}
+        user_msg = {
+            "role": "user",
+            "content": generate_synthetic._build_runtime_turn_state(scenario, 0, 1, user_message="Ready for warm-up.")[0],
+        }
+
+        # 1. >2 consecutive tool rounds without prose -> rejected as excessive_tool_rounds
+        spam_msgs: List[Dict[str, Any]] = [sys_msg, user_msg]
+        for k in range(3):
+            spam_msgs.append({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": f"c{k}", "type": "function", "function": {"name": "get_concept_state", "arguments": {"concept_query": "tlb"}}}],
+            })
+            spam_msgs.append({"role": "tool", "name": "get_concept_state", "tool_call_id": f"c{k}", "content": '{"ok": true}'})
+        spam_msgs.append({"role": "assistant", "content": "What happens when a TLB lookup misses?"})
+        stats1: Dict[str, int] = {}
+        res1 = generate_synthetic.judge_and_finalize_dialogue(
+            scenario,
+            spam_msgs,
+            NeverCalledJudgeClient(),
+            generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
+            judge_model=generate_synthetic.DEFAULT_JUDGE_MODEL,
+            rejection_stats=stats1,
+        )
+        self.assertIsNone(res1)
+        self.assertEqual(stats1.get("excessive_tool_rounds"), 1)
+
+        # 2. Spurious emit_visual_artifact on warmUpReview (requires_visual_artifact: false) -> rejected pre-judge
+        spurious_msgs = [
+            sys_msg,
+            user_msg,
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "cv1",
+                    "type": "function",
+                    "function": {"name": "emit_visual_artifact", "arguments": {"kind": "mermaid", "title": "T", "body": "A-->B"}},
+                }],
+            },
+            {"role": "tool", "name": "emit_visual_artifact", "tool_call_id": "cv1", "content": '{"rendered": true}'},
+            {"role": "assistant", "content": "Quick check: what does a TLB miss trigger next?"},
+        ]
+        stats2: Dict[str, int] = {}
+        res2 = generate_synthetic.judge_and_finalize_dialogue(
+            scenario,
+            spurious_msgs,
+            NeverCalledJudgeClient(),
+            generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
+            judge_model=generate_synthetic.DEFAULT_JUDGE_MODEL,
+            rejection_stats=stats2,
+        )
+        self.assertIsNone(res2)
+        self.assertEqual(stats2.get("validation:spurious_visual_artifact"), 1)
+
+        # 3. Code-verified scenario permits 3 consecutive tool rounds (fail -> fix -> visual -> prose),
+        #    while `run_roleplay_dialogue` threads `rejection_stats` on single-pass failures.
+        code_scenario = generate_synthetic.ScenarioSpec(
+            scenario_id="test-code-3rounds",
+            slice_name="deep_cs",
+            pillar_or_domain="concurrency_and_memory_models",
+            topic="C struct alignment",
+            anchor_domains=["Cooking", "Music/Audio"],
+            learner_profile=dict(generate_synthetic.LEARNER_PROFILES[1], anchor_domains=["Cooking", "Music/Audio"]),
+            target_turns=2,
+            scenario_directive="Trace and verify C struct.",
+            requires_code_verification=True,
+            starting_phase="concreteTrace",
+        )
+        self.assertEqual(generate_synthetic._max_tool_rounds_for_scenario(code_scenario), 3)
+        self.assertEqual(generate_synthetic._max_tool_rounds_for_scenario(scenario), 2)
+
+        class EmptyDraftClient:
+            def chat(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"role": "assistant", "content": ""}
+
+        single_pass_stats: Dict[str, int] = {}
+        empty_res = generate_synthetic.run_roleplay_dialogue(
+            scenario,
+            EmptyDraftClient(),
+            generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
+            judge_model=generate_synthetic.DEFAULT_JUDGE_MODEL,
+            rejection_stats=single_pass_stats,
+        )
+        self.assertIsNone(empty_res)
+        self.assertEqual(single_pass_stats.get("draft_empty"), 1)
+
+    def test_offline_tool_executor_blocks_fetch_latest_docs_and_tool_freshness_topics_and_prompts(self) -> None:
+        scenarios = generate_synthetic.build_scenario_plan(total_count=140, seed=42)
+        tool_scenarios = [s for s in scenarios if s.slice_name == "tool_and_freshness"]
+        self.assertGreaterEqual(len(tool_scenarios), 6)
+        for s in tool_scenarios:
+            # Concrete human study topics (never raw underscored archetype slugs)
+            self.assertNotIn("_", s.topic)
+            self.assertNotEqual(s.topic.lower(), s.pillar_or_domain.replace("_", " ").lower())
+            opening = generate_synthetic._learner_opening_prompt(s)
+            if s.pillar_or_domain == "hint_ladder_hypercorrection":
+                self.assertIn("3/3", opening)
+                self.assertNotIn("2/3", opening)
+                self.assertIn("mutex", opening.lower())
+            if s.pillar_or_domain == "post_cutoff_abstention_offline":
+                self.assertIn("offline", opening.lower())
+
+        # `_execute_local_tool_call` must reject `fetch_latest_docs` in Offline Mode
+        tool_resp = generate_synthetic._execute_local_tool_call(
+            {
+                "id": "call_online",
+                "type": "function",
+                "function": {
+                    "name": "fetch_latest_docs",
+                    "arguments": {"url_or_query": "https://swift.org", "tool_name": "swift", "tool_version": "6.5"},
+                },
+            },
+            call_id="call_online",
+            scenario=tool_scenarios[0],
+            verify_code=False,
+        )
+        payload = json.loads(tool_resp["content"])
+        self.assertFalse(payload["ok"])
+        self.assertTrue(payload["retryable"])
+        self.assertIn("disabled in Offline Mode", payload["error"])
+
+    def test_direct_mlx_client_restores_prefilled_think_tag_and_tightener_strips_think(self) -> None:
+        # 1. DirectMLXLMClient.chat restores prefilled `<think>\n` when template ends with `<think>`
+        fake_mlx_lm = types.ModuleType("mlx_lm")
+        fake_sample_utils = types.ModuleType("mlx_lm.sample_utils")
+        fake_sample_utils.make_sampler = lambda temp=0.7: f"sampler({temp})"  # type: ignore[attr-defined]
+        fake_mlx_lm.generate = lambda mdl, tok, prompt, max_tokens, sampler: "truncated private reasoning with no closing tag"  # type: ignore[attr-defined]
+
+        class FakePrefillTokenizer:
+            def apply_chat_template(self, messages: Any, **kwargs: Any) -> str:
+                return "<|im_start|>assistant\n<think>\n" if kwargs.get("enable_thinking") else "<|im_start|>assistant\n"
+
+        client = generate_synthetic.DirectMLXLMClient()
+        with mock.patch.dict(sys.modules, {"mlx_lm": fake_mlx_lm, "mlx_lm.sample_utils": fake_sample_utils}):
+            with mock.patch.object(client, "_get_model", return_value=(object(), FakePrefillTokenizer())):
+                msg = client.chat(
+                    model="mock-qwen35",
+                    messages=[{"role": "user", "content": "Hi"}],
+                    enable_thinking=True,
+                )
+        self.assertTrue(msg["content"].startswith("<think>\n"))
+        self.assertNotIn("</think>", msg["content"])
+
+        # 2. Truncated `<think>` triggers retry with `enable_thinking=False`, and tightener NEVER sees `<think>`!
+        scenario = generate_synthetic.ScenarioSpec(
+            scenario_id="test-think-retry",
+            slice_name="deep_cs",
+            pillar_or_domain="os_and_virtual_memory",
+            topic="Page table walk",
+            anchor_domains=["Cooking", "Music/Audio"],
+            learner_profile=dict(generate_synthetic.LEARNER_PROFILES[0], anchor_domains=["Cooking", "Music/Audio"]),
+            target_turns=2,
+            scenario_directive="Diagnose prior knowledge.",
+            starting_phase="diagnosePrior",
+        )
+
+        class ThinkRetryAndTightenClient:
+            supports_thinking_toggle = True
+
+            def __init__(self) -> None:
+                self.tutor_attempts = 0
+                self.retry_disable_thinking_seen = False
+                self.tightener_inputs: List[str] = []
+
+            def chat(
+                self,
+                *,
+                model: str,
+                messages: List[Dict[str, Any]],
+                temperature: float = 0.7,
+                max_tokens: int = 768,
+                tools: Any = None,
+                enable_thinking: bool = False,
+            ) -> Dict[str, Any]:
+                sys_text = messages[0].get("content", "")
+                if "realistic human learner" in sys_text:
+                    return {"role": "assistant", "content": "I vaguely remember page tables map addresses."}
+                if "Tighten the following Endymion tutor reply" in sys_text:
+                    self.tightener_inputs.append(messages[1]["content"])
+                    return {"role": "assistant", "content": "Think of a recipe index pointing to shelves. What step happens after a TLB miss?"}
+                self.tutor_attempts += 1
+                if self.tutor_attempts == 1:
+                    return {"role": "assistant", "content": "<think>\nUnclosed reasoning truncated at max_tokens"}
+                if not enable_thinking:
+                    self.retry_disable_thinking_seen = True
+                # Return a reply WITH closed `<think>` AND >120 visible prose words to trigger tightening!
+                long_prose = " ".join(["explanation"] * 130) + "?"
+                return {"role": "assistant", "content": f"<think>SECRET_PRIVATE_THOUGHT</think>\n{long_prose}"}
+
+        mock_client = ThinkRetryAndTightenClient()
+        drafted = generate_synthetic.draft_roleplay_dialogue(
+            scenario,
+            mock_client,
+            generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
+            verify_code=False,
+        )
+        self.assertIsNotNone(drafted)
+        self.assertTrue(mock_client.retry_disable_thinking_seen)
+        self.assertEqual(len(mock_client.tightener_inputs), 1)
+        self.assertNotIn("SECRET_PRIVATE_THOUGHT", mock_client.tightener_inputs[0])
+        self.assertNotIn("<think>", mock_client.tightener_inputs[0])
 
 
 class TestFuseQuantizeVerify(unittest.TestCase):

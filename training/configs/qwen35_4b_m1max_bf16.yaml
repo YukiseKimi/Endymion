@@ -21,15 +21,16 @@ seed: 42
 # -1 adapts ALL decoder layers (both the 3/4 Gated DeltaNet and 1/4 full-attention blocks).
 num_layers: -1
 
-# Effective batch size = 4 (2 x 2) comfortably within ~14–20 GB peak RAM on M1 Max 64 GB.
-batch_size: 2
+# Memory-safe batching under M1 Max 64 GB with Qwen 3.5's FP32 Gated DeltaNet training graph:
+# effective batch size = 2 (1 x 2).
+batch_size: 1
 grad_accumulation_steps: 2
 grad_checkpoint: true
 
 # Train assistant turns and tool calls only; never memorize system prompts or RAG chunks.
 mask_prompt: true
-# Empirically safe under M1 Max 64 GB (~28.3 GB peak in full BF16 with mlx-lm's FP32 Gated DeltaNet training graph).
-max_seq_length: 2048
+# Empirically safe under M1 Max 64 GB (2048-2304 range fits full PromptCompiler + 7 offline tools with zero truncation).
+max_seq_length: 2304
 clear_cache_threshold: 2000000000
 
 iters: 1000
@@ -38,12 +39,15 @@ steps_per_report: 10
 steps_per_eval: 100
 save_every: 100
 
-learning_rate: 8.0e-5
+# Calibrated for mlx-lm's LoRALinear (`y + scale * z`, NOT `alpha / rank`):
+# at scale=16.0, lr=1.5e-5 yields effective 2.4e-4 for 4B BF16.
+# NOTE: `mlx_lm.lora.train_model` gives `lr_schedule` precedence over CLI `--learning-rate`.
+learning_rate: 1.5e-5
 lr_schedule:
   name: "cosine_decay"
   warmup: 50                  # 5% of 1000 steps
   warmup_init: 1.0e-7
-  arguments: [8.0e-5, 950, 8.0e-6]
+  arguments: [1.5e-5, 950, 1.5e-6]
 
 adapter_path: "runs/qwen35-4b-bf16-lora"
 
