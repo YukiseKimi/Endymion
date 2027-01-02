@@ -1750,18 +1750,39 @@ class TestValidateDataset(unittest.TestCase):
             budget=generate_synthetic.compute_turn_budget("warmUpReview", profile),
             thinking=generate_synthetic.compute_thinking_directive("warmUpReview", ceiling="companion16GB"),
         )
-        visual_tool_pair = [
+        user_disabled_visual = generate_synthetic.compile_turn_suffix(
+            "Build plain intuition for TLB caching.",
+            phase="intuitionAndAnchor",
+            concept_id="cs-tlb-vis-nothink",
+            budget=generate_synthetic.compute_turn_budget("intuitionAndAnchor", profile),
+            thinking=generate_synthetic.compute_thinking_directive("intuitionAndAnchor", ceiling="companion16GB"),
+        )
+        visual_tool_calls = [{
+            "id": "call_vis_think",
+            "type": "function",
+            "function": {
+                "name": "emit_visual_artifact",
+                "arguments": {"kind": "comparison_table", "title": "TLB vs Fault", "body": "| Case | Disk? |\n|---|---|\n| TLB miss | No |"},
+            },
+        }]
+        visual_tool_pair_empty = [
             {
                 "role": "assistant",
                 "content": "",
-                "tool_calls": [{
-                    "id": "call_vis_think",
-                    "type": "function",
-                    "function": {
-                        "name": "emit_visual_artifact",
-                        "arguments": {"kind": "comparison_table", "title": "TLB vs Fault", "body": "| Case | Disk? |\n|---|---|\n| TLB miss | No |"},
-                    },
-                }],
+                "tool_calls": copy.deepcopy(visual_tool_calls),
+            },
+            {
+                "role": "tool",
+                "name": "emit_visual_artifact",
+                "tool_call_id": "call_vis_think",
+                "content": '{"ok": true, "rendered": true}',
+            },
+        ]
+        visual_tool_pair_with_think = [
+            {
+                "role": "assistant",
+                "content": "<think>\nEmit a compact comparison_table visual ('TLB vs Fault') to ground this repairMisconception turn.\n</think>",
+                "tool_calls": copy.deepcopy(visual_tool_calls),
             },
             {
                 "role": "tool",
@@ -1771,12 +1792,12 @@ class TestValidateDataset(unittest.TestCase):
             },
         ]
 
-        # 1. enabled: true + missing <think> -> missing_think_block_when_enabled
+        # 1. enabled: true + missing <think> on prose (and empty tool turn) -> missing_think_block_when_enabled
         rec_missing = {
             "messages": [
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": user_enabled_visual},
-                *visual_tool_pair,
+                *visual_tool_pair_with_think,
                 {"role": "assistant", "content": "A TLB miss walks the page table in RAM rather than disk. What triggers disk I/O?"},
             ],
             "tools": list(validate_dataset.OFFLINE_ENDYMION_TOOL_SCHEMAS),
@@ -1788,6 +1809,35 @@ class TestValidateDataset(unittest.TestCase):
             strict_tools=True,
         )
         self.assertIn("missing_think_block_when_enabled", {i.code for i in issues_missing})
+
+        # 1b. enabled: true + `content: ""` on `tool_calls` turn (even with valid `<think>` on final prose!)
+        #     MUST fail `missing_think_block_when_enabled` on the tool turn!
+        rec_empty_tool_when_enabled = {
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_enabled_visual},
+                *visual_tool_pair_empty,
+                {
+                    "role": "assistant",
+                    "content": (
+                        "<think>\nContrast TLB miss RAM walk against major page fault disk I/O.\n</think>\n"
+                        "A TLB miss walks the page table in RAM rather than disk. What triggers disk I/O?"
+                    ),
+                },
+            ],
+            "tools": list(validate_dataset.OFFLINE_ENDYMION_TOOL_SCHEMAS),
+            "metadata": meta,
+        }
+        issues_empty_tool, *_ = validate_dataset.validate_record(
+            validate_dataset.LoadedRecord("train", "mem", 11, rec_empty_tool_when_enabled),
+            strict_provenance=True,
+            strict_tools=True,
+        )
+        self.assertEqual(
+            [(i.code, i.turn_index) for i in issues_empty_tool],
+            [("missing_think_block_when_enabled", 2)],
+            f"Expected enabled:true empty tool_calls turn to fail on turn 2: {issues_empty_tool}",
+        )
 
         # 2. enabled: true + empty or malformed `<think>` variants -> missing_think_block_when_enabled
         malformed_think_replies = (
@@ -1815,20 +1865,46 @@ class TestValidateDataset(unittest.TestCase):
                 f"Expected missing_think_block_when_enabled for {bad_reply!r}, got {issues_bad_think}",
             )
 
-        # 3. enabled: true + tool_calls content:"" + final prose WITH closed non-empty <think>...</think> -> PASS
+        # 3. enabled: true + tool_calls WITH closed non-empty <think>...</think> (zero visible prose)
+        #    + final prose WITH closed non-empty <think>...</think> -> PASS raw AND cumulative prefix target!
         rec_enabled_ok = copy.deepcopy(rec_missing)
         rec_enabled_ok["messages"][-1]["content"] = (
             "<think>\nContrast TLB miss RAM walk against major page fault disk I/O.\n</think>\n"
             "A TLB miss walks the page table in RAM rather than disk. What triggers disk I/O?"
         )
-        issues_en_ok, *_ = validate_dataset.validate_record(
+        issues_en_ok, turns_en_ok, dual_en_ok, *_ = validate_dataset.validate_record(
             validate_dataset.LoadedRecord("train", "mem", 3, rec_enabled_ok),
             strict_provenance=True,
             strict_tools=True,
         )
-        self.assertEqual(issues_en_ok, [], f"Valid enabled:true turn with tool_calls content:'' should pass: {issues_en_ok}")
+        self.assertEqual(issues_en_ok, [], f"Valid enabled:true turn with think on tool_calls + prose should pass: {issues_en_ok}")
+        self.assertEqual(turns_en_ok, 1, "Tool-call turn with <think> only must NOT increment assistant_turns_checked")
+        self.assertEqual(dual_en_ok, 1)
 
-        # 4. enabled: false + <think>...</think> -> unexpected_think_block_when_disabled
+        # Cumulative prefix ending at the enabled:true `<think>` tool_calls turn passes ONLY with allow_prefix_tool_targets=True
+        tool_prefix_rec = {
+            "messages": copy.deepcopy(rec_enabled_ok["messages"][:3]),
+            "tools": list(validate_dataset.OFFLINE_ENDYMION_TOOL_SCHEMAS),
+            "metadata": meta,
+        }
+        prefix_ok_issues, prefix_turns, *_ = validate_dataset.validate_record(
+            validate_dataset.LoadedRecord("train", "mem", 31, tool_prefix_rec),
+            strict_provenance=True,
+            strict_tools=True,
+            allow_prefix_tool_targets=True,
+        )
+        self.assertEqual(prefix_ok_issues, [], f"Tool-call <think> prefix target must pass cleanly: {prefix_ok_issues}")
+        self.assertEqual(prefix_turns, 0, "Tool-call <think> prefix target must not trigger prose checks")
+
+        prefix_dangling_issues, *_ = validate_dataset.validate_record(
+            validate_dataset.LoadedRecord("train", "mem", 32, tool_prefix_rec),
+            strict_provenance=True,
+            strict_tools=True,
+            allow_prefix_tool_targets=False,
+        )
+        self.assertIn("dangling_tool_call", {i.code for i in prefix_dangling_issues})
+
+        # 4. enabled: false + <think>...</think> on prose OR on tool_calls -> unexpected_think_block_when_disabled
         rec_unexpected = {
             "messages": [
                 {"role": "system", "content": sys_prompt},
@@ -1845,7 +1921,28 @@ class TestValidateDataset(unittest.TestCase):
         )
         self.assertIn("unexpected_think_block_when_disabled", {i.code for i in issues_unexp})
 
-        # 5. enabled: false + clean prose without <think> -> PASS
+        rec_unexpected_tool_think = {
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_disabled_visual},
+                *visual_tool_pair_with_think,
+                {"role": "assistant", "content": "Think of a TLB like a small desk cheat-sheet. What happens on a miss?"},
+            ],
+            "tools": list(validate_dataset.OFFLINE_ENDYMION_TOOL_SCHEMAS),
+            "metadata": meta,
+        }
+        issues_unexp_tool, *_ = validate_dataset.validate_record(
+            validate_dataset.LoadedRecord("train", "mem", 41, rec_unexpected_tool_think),
+            strict_provenance=True,
+            strict_tools=True,
+        )
+        self.assertEqual(
+            [(i.code, i.turn_index) for i in issues_unexp_tool],
+            [("unexpected_think_block_when_disabled", 2)],
+            f"Expected enabled:false tool_calls with <think> to fail on turn 2: {issues_unexp_tool}",
+        )
+
+        # 5. enabled: false + clean tool_calls (`content: ""`) & clean prose without <think> -> PASS
         rec_dis_ok = copy.deepcopy(rec_unexpected)
         rec_dis_ok["messages"][-1]["content"] = "Quick recall: what does the TLB cache?"
         issues_dis_ok, *_ = validate_dataset.validate_record(
@@ -1854,6 +1951,15 @@ class TestValidateDataset(unittest.TestCase):
             strict_tools=True,
         )
         self.assertEqual(issues_dis_ok, [])
+
+        rec_dis_visual_ok = copy.deepcopy(rec_unexpected_tool_think)
+        rec_dis_visual_ok["messages"][2]["content"] = ""
+        issues_dis_vis_ok, *_ = validate_dataset.validate_record(
+            validate_dataset.LoadedRecord("train", "mem", 51, rec_dis_visual_ok),
+            strict_provenance=True,
+            strict_tools=True,
+        )
+        self.assertEqual(issues_dis_vis_ok, [], f"enabled:false tool_calls with content:'' must pass: {issues_dis_vis_ok}")
 
         # 6. Legacy/Gold & anti-forgetting direct Q&A records without `### Thinking Budget` pass cleanly,
         #    and `strip_for_mlx_lm(..., always_attach_offline_tools=True)` omits `tools` on anti-forgetting records.
@@ -1926,6 +2032,7 @@ class TestValidateDataset(unittest.TestCase):
         legacy_gold_no_budget = {
             "messages": [
                 {"role": "user", "content": "Explain TLB misses briefly."},
+                *visual_tool_pair_empty,
                 {"role": "assistant", "content": "A TLB miss walks the page table in RAM. Ready to trace one?"},
             ],
         }
@@ -2787,7 +2894,7 @@ class TestGenerateSynthetic(unittest.TestCase):
         self.assertGreaterEqual(companion_count, 80)
         self.assertLessEqual(companion_count, 105)
 
-    def test_tool_call_turn_clears_verbose_think_to_empty_content_and_compacts_verbose_prose_think(self) -> None:
+    def test_tool_call_turn_preserves_compact_think_when_enabled_and_clears_when_disabled(self) -> None:
         repair_scenario = generate_synthetic.ScenarioSpec(
             scenario_id="test-think-cleanup",
             slice_name="deep_cs",
@@ -2804,6 +2911,17 @@ class TestGenerateSynthetic(unittest.TestCase):
                 "test-think-cleanup", "CPU cache false sharing", "concurrency_and_memory_models"
             ),
         )
+        intuition_scenario = generate_synthetic.ScenarioSpec(
+            scenario_id="test-think-disabled-tool",
+            slice_name="deep_cs",
+            pillar_or_domain="concurrency_and_memory_models",
+            topic="CPU cache false sharing",
+            anchor_domains=["Cooking", "Music/Audio"],
+            learner_profile=dict(generate_synthetic.LEARNER_PROFILES[1], anchor_domains=["Cooking", "Music/Audio"]),
+            target_turns=2,
+            scenario_directive="Build plain intuition for false sharing.",
+            starting_phase="intuitionAndAnchor",
+        )
         bloated_tool_think = "<think>\n" + " ".join(["deliberating"] * 180) + "\n</think>\nLet me draw a visual first."
         bloated_prose_think = (
             "<think>\n"
@@ -2818,8 +2936,11 @@ class TestGenerateSynthetic(unittest.TestCase):
         class BloatedThinkClient:
             supports_thinking_toggle = True
 
-            def __init__(self) -> None:
+            def __init__(self, *, tool_content: str = bloated_tool_think, prose_content: str = bloated_prose_think) -> None:
                 self.tutor_step = 0
+                self.tool_content = tool_content
+                self.prose_content = prose_content
+                self.tutor_systems: List[str] = []
 
             def chat(
                 self,
@@ -2833,11 +2954,12 @@ class TestGenerateSynthetic(unittest.TestCase):
             ) -> Dict[str, Any]:
                 if "realistic human learner" in messages[0].get("content", ""):
                     return {"role": "assistant", "content": "False sharing corrupts both variables like a data race. Confidence: 3."}
+                self.tutor_systems.append(messages[0].get("content", ""))
                 self.tutor_step += 1
                 if self.tutor_step == 1:
                     return {
                         "role": "assistant",
-                        "content": bloated_tool_think,
+                        "content": self.tool_content,
                         "tool_calls": [{
                             "id": "call_vis_bloated",
                             "type": "function",
@@ -2851,30 +2973,175 @@ class TestGenerateSynthetic(unittest.TestCase):
                             },
                         }],
                     }
-                return {"role": "assistant", "content": bloated_prose_think}
+                return {"role": "assistant", "content": self.prose_content}
 
+        # 1. `enabled: true` + bloated tool-call `<think>` + stray visible prose:
+        #    compacts `<think>` to <= 20 words, strips all visible prose outside `</think>`,
+        #    and passes raw `validate_record` AND post-prep `--data-dir --strict-tools`!
+        enabled_client = BloatedThinkClient()
         drafted = generate_synthetic.draft_roleplay_dialogue(
             repair_scenario,
-            BloatedThinkClient(),
+            enabled_client,
             generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
             verify_code=False,
         )
         self.assertIsNotNone(drafted)
         assert drafted is not None
+        self.assertIn("before your reply or tool call", enabled_client.tutor_systems[0])
+        self.assertIn("keep zero visible prose alongside tool calls", enabled_client.tutor_systems[0])
 
         tool_turn = next(m for m in drafted if m.get("role") == "assistant" and m.get("tool_calls"))
-        self.assertEqual(tool_turn["content"], "", "Tool-call assistant turn MUST strip verbose <think>/prose to content=''")
+        self.assertTrue(
+            validate_dataset.has_closed_nonempty_think_block(tool_turn["content"]),
+            f"enabled:true tool_calls turn MUST preserve a closed non-empty <think> block: {tool_turn['content']!r}",
+        )
+        self.assertEqual(
+            validate_dataset.strip_thinking_blocks(tool_turn["content"]),
+            "",
+            f"enabled:true tool_calls turn MUST have zero visible prose outside </think>: {tool_turn['content']!r}",
+        )
+        self.assertNotIn("Let me draw a visual first", tool_turn["content"])
+        tool_think_inner = tool_turn["content"].split("</think>", 1)[0].replace("<think>", "").strip()
+        self.assertLessEqual(len(tool_think_inner.split()), 20)
 
         final_turn = drafted[-1]
         self.assertEqual(final_turn["role"], "assistant")
         self.assertIn("MESI keeps both counters valid", final_turn["content"])
-        if "</think>" in final_turn["content"]:
-            think_part = final_turn["content"].split("</think>", 1)[0].replace("<think>", "").strip()
-            self.assertLessEqual(
-                len(think_part.split()),
-                generate_synthetic.MAX_SAVED_THINK_WORDS,
-                f"Expected bloated <think> to be compacted <= {generate_synthetic.MAX_SAVED_THINK_WORDS} words: {think_part}",
+        self.assertTrue(validate_dataset.has_closed_nonempty_think_block(final_turn["content"]))
+        think_part = final_turn["content"].split("</think>", 1)[0].replace("<think>", "").strip()
+        self.assertLessEqual(
+            len(think_part.split()),
+            generate_synthetic.MAX_SAVED_THINK_WORDS,
+            f"Expected bloated <think> to be compacted <= {generate_synthetic.MAX_SAVED_THINK_WORDS} words: {think_part}",
+        )
+
+        # Raw validate_record + post-prep `--data-dir --strict-tools` + Qwen 3.5 tokenizer `id=198` (`<think>\n`) check!
+        enabled_record = {
+            "messages": drafted,
+            "tools": list(validate_dataset.OFFLINE_ENDYMION_TOOL_SCHEMAS),
+            "metadata": {"license": "Apache-2.0", "source": "qwen35_selfplay"},
+        }
+        raw_issues, *_ = validate_dataset.validate_record(
+            validate_dataset.LoadedRecord("train", "mem", 1, enabled_record),
+            strict_provenance=True,
+            strict_tools=True,
+        )
+        self.assertEqual(raw_issues, [], f"Drafted enabled:true tool+prose record failed raw validate_record: {raw_issues}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prep_dir = Path(tmp) / "prepared_tool_think"
+            validate_dataset.prepare_splits(
+                [validate_dataset.LoadedRecord("train", "mem", 1, enabled_record)],
+                prep_dir,
+                valid_ratio=0.0,
+                test_ratio=0.0,
+                expand_prefixes=True,
+                always_attach_offline_tools=True,
+                max_seq_length=2560,
             )
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_prep = validate_dataset.main(["--data-dir", str(prep_dir), "--strict-tools"])
+            self.assertEqual(rc_prep, 0, "Prepared enabled:true tool_calls + prose prefixes must pass --data-dir --strict-tools")
+
+            # Verify exact Qwen 3.5 chat template `<think>\n` (`id=198`, NOT `\n\n` `id=271`) when local tokenizer exists!
+            hf_hub = Path.home() / ".cache" / "huggingface" / "hub"
+            qwen_snaps = sorted(hf_hub.glob("models--mlx-community--Qwen3.5-9B-*/snapshots/*"))
+            if qwen_snaps:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    tok, _ = validate_dataset.load_tokenizer_optional(qwen_snaps[-1])
+                if tok is not None:
+                    prepared_lines = [
+                        json.loads(line)
+                        for line in (prep_dir / "train.jsonl").read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                    tool_prefix = next(p for p in prepared_lines if p["messages"][-1].get("tool_calls"))
+                    rendered = tok.apply_chat_template(
+                        tool_prefix["messages"],
+                        tools=tool_prefix["tools"],
+                        tokenize=False,
+                        add_generation_prompt=False,
+                    )
+                    asst_tail = rendered[rendered.rindex("<|im_start|>assistant") :]
+                    self.assertIn("<|im_start|>assistant\n<think>\n", asst_tail)
+                    self.assertIn("\n</think>\n\n<tool_call>", asst_tail)
+                    tail_ids = tok.encode(asst_tail, add_special_tokens=False)
+                    think_tok_id = tok.encode("<think>", add_special_tokens=False)[0]
+                    think_pos = tail_ids.index(think_tok_id)
+                    self.assertEqual(
+                        tail_ids[think_pos + 1],
+                        198,
+                        f"Expected exact BPE id=198 ('\\n') after <think> on tool_calls turn, got {tail_ids[think_pos:think_pos + 4]}",
+                    )
+
+        # 2. `enabled: true` when generator emits `content: ""` on `tool_calls`:
+        #    synthesizes a crisp factual <= 18-word `<think>...</think>` grounded in the tool call!
+        synth_draft = generate_synthetic.draft_roleplay_dialogue(
+            repair_scenario,
+            BloatedThinkClient(tool_content=""),
+            generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
+            verify_code=False,
+        )
+        self.assertIsNotNone(synth_draft)
+        assert synth_draft is not None
+        synth_tool_turn = next(m for m in synth_draft if m.get("role") == "assistant" and m.get("tool_calls"))
+        self.assertTrue(validate_dataset.has_closed_nonempty_think_block(synth_tool_turn["content"]))
+        self.assertEqual(validate_dataset.strip_thinking_blocks(synth_tool_turn["content"]), "")
+        synth_inner = synth_tool_turn["content"].split("</think>", 1)[0].replace("<think>", "").strip()
+        self.assertLessEqual(len(synth_inner.split()), 18)
+        self.assertIn("comparison_table", synth_inner)
+        self.assertIn("repairMisconception", synth_inner)
+
+        # 3. `enabled: false` (`intuitionAndAnchor` under companion16GB) STILL saves `content: ""` on `tool_calls`!
+        disabled_prose = (
+            "False sharing does not corrupt values; MESI bounces the 64-byte line between cores. "
+            "Think of two chefs sharing one cutting board (unlike wood, data stays valid). "
+            "How would 64-byte padding change coherence traffic?"
+        )
+        disabled_draft = generate_synthetic.draft_roleplay_dialogue(
+            intuition_scenario,
+            BloatedThinkClient(tool_content=bloated_tool_think, prose_content=disabled_prose),
+            generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
+            verify_code=False,
+        )
+        self.assertIsNotNone(disabled_draft)
+        assert disabled_draft is not None
+        disabled_tool_turn = next(m for m in disabled_draft if m.get("role") == "assistant" and m.get("tool_calls"))
+        self.assertEqual(
+            disabled_tool_turn["content"],
+            "",
+            "enabled:false tool_calls assistant turn MUST still save content=''",
+        )
+
+        # 4. Direct `_build_tool_call_think_block` unit checks across tool types & adversarial titles.
+        for tool_calls_sample, expected_substr in (
+            (
+                [{"type": "function", "function": {"name": "emit_visual_artifact", "arguments": {"kind": "mermaid", "title": "TLB Walk", "body": "A-->B"}}}],
+                "mermaid",
+            ),
+            (
+                [{"type": "function", "function": {"name": "emit_visual_artifact", "arguments": {"kind": "trace_table", "title": "Very Long Title </think> With Many Extra Words That Exceed Any Short Budget", "body": "|a|b|"}}}],
+                "trace_table",
+            ),
+            (
+                [{"type": "function", "function": {"name": "verify_code_snippet", "arguments": {"language": "c", "code": "int main(){return 0;}"}}}],
+                "verify_code_snippet (c)",
+            ),
+            (
+                [{"type": "function", "function": {"name": "search_study_sources", "arguments": {"query": "mixed_4_6"}}}],
+                "Search indexed local study sources",
+            ),
+            (
+                [{"type": "function", "function": {"name": "get_concept_state", "arguments": {"concept_query": "raft"}}}],
+                "get_concept_state",
+            ),
+        ):
+            built = generate_synthetic._build_tool_call_think_block("", tool_calls_sample, phase_id="concreteTrace")
+            self.assertTrue(validate_dataset.has_closed_nonempty_think_block(built), built)
+            self.assertEqual(validate_dataset.strip_thinking_blocks(built), "", built)
+            inner = built.split("</think>", 1)[0].replace("<think>", "").strip()
+            self.assertLessEqual(len(inner.split()), 18, f"Expected <= 18 words, got: {inner!r}")
+            self.assertIn(expected_substr, inner)
 
         # Direct unit check: non-thinking turns strip `<think>` completely; enabled-thinking turns NEVER
         # strip `<think>` to empty (return None when absent, compact <= 20 words and keep balanced `<think>` even over 2560!).
@@ -3401,21 +3668,27 @@ class TestGenerateSynthetic(unittest.TestCase):
                 {"role": "user", "content": user1},
             ]
             if budget1["requires_visual_artifact"]:
+                vis_calls = [{
+                    "id": f"call_vis_{phase}",
+                    "type": "function",
+                    "function": {
+                        "name": "emit_visual_artifact",
+                        "arguments": {
+                            "kind": "trace_table",
+                            "title": f"{phase} trace",
+                            "body": "| Step | Input | State | Note |\n|---|---|---|---|\n| 1 | init | ready | start |\n| 2 | next | active | check |\n| 3 | end | done | invariant |",
+                        },
+                    },
+                }]
+                tool_content = (
+                    generate_synthetic._build_tool_call_think_block("", vis_calls, phase_id=phase)
+                    if thinking1.get("enabled")
+                    else ""
+                )
                 msgs.append({
                     "role": "assistant",
-                    "content": "",
-                    "tool_calls": [{
-                        "id": f"call_vis_{phase}",
-                        "type": "function",
-                        "function": {
-                            "name": "emit_visual_artifact",
-                            "arguments": {
-                                "kind": "trace_table",
-                                "title": f"{phase} trace",
-                                "body": "| Step | Input | State | Note |\n|---|---|---|---|\n| 1 | init | ready | start |\n| 2 | next | active | check |\n| 3 | end | done | invariant |",
-                            },
-                        },
-                    }],
+                    "content": tool_content,
+                    "tool_calls": vis_calls,
                 })
                 msgs.append({
                     "role": "tool",
@@ -3493,6 +3766,347 @@ class TestGenerateSynthetic(unittest.TestCase):
                         0,
                         f"Expected 0 drops under exact Qwen 3.5 2560-token cap: {manifest}",
                     )
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        rc_env_recheck = validate_dataset.main(["--data-dir", str(out_dir), "--strict-tools"])
+                    self.assertEqual(rc_env_recheck, 0, "Envelope prepared splits must pass --data-dir --strict-tools")
+
+    def test_backfill_enabled_tool_call_thinks_and_cli(self) -> None:
+        profile = dict(generate_synthetic.LEARNER_PROFILES[1], anchor_domains=["Cooking", "Music/Audio"])
+        sys_prompt = generate_synthetic.compile_static_prefix(profile)
+        meta = {"license": "Apache-2.0", "source": "qwen35_selfplay"}
+
+        user_enabled_trace = generate_synthetic.compile_turn_suffix(
+            "Trace C struct alignment step by step.",
+            phase="concreteTrace",
+            concept_id="cs-backfill-trace",
+            budget=generate_synthetic.compute_turn_budget("concreteTrace", profile),
+            thinking=generate_synthetic.compute_thinking_directive("concreteTrace", ceiling="workstation64GB"),
+        )
+        user_disabled_intuition = generate_synthetic.compile_turn_suffix(
+            "Build plain intuition for cache lines.",
+            phase="intuitionAndAnchor",
+            concept_id="cs-backfill-intuition",
+            budget=generate_synthetic.compute_turn_budget("intuitionAndAnchor", profile),
+            thinking=generate_synthetic.compute_thinking_directive("intuitionAndAnchor", ceiling="companion16GB"),
+        )
+
+        # Record 1: `enabled: true` with 2 tool rounds (`verify_code_snippet` + `emit_visual_artifact`), both `content: ""` (legacy v2b shape)
+        rec_enabled_v2b = {
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_enabled_trace},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_code_1",
+                        "type": "function",
+                        "function": {"name": "verify_code_snippet", "arguments": {"language": "c", "code": "int main(){return 0;}"}},
+                    }],
+                },
+                {"role": "tool", "name": "verify_code_snippet", "tool_call_id": "call_code_1", "content": '{"succeeded": true}'},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_vis_1",
+                        "type": "function",
+                        "function": {"name": "emit_visual_artifact", "arguments": {"kind": "memory_layout", "title": "Struct Padding", "body": "| 0..3: a | 4..7: pad | 8..15: b |"}},
+                    }],
+                },
+                {"role": "tool", "name": "emit_visual_artifact", "tool_call_id": "call_vis_1", "content": '{"ok": true, "rendered": true}'},
+                {
+                    "role": "assistant",
+                    "content": "<think>\nWalk through alignment bytes cleanly and ask about total size.\n</think>\nEach field aligns to its own width, leaving 4 padding bytes between `a` and `b`. What is `sizeof` of the struct?",
+                },
+            ],
+            "tools": list(validate_dataset.OFFLINE_ENDYMION_TOOL_SCHEMAS),
+            "metadata": meta,
+        }
+
+        # Record 2: `enabled: false` visual turn with `content: ""` -> MUST remain untouched!
+        rec_disabled_v2b = {
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_disabled_intuition},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_vis_2",
+                        "type": "function",
+                        "function": {"name": "emit_visual_artifact", "arguments": {"kind": "memory_layout", "title": "64B Line", "body": "| 0..7: a | 8..15: b |"}},
+                    }],
+                },
+                {"role": "tool", "name": "emit_visual_artifact", "tool_call_id": "call_vis_2", "content": '{"ok": true, "rendered": true}'},
+                {
+                    "role": "assistant",
+                    "content": "Think of a 64-byte cache line like one shared cutting board (unlike wood, MESI keeps data valid). Where do adjacent counters land?",
+                },
+            ],
+            "tools": list(validate_dataset.OFFLINE_ENDYMION_TOOL_SCHEMAS),
+            "metadata": meta,
+        }
+
+        # Record 3: Legacy/Gold record without `### Thinking Budget` -> MUST remain untouched!
+        rec_legacy_gold = {
+            "messages": [
+                {"role": "user", "content": "Explain cache lines."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_vis_gold",
+                        "type": "function",
+                        "function": {"name": "emit_visual_artifact", "arguments": {"kind": "memory_layout", "title": "Line", "body": "| a | b |"}},
+                    }],
+                },
+                {"role": "tool", "name": "emit_visual_artifact", "tool_call_id": "call_vis_gold", "content": '{"ok": true}'},
+                {"role": "assistant", "content": "Both counters share one 64-byte line. Ready to trace padding?"},
+            ],
+            "tools": list(validate_dataset.OFFLINE_ENDYMION_TOOL_SCHEMAS),
+            "metadata": meta,
+        }
+
+        original_snapshot = copy.deepcopy([rec_enabled_v2b, rec_disabled_v2b, rec_legacy_gold])
+        updated, count = generate_synthetic.backfill_enabled_tool_call_thinks(original_snapshot)
+        self.assertEqual(count, 2, "Expected exactly 2 enabled:true tool turns to be upgraded")
+        # Non-mutating check
+        self.assertEqual(original_snapshot[0]["messages"][2]["content"], "")
+        self.assertEqual(original_snapshot[0]["messages"][4]["content"], "")
+
+        # Upgraded `enabled: true` tool turns have valid closed `<think>...</think>` and zero visible prose
+        for turn_idx, expected_snippet in ((2, "verify_code_snippet (c)"), (4, "memory_layout")):
+            c_text = updated[0]["messages"][turn_idx]["content"]
+            self.assertTrue(validate_dataset.has_closed_nonempty_think_block(c_text), c_text)
+            self.assertEqual(validate_dataset.strip_thinking_blocks(c_text), "", c_text)
+            self.assertIn(expected_snippet, c_text)
+
+        # `enabled: false` and legacy/Gold records untouched
+        self.assertEqual(updated[1]["messages"][2]["content"], "")
+        self.assertEqual(updated[2]["messages"][1]["content"], "")
+
+        # Idempotent: running a second pass changes 0 turns and returns identical records
+        updated_again, count_again = generate_synthetic.backfill_enabled_tool_call_thinks(updated)
+        self.assertEqual(count_again, 0)
+        self.assertEqual(updated_again, updated)
+
+        # All backfilled records pass strict validate_record!
+        for idx, rec in enumerate(updated, start=1):
+            issues, *_ = validate_dataset.validate_record(
+                validate_dataset.LoadedRecord("train", "mem", idx, rec),
+                strict_provenance=True,
+                strict_tools=True,
+            )
+            self.assertEqual(issues, [], f"Backfilled record {idx} failed validate_record: {issues}")
+
+        # CLI `--backfill-tool-thinks` end-to-end check + post-prep `--data-dir --strict-tools`
+        with tempfile.TemporaryDirectory() as tmp:
+            src_jsonl = Path(tmp) / "v2b_raw.jsonl"
+            dst_jsonl = Path(tmp) / "v2c_backfilled.jsonl"
+            prep_dir = Path(tmp) / "prepared_v2c"
+            src_jsonl.write_text(
+                "\n".join(json.dumps(r) for r in original_snapshot) + "\n",
+                encoding="utf-8",
+            )
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
+                rc_cli = generate_synthetic.main([
+                    "--backfill-tool-thinks",
+                    str(src_jsonl),
+                    "--output",
+                    str(dst_jsonl),
+                    "--json",
+                ])
+            self.assertEqual(rc_cli, 0)
+            cli_payload = json.loads(out_buf.getvalue())
+            self.assertTrue(cli_payload["backfill_tool_thinks"])
+            self.assertEqual(cli_payload["records_processed"], 3)
+            self.assertEqual(cli_payload["tool_turns_updated"], 2)
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_val = validate_dataset.main([
+                    "--input",
+                    str(dst_jsonl),
+                    "--strict-provenance",
+                    "--strict-tools",
+                    "--prepare-splits",
+                    "--always-attach-offline-tools",
+                    "--valid-ratio",
+                    "0.0",
+                    "--test-ratio",
+                    "0.0",
+                    "--output-dir",
+                    str(prep_dir),
+                ])
+            self.assertEqual(rc_val, 0)
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_reval = validate_dataset.main(["--data-dir", str(prep_dir), "--strict-tools"])
+            self.assertEqual(rc_reval, 0)
+
+            # `--dry-run` reports exact counts with zero filesystem writes (neither output file nor parent dir created).
+            dry_dst = Path(tmp) / "uncreated_dir" / "dry_backfilled.jsonl"
+            dry_buf = io.StringIO()
+            with contextlib.redirect_stdout(dry_buf):
+                rc_dry = generate_synthetic.main([
+                    "--backfill-tool-thinks",
+                    str(src_jsonl),
+                    "--output",
+                    str(dry_dst),
+                    "--dry-run",
+                    "--json",
+                ])
+            self.assertEqual(rc_dry, 0)
+            dry_payload = json.loads(dry_buf.getvalue())
+            self.assertTrue(dry_payload["dry_run"])
+            self.assertEqual(dry_payload["records_processed"], 3)
+            self.assertEqual(dry_payload["tool_turns_updated"], 2)
+            self.assertFalse(dry_dst.exists())
+            self.assertFalse(dry_dst.parent.exists())
+
+            # Error & provenance guards in `--backfill-tool-thinks` exit 2 without writing `--output`.
+            missing_dst = Path(tmp) / "should_not_exist_missing.jsonl"
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc_missing = generate_synthetic.main([
+                    "--backfill-tool-thinks",
+                    str(Path(tmp) / "does_not_exist.jsonl"),
+                    "--output",
+                    str(missing_dst),
+                ])
+            self.assertEqual(rc_missing, 2)
+            self.assertFalse(missing_dst.exists())
+
+            bad_json_src = Path(tmp) / "bad_json.jsonl"
+            bad_json_src.write_text("{broken json\n", encoding="utf-8")
+            bad_json_dst = Path(tmp) / "should_not_exist_bad_json.jsonl"
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc_bad_json = generate_synthetic.main([
+                    "--backfill-tool-thinks",
+                    str(bad_json_src),
+                    "--output",
+                    str(bad_json_dst),
+                ])
+            self.assertEqual(rc_bad_json, 2)
+            self.assertFalse(bad_json_dst.exists())
+
+            non_obj_src = Path(tmp) / "non_obj.jsonl"
+            non_obj_src.write_text('["not", "an", "object"]\n', encoding="utf-8")
+            non_obj_dst = Path(tmp) / "should_not_exist_non_obj.jsonl"
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc_non_obj = generate_synthetic.main([
+                    "--backfill-tool-thinks",
+                    str(non_obj_src),
+                    "--output",
+                    str(non_obj_dst),
+                ])
+            self.assertEqual(rc_non_obj, 2)
+            self.assertFalse(non_obj_dst.exists())
+
+            for label, bad_meta in (
+                ("closed_api", {"license": "Apache-2.0", "source": "distilled_from_gpt-4o"}),
+                ("bad_license", {"license": "CC-BY-NC-4.0", "source": "qwen35_selfplay"}),
+            ):
+                prov_rec = copy.deepcopy(rec_enabled_v2b)
+                prov_rec["metadata"] = bad_meta
+                prov_src = Path(tmp) / f"prov_{label}.jsonl"
+                prov_src.write_text(json.dumps(prov_rec) + "\n", encoding="utf-8")
+                prov_dst = Path(tmp) / f"should_not_exist_{label}.jsonl"
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    rc_prov = generate_synthetic.main([
+                        "--backfill-tool-thinks",
+                        str(prov_src),
+                        "--output",
+                        str(prov_dst),
+                    ])
+                self.assertEqual(rc_prov, 2, f"Expected exit 2 for {label}")
+                self.assertIn("Provenance Error", err_buf.getvalue())
+                self.assertFalse(prov_dst.exists(), f"Must not write output when provenance fails ({label})")
+
+        # Stray visible prose alongside tool_calls (`next_is_tool=True`) is stripped cleanly by backfill!
+        rec_with_stray_prose = copy.deepcopy(rec_enabled_v2b)
+        rec_with_stray_prose["messages"][2]["content"] = (
+            "<think>\nRun the C verifier first.\n</think>\nLet me compile and test this snippet now."
+        )
+        rec_with_stray_prose["messages"][4]["content"] = "Drawing the memory layout now."
+        cleaned_stray, stray_count = generate_synthetic.backfill_enabled_tool_call_thinks([rec_with_stray_prose])
+        self.assertEqual(stray_count, 2)
+        self.assertEqual(cleaned_stray[0]["messages"][2]["content"], "<think>\nRun the C verifier first.\n</think>")
+        self.assertEqual(validate_dataset.strip_thinking_blocks(cleaned_stray[0]["messages"][2]["content"]), "")
+        self.assertTrue(validate_dataset.has_closed_nonempty_think_block(cleaned_stray[0]["messages"][4]["content"]))
+        self.assertEqual(validate_dataset.strip_thinking_blocks(cleaned_stray[0]["messages"][4]["content"]), "")
+        self.assertNotIn("Drawing the memory layout", cleaned_stray[0]["messages"][4]["content"])
+
+        # `_build_tool_call_think_block` edge cases: nested malformed tags, Unicode `İ` offsets,
+        # stringified JSON args, empty/missing title/kind/phase_id, and parallel duplicate tool names.
+        nested_raw = generate_synthetic._build_tool_call_think_block(
+            "<think>\nKeep </<think>think> exact plan.\n</think>\nStray prose.",
+            [{"type": "function", "function": {"name": "get_concept_state", "arguments": {"concept_query": "tlb"}}}],
+            phase_id="concreteTrace",
+        )
+        self.assertEqual(nested_raw, "<think>\nKeep exact plan.\n</think>")
+        self.assertTrue(validate_dataset.has_closed_nonempty_think_block(nested_raw))
+
+        nested_title = generate_synthetic._build_tool_call_think_block(
+            "",
+            [{
+                "type": "function",
+                "function": {
+                    "name": "emit_visual_artifact",
+                    "arguments": {"kind": "mermaid", "title": "TLB </<think>think> Flow", "body": "A-->B"},
+                },
+            }],
+            phase_id="concreteTrace",
+        )
+        self.assertTrue(validate_dataset.has_closed_nonempty_think_block(nested_title), nested_title)
+        self.assertEqual(validate_dataset.strip_thinking_blocks(nested_title), "")
+        self.assertIn("TLB Flow", nested_title)
+
+        unicode_i_dotted = generate_synthetic._build_tool_call_think_block(
+            "İİİ<think>\nKeep exact first word cleanly.\n</think>\nStray visible text.",
+            [{"type": "function", "function": {"name": "get_concept_state", "arguments": {"concept_query": "tlb"}}}],
+            phase_id="concreteTrace",
+        )
+        self.assertEqual(unicode_i_dotted, "<think>\nKeep exact first word cleanly.\n</think>")
+
+        stringified_args = generate_synthetic._build_tool_call_think_block(
+            "",
+            [{
+                "type": "function",
+                "function": {
+                    "name": "emit_visual_artifact",
+                    "arguments": json.dumps({"kind": "mermaid", "title": "TLB Map", "body": "A-->B"}),
+                },
+            }],
+            phase_id="repairMisconception",
+        )
+        self.assertTrue(validate_dataset.has_closed_nonempty_think_block(stringified_args))
+        self.assertIn("mermaid", stringified_args)
+        self.assertIn("TLB Map", stringified_args)
+
+        missing_fields = generate_synthetic._build_tool_call_think_block(
+            "",
+            [{"type": "function", "function": {"name": "emit_visual_artifact", "arguments": {}}}],
+            phase_id="",
+        )
+        self.assertTrue(validate_dataset.has_closed_nonempty_think_block(missing_fields))
+        self.assertEqual(validate_dataset.strip_thinking_blocks(missing_fields), "")
+        self.assertNotIn("  ", missing_fields)
+        self.assertIn("structured visual to ground this turn", missing_fields)
+        missing_inner = missing_fields.split("</think>", 1)[0].replace("<think>", "").strip()
+        self.assertLessEqual(len(missing_inner.split()), 18)
+
+        parallel_dup = generate_synthetic._build_tool_call_think_block(
+            "",
+            [
+                {"type": "function", "function": {"name": "search_study_sources", "arguments": {"query": "tlb"}}},
+                {"type": "function", "function": {"name": "search_study_sources", "arguments": {"query": "page table"}}},
+            ],
+            phase_id="concreteTrace",
+        )
+        self.assertTrue(validate_dataset.has_closed_nonempty_think_block(parallel_dup))
+        self.assertIn("search_study_sources", parallel_dup)
+        self.assertNotIn("the required tool", parallel_dup)
 
     def test_focus_modes_dry_run_anti_forgetting_and_prejudge_think_gates(self) -> None:
         self.assertEqual(generate_synthetic.validate_prompt_and_tool_contracts(), [])
