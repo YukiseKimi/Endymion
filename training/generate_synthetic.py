@@ -55,8 +55,10 @@ from validate_dataset import (  # noqa: E402
     INLINE_REQUIRES_VISUAL_RE,
     OFFLINE_ENDYMION_TOOL_SCHEMAS,
     LoadedRecord,
+    contains_think_tags,
     count_prose_words,
     estimate_token_length_conservative,
+    has_closed_nonempty_think_block,
     measure_record_token_length,
     strip_for_mlx_lm,
     strip_thinking_blocks,
@@ -71,9 +73,11 @@ DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 MAX_TOOL_ROUNDS = 2
 MAX_CODE_VERIFY_TOOL_ROUNDS = 3
 SIMULATED_LEARNER_MAX_TOKENS = 75
-DEFAULT_MAX_SEQ_TOKENS = 2304
-TARGET_DRAFT_THINK_WORDS = 40
-MAX_SAVED_THINK_WORDS = 65
+DEFAULT_MAX_SEQ_TOKENS = 2560
+TARGET_DRAFT_THINK_WORDS = 35
+MAX_SAVED_THINK_WORDS = 35
+COMPACT_OVERBUDGET_THINK_WORDS = 20
+VALID_FOCUS_MODES: Tuple[str, ...] = ("balanced", "enabled-thinking", "anti-forgetting")
 
 # Hard-blocked closed-API hosts & wildcard cloud suffixes to guarantee Apache 2.0 provenance.
 BLOCKED_CLOSED_API_HOSTS = frozenset({
@@ -218,6 +222,53 @@ TOOL_AND_FRESHNESS_SCENARIOS: Tuple[Tuple[str, str], ...] = (
         "Concise general STEM/math transfer challenge (eigenvalues, recurrence relations, or probability bounds) maintaining crisp peer-level factual reasoning without over-scaffolding an already-mastered subtopic (expertise reversal).",
     ),
 )
+
+# Direct zero-tool STEM/coding/math/logic Q&A topics for the anti-forgetting slice
+# (zero PromptCompiler tutoring overhead, enable_thinking=False, explicit plain-text final answer).
+ANTI_FORGETTING_TOPICS: Dict[str, Tuple[str, ...]] = {
+    "mathematics": (
+        "Modular exponentiation and Fermat's little theorem numeric remainder",
+        "2x2 or 3x3 matrix determinant, trace, and eigenvalues calculation",
+        "Arithmetic and geometric finite series closed-form sum",
+        "Linear recurrence relation or Master theorem tight asymptotic bound",
+        "Derivative or definite integral of a polynomial or exponential function",
+        "Greatest common divisor via Euclidean algorithm and Bezout coefficients",
+    ),
+    "probability_and_logic": (
+        "Conditional probability and Bayes' theorem numerical posterior",
+        "Combinatorics: combinations, permutations, and pigeonhole bounds",
+        "Expected value and variance of a discrete random variable",
+        "Propositional logic: De Morgan's laws, truth tables, and contrapositive",
+        "Independent events and complement probability calculation",
+    ),
+    "algorithms_and_complexity": (
+        "Worst-case and average-case time/space complexity of sorting and search",
+        "Graph properties: edges in a tree, DAG topological order, and shortest paths",
+        "Binary heap height, parent/child array indices, and build-heap complexity",
+        "Hash table load factor and open-addressing vs. chaining probe counts",
+        "Dynamic programming subproblem count and table dimensions",
+    ),
+    "systems_and_binary": (
+        "Two's complement signed integer range and bit-shift arithmetic",
+        "Bitwise AND, OR, XOR, and bitmask evaluation",
+        "Virtual address bits, page offset bits, and page table entry count",
+        "Hexadecimal, binary, and decimal conversion with byte endianness",
+        "Amdahl's law overall speedup calculation for parallel workloads",
+    ),
+    "coding_trace": (
+        "Exact stdout trace of a short self-contained Python list comprehension or slice",
+        "Exact stdout trace of a short self-contained Python recursive function",
+        "Exact stdout trace of a short self-contained C struct sizeof or pointer offset snippet",
+        "Exact stdout trace of a short self-contained Python dictionary/set update snippet",
+        "Exact return value of a short self-contained Swift or Python accumulator function",
+    ),
+    "physics_and_science": (
+        "Constant-acceleration kinematics distance and final velocity calculation",
+        "Series and parallel resistor equivalent resistance and Ohm's law current",
+        "Conservation of linear momentum in an inelastic collision",
+        "Exponential half-life decay remaining mass calculation",
+    ),
+}
 
 # Balanced CS + rich non-CS anchor pairs to prevent CS anchor bleed on non-CS learner profiles.
 ANCHOR_DOMAIN_POOL: Tuple[Tuple[str, ...], ...] = (
@@ -864,6 +915,40 @@ Dialogue JSON:
 {dialogue_json}
 """
 
+ANTI_FORGETTING_SYSTEM_PROMPT = (
+    "You are a concise, accurate STEM and computer science assistant. "
+    "Answer directly without unnecessary tutoring scaffolding, show brief clear steps when helpful, "
+    "and state the exact final answer clearly in plain text (never LaTeX-only)."
+)
+
+ANTI_FORGETTING_QUESTION_PROMPT_TEMPLATE = (
+    "Write ONE crisp, self-contained {domain} question on: {topic} (variant {scenario_id}). "
+    "It must have a single unambiguous, verifiable plain-text final answer (a number, complexity class, "
+    "boolean/truth value, or short exact output). Return ONLY the question in 1–2 sentences (<= 45 words)."
+)
+
+ANTI_FORGETTING_JUDGE_PROMPT_TEMPLATE = """You are a strict, blind STEM/CS accuracy reviewer (Qwen3.5-27B).
+Evaluate the following direct Q&A turn on "{topic}" ({pillar_or_domain}).
+
+Score each criterion from 0 to 5 and return STRICT JSON ONLY:
+{{
+  "technical_accuracy": <0-5>,
+  "conciseness_and_clarity": <0-5>,
+  "plain_text_final_answer": <0-5>,
+  "no_unrequested_scaffolding": <0-5>,
+  "pass": <true|false>,
+  "fatal_flaws": [<string>, ...]
+}}
+
+Fail (`"pass": false`) immediately if:
+- Any mathematical, logical, CS, or code-trace step or final value is factually wrong.
+- The final answer is missing, ambiguous, or written solely inside LaTeX delimiters without a clear plain-text value.
+- The reply exceeds 150 words, calls tools, contains `<think>` tags, or adds unrequested Socratic tutoring quizzes.
+
+Dialogue JSON:
+{dialogue_json}
+"""
+
 
 @dataclass
 class ScenarioSpec:
@@ -883,6 +968,7 @@ class ScenarioSpec:
     last_confidence: Optional[int] = None
     due_reviews: List[Dict[str, Any]] = field(default_factory=list)
     unresolved_misconceptions: List[Dict[str, Any]] = field(default_factory=list)
+    thinking_ceiling_override: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -1035,6 +1121,31 @@ def validate_prompt_and_tool_contracts() -> List[str]:
     if len(PEDAGOGICAL_PHASES) != 10:
         errors.append(f"Expected 10 PedagogicalPhase entries, found {len(PEDAGOGICAL_PHASES)}")
 
+    if not ANTI_FORGETTING_SYSTEM_PROMPT.strip() or "plain text" not in ANTI_FORGETTING_SYSTEM_PROMPT.lower():
+        errors.append("Anti-forgetting system prompt missing plain-text final-answer instruction")
+    try:
+        rendered_af_q = ANTI_FORGETTING_QUESTION_PROMPT_TEMPLATE.format(
+            domain="mathematics",
+            topic="Modular arithmetic",
+            scenario_id="af-0001",
+        )
+        if not rendered_af_q.strip():
+            errors.append("Anti-forgetting question prompt rendered empty")
+    except KeyError as exc:
+        errors.append(f"Anti-forgetting question prompt placeholder error: {exc}")
+    try:
+        rendered_af_judge = ANTI_FORGETTING_JUDGE_PROMPT_TEMPLATE.format(
+            topic="Modular arithmetic",
+            pillar_or_domain="mathematics",
+            dialogue_json="[]",
+        )
+        if "plain_text_final_answer" not in rendered_af_judge:
+            errors.append("Anti-forgetting judge prompt missing rubric fields")
+    except KeyError as exc:
+        errors.append(f"Anti-forgetting judge prompt placeholder error: {exc}")
+    if not ANTI_FORGETTING_TOPICS:
+        errors.append("ANTI_FORGETTING_TOPICS bank must be non-empty")
+
     return errors
 
 
@@ -1069,6 +1180,32 @@ _STARTING_PHASE_SCHEDULE: Tuple[Tuple[str, int, int, bool], ...] = (
     ("formalizeAndName", 0, 2, False),
     ("intuitionAndAnchor", 0, 2, False),
 )
+
+# 11-slot prime-length schedule for `--focus enabled-thinking`, covering every `enabled: true`
+# pedagogical phase (`diagnosePrior`, `repairMisconception`, `concreteTrace`, `hintLadder` rungs 2/3/4,
+# `formalizeAndName`, `transferChallenge`) at 1 exchange (`target_turns=2`) so `<think>` + tools + prose
+# fit cleanly within `DEFAULT_MAX_SEQ_TOKENS = 2560`.
+_ENABLED_THINKING_PHASE_SCHEDULE: Tuple[Tuple[str, int, int, bool], ...] = (
+    ("diagnosePrior", 0, 2, False),
+    ("repairMisconception", 0, 2, False),
+    ("concreteTrace", 0, 2, True),
+    ("hintLadder", 3, 2, False),
+    ("hintLadder", 4, 2, False),
+    ("transferChallenge", 0, 2, False),
+    ("formalizeAndName", 0, 2, False),
+    ("repairMisconception", 0, 2, False),
+    ("concreteTrace", 0, 2, False),
+    ("diagnosePrior", 0, 2, False),
+    ("hintLadder", 2, 2, False),
+)
+
+# Phases that require `midMemory` or `workstation64GB` ceiling for `ThinkingBudget.enabled == true`
+# (under `companion16GB`, only `diagnosePrior`, `repairMisconception`, `transferChallenge` enable `<think>`).
+_WORKSTATION_REQUIRED_THINKING_PHASES = frozenset({
+    "concreteTrace",
+    "hintLadder",
+    "formalizeAndName",
+})
 
 _TOOL_ARCHETYPE_PHASE_MAP: Dict[str, Tuple[str, int, int]] = {
     "post_cutoff_abstention_offline": ("diagnosePrior", 0, 2),
@@ -1241,24 +1378,50 @@ def _directive_for_phase(
     )
 
 
+def _build_anti_forgetting_scenarios(count: int, *, start_index: int = 0) -> List[ScenarioSpec]:
+    """Build direct zero-tool STEM/coding/math/logic Q&A scenarios for anti-forgetting."""
+    if count <= 0:
+        return []
+    domains = sorted(ANTI_FORGETTING_TOPICS.keys())
+    scenarios: List[ScenarioSpec] = []
+    for i in range(count):
+        domain = domains[(i + start_index) % len(domains)]
+        topics = ANTI_FORGETTING_TOPICS[domain]
+        topic = topics[((i + start_index) // len(domains)) % len(topics)]
+        scenario_id = f"af-{start_index + i + 1:04d}"
+        scenarios.append(ScenarioSpec(
+            scenario_id=scenario_id,
+            slice_name="anti_forgetting",
+            pillar_or_domain=domain,
+            topic=topic,
+            anchor_domains=[],
+            learner_profile={},
+            target_turns=2,
+            scenario_directive=(
+                "Answer directly and concisely in plain text with an explicit final value, "
+                "zero tools, no `<think>` block, and no tutoring scaffolding."
+            ),
+            requires_code_verification=False,
+            starting_phase="directQA",
+            starting_hint_rung=0,
+            concept_mastery=1.0,
+        ))
+    return scenarios
+
+
 def build_scenario_plan(
     total_count: int = 1350,
     *,
     seed: int = 42,
+    focus: str = "balanced",
 ) -> List[ScenarioSpec]:
-    """Build deterministic scenario plan aligned with all 10 Swift PedagogicalPhases & budgets."""
+    """Build deterministic scenario plan aligned with Swift PedagogicalPhases & focus mode."""
     if total_count <= 0:
         raise ValueError("total_count must be > 0")
+    if focus not in VALID_FOCUS_MODES:
+        raise ValueError(f"Unknown focus '{focus}'; expected one of {VALID_FOCUS_MODES}")
 
     _ = random.Random(seed)
-    n_cs = max(1, int(round(total_count * (800.0 / 1350.0))))
-    n_general = max(1, int(round(total_count * (400.0 / 1350.0)))) if total_count >= 2 else 0
-    n_tool = max(0, total_count - n_cs - n_general)
-    if total_count >= 3 and n_tool == 0:
-        n_tool = 1
-        n_cs -= 1
-
-    scenarios: List[ScenarioSpec] = []
     cs_pillars = sorted(CS_PILLAR_TOPICS.keys())
     general_domains = sorted(GENERAL_DOMAIN_TOPICS.keys())
     code_pillars = frozenset({
@@ -1268,6 +1431,133 @@ def build_scenario_plan(
         "databases_and_wal",
         "security_and_cryptography",
     })
+
+    if focus == "anti-forgetting":
+        return _build_anti_forgetting_scenarios(total_count)
+
+    if focus == "enabled-thinking":
+        n_cs = max(1, int(round(total_count * 0.65)))
+        n_general = max(0, total_count - n_cs)
+        scenarios: List[ScenarioSpec] = []
+        for i in range(n_cs):
+            pillar = cs_pillars[i % len(cs_pillars)]
+            topics = CS_PILLAR_TOPICS[pillar]
+            topic = topics[(i // len(cs_pillars)) % len(topics)]
+            starting_phase, starting_rung, turns, allow_code = _ENABLED_THINKING_PHASE_SCHEDULE[
+                i % len(_ENABLED_THINKING_PHASE_SCHEDULE)
+            ]
+            anchors = list(ANCHOR_DOMAIN_POOL[i % len(ANCHOR_DOMAIN_POOL)])
+            profile = copy.deepcopy(LEARNER_PROFILES[i % len(LEARNER_PROFILES)])
+            profile["anchor_domains"] = anchors
+            if starting_phase == "transferChallenge":
+                profile["effective_analogies"] = [
+                    f"{pillar.replace('_', ' ')}: anchored via {anchors[0]} (breaks down at low-level hardware boundaries)"
+                ]
+
+            scenario_id = f"ethink-cs-{i + 1:04d}"
+            needs_code = allow_code and (pillar in code_pillars)
+            concept_mastery = 0.85 if starting_phase == "transferChallenge" else 0.25
+            consecutive_errors = 1 if starting_phase in ("hintLadder", "repairMisconception") else 0
+            last_confidence = 3 if starting_phase == "repairMisconception" else (2 if starting_phase == "hintLadder" else None)
+            misconceptions = (
+                _build_misconceptions_for_scenario(scenario_id, topic, pillar)
+                if starting_phase == "repairMisconception"
+                else []
+            )
+            ceiling_override = (
+                "workstation64GB"
+                if starting_phase in _WORKSTATION_REQUIRED_THINKING_PHASES
+                else None
+            )
+            scenarios.append(ScenarioSpec(
+                scenario_id=scenario_id,
+                slice_name="deep_cs",
+                pillar_or_domain=pillar,
+                topic=topic,
+                anchor_domains=anchors,
+                learner_profile=profile,
+                target_turns=turns,
+                scenario_directive=_directive_for_phase(
+                    starting_phase,
+                    starting_rung,
+                    anchor_domains=anchors,
+                    requires_code=needs_code,
+                ),
+                requires_code_verification=needs_code,
+                starting_phase=starting_phase,
+                starting_hint_rung=starting_rung,
+                concept_mastery=concept_mastery,
+                consecutive_errors=consecutive_errors,
+                last_confidence=last_confidence,
+                unresolved_misconceptions=misconceptions,
+                thinking_ceiling_override=ceiling_override,
+            ))
+
+        for i in range(n_general):
+            domain = general_domains[i % len(general_domains)]
+            topics = GENERAL_DOMAIN_TOPICS[domain]
+            topic = topics[(i // len(general_domains)) % len(topics)]
+            starting_phase, starting_rung, turns, _ = _ENABLED_THINKING_PHASE_SCHEDULE[
+                (i + 3) % len(_ENABLED_THINKING_PHASE_SCHEDULE)
+            ]
+            anchors = list(ANCHOR_DOMAIN_POOL[(i * 2) % len(ANCHOR_DOMAIN_POOL)])
+            profile = copy.deepcopy(LEARNER_PROFILES[(i + 1) % len(LEARNER_PROFILES)])
+            profile["anchor_domains"] = anchors
+            if starting_phase == "transferChallenge":
+                profile["effective_analogies"] = [
+                    f"{domain}: anchored via {anchors[0]} (breaks down when scale assumptions change)"
+                ]
+
+            scenario_id = f"ethink-gen-{i + 1:04d}"
+            concept_mastery = 0.85 if starting_phase == "transferChallenge" else 0.25
+            consecutive_errors = 1 if starting_phase in ("hintLadder", "repairMisconception") else 0
+            last_confidence = 3 if starting_phase == "repairMisconception" else (2 if starting_phase == "hintLadder" else None)
+            misconceptions = (
+                _build_misconceptions_for_scenario(scenario_id, topic, domain)
+                if starting_phase == "repairMisconception"
+                else []
+            )
+            ceiling_override = (
+                "workstation64GB"
+                if starting_phase in _WORKSTATION_REQUIRED_THINKING_PHASES
+                else None
+            )
+            scenarios.append(ScenarioSpec(
+                scenario_id=scenario_id,
+                slice_name="general_complex",
+                pillar_or_domain=domain,
+                topic=topic,
+                anchor_domains=anchors,
+                learner_profile=profile,
+                target_turns=turns,
+                scenario_directive=_directive_for_phase(
+                    starting_phase,
+                    starting_rung,
+                    anchor_domains=anchors,
+                    requires_code=False,
+                ),
+                requires_code_verification=False,
+                starting_phase=starting_phase,
+                starting_hint_rung=starting_rung,
+                concept_mastery=concept_mastery,
+                consecutive_errors=consecutive_errors,
+                last_confidence=last_confidence,
+                unresolved_misconceptions=misconceptions,
+                thinking_ceiling_override=ceiling_override,
+            ))
+        return scenarios
+
+    # Balanced mode: preserve full 10-phase tutoring plan (~90%) + ~10% direct anti-forgetting Q&A slice.
+    n_anti_forgetting = max(1, int(round(total_count * 0.10))) if total_count >= 10 else 0
+    tutor_total = total_count - n_anti_forgetting
+    n_cs = max(1, int(round(tutor_total * (800.0 / 1350.0))))
+    n_general = max(1, int(round(tutor_total * (400.0 / 1350.0)))) if tutor_total >= 2 else 0
+    n_tool = max(0, tutor_total - n_cs - n_general)
+    if tutor_total >= 3 and n_tool == 0:
+        n_tool = 1
+        n_cs -= 1
+
+    scenarios = []
 
     for i in range(n_cs):
         pillar = cs_pillars[i % len(cs_pillars)]
@@ -1404,7 +1694,22 @@ def build_scenario_plan(
             last_confidence=last_confidence,
         ))
 
+    if n_anti_forgetting > 0:
+        scenarios.extend(_build_anti_forgetting_scenarios(n_anti_forgetting))
+
     return scenarios
+
+
+def _scenario_turn0_thinking_enabled(scenario: ScenarioSpec) -> bool:
+    if scenario.slice_name == "anti_forgetting" or scenario.starting_phase not in PEDAGOGICAL_PHASES:
+        return False
+    directive = compute_thinking_directive(
+        scenario.starting_phase,
+        hint_rung=scenario.starting_hint_rung,
+        ceiling=_thinking_ceiling_for_scenario(scenario),
+        depth_target=str(scenario.learner_profile.get("depth_target", "engineeringImplementation")),
+    )
+    return bool(directive.get("enabled", False))
 
 
 def summarize_scenario_plan(scenarios: Sequence[ScenarioSpec]) -> Dict[str, Any]:
@@ -1412,14 +1717,21 @@ def summarize_scenario_plan(scenarios: Sequence[ScenarioSpec]) -> Dict[str, Any]
     cs_pillar_counts = Counter(s.pillar_or_domain for s in scenarios if s.slice_name == "deep_cs")
     general_counts = Counter(s.pillar_or_domain for s in scenarios if s.slice_name == "general_complex")
     tool_counts = Counter(s.pillar_or_domain for s in scenarios if s.slice_name == "tool_and_freshness")
+    anti_forgetting_counts = Counter(s.pillar_or_domain for s in scenarios if s.slice_name == "anti_forgetting")
     anchor_counts = Counter(anchor for s in scenarios for anchor in s.anchor_domains)
-    phase_counts = Counter(s.starting_phase for s in scenarios)
+    phase_counts = Counter(s.starting_phase for s in scenarios if s.starting_phase in PEDAGOGICAL_PHASES)
     hint_rung_counts = Counter(str(s.starting_hint_rung) for s in scenarios if s.starting_phase == "hintLadder")
     budget_counts = Counter(
         normalize_cognitive_budget(s.learner_profile.get("cognitive_budget", "balanced"))
         for s in scenarios
+        if s.slice_name != "anti_forgetting"
     )
-    visual_count = sum(1 for s in scenarios if PEDAGOGICAL_PHASES[s.starting_phase]["requires_visual_artifact"])
+    visual_count = sum(
+        1
+        for s in scenarios
+        if PEDAGOGICAL_PHASES.get(s.starting_phase, {}).get("requires_visual_artifact", False)
+    )
+    thinking_enabled_count = sum(1 for s in scenarios if _scenario_turn0_thinking_enabled(s))
     turn_counts = Counter(str(s.target_turns) for s in scenarios)
     return {
         "total_scenarios": len(scenarios),
@@ -1427,10 +1739,13 @@ def summarize_scenario_plan(scenarios: Sequence[ScenarioSpec]) -> Dict[str, Any]
         "cs_pillars": dict(sorted(cs_pillar_counts.items())),
         "general_domains": dict(sorted(general_counts.items())),
         "tool_and_freshness_archetypes": dict(sorted(tool_counts.items())),
+        "anti_forgetting_domains": dict(sorted(anti_forgetting_counts.items())),
+        "anti_forgetting_scenarios": sum(anti_forgetting_counts.values()),
         "anchor_domains": dict(sorted(anchor_counts.items())),
         "starting_phases": dict(sorted(phase_counts.items())),
         "hint_rungs": dict(sorted(hint_rung_counts.items())),
         "cognitive_budgets": dict(sorted(budget_counts.items())),
+        "thinking_enabled_scenarios": thinking_enabled_count,
         "visual_vs_non_visual": {
             "visual": visual_count,
             "non_visual": len(scenarios) - visual_count,
@@ -1914,6 +2229,8 @@ def _phase_step_for_turn(scenario: ScenarioSpec, turn_idx: int) -> Dict[str, Any
 
 def _thinking_ceiling_for_scenario(scenario: ScenarioSpec) -> str:
     """Match ThinkingBudgetController's `companion16GB` profile on ~60–65% of scenarios."""
+    if scenario.thinking_ceiling_override in ("companion16GB", "midMemory", "workstation64GB"):
+        return scenario.thinking_ceiling_override
     if scenario.requires_code_verification:
         return "workstation64GB"
     budget = normalize_cognitive_budget(scenario.learner_profile.get("cognitive_budget", "balanced"))
@@ -1957,18 +2274,33 @@ def _estimate_draft_tokens(
 
 
 def _compact_think_text(think_inner: str, *, max_words: int = TARGET_DRAFT_THINK_WORDS) -> str:
-    """Extract one crisp complete sentence (<= max_words) from verbose `<think>` prose, or ''."""
+    """Compact `<think>` prose to `<= max_words` without ever returning empty for non-empty input."""
     cleaned = " ".join(line.strip() for line in think_inner.splitlines() if line.strip())
     if not cleaned:
         return ""
-    if len(cleaned.split()) <= max_words:
+    words_all = cleaned.split()
+    if len(words_all) <= max_words:
         return cleaned
     sentences = [s.strip() for s in _ABBREV_SAFE_SENTENCE_SPLIT_RE.split(cleaned) if s.strip()]
     for sentence in sentences:
         words = sentence.split()
         if 3 <= len(words) <= max_words and sentence[-1] in ".!?":
             return sentence
-    return ""
+
+    # Fallback when no individual sentence is <= max_words (e.g. a single long run-on sentence):
+    # prefer a clean clause break within `max_words`, otherwise cleanly cap at `max_words`.
+    prefix_words = words_all[:max_words]
+    min_clause_words = max(3, max_words // 2)
+    for split_idx in range(len(prefix_words) - 1, min_clause_words - 1, -1):
+        if prefix_words[split_idx].endswith((".", "!", "?", ";", ":", ",")):
+            prefix_words = prefix_words[: split_idx + 1]
+            break
+    compacted = " ".join(prefix_words).rstrip(" ,;:-—–(").strip()
+    if not compacted:
+        compacted = " ".join(words_all[:max_words]).strip()
+    if compacted and compacted[-1] not in ".!?":
+        compacted += "."
+    return compacted
 
 
 def _normalize_saved_think_block(
@@ -1979,15 +2311,27 @@ def _normalize_saved_think_block(
     prior_messages: Optional[Sequence[Dict[str, Any]]] = None,
     max_seq_tokens: int = DEFAULT_MAX_SEQ_TOKENS,
     tokenizer: Any = None,
-) -> str:
-    """Strip `<think>` on non-thinking turns and compact/strip bloated or over-budget `<think>` blocks."""
+) -> Optional[str]:
+    """Normalize `<think>` blocks strictly aligned with `ThinkingBudget.enabled`.
+
+    - When `allow_thinking=False`: strips all `<think>...</think>` blocks.
+    - When `allow_thinking=True`: NEVER strips `<think>...</think>` to empty!
+      Returns `None` if `raw` lacks a closed non-empty `</think>` block (so callers
+      reject pre-judge as `missing_think_block_when_enabled` instead of emitting a
+      poisoned no-think record). Compacts overly long `<think>` to `<= 35` words, and
+      if total tokens exceed `max_seq_tokens` (`2560`), compacts to `<= 20` words while
+      ALWAYS preserving a balanced `<think>...</think>` block so `validate_dataset.py`
+      can cleanly filter over-length records without corrupting `enabled: true` format.
+    """
     raw = tutor_content.strip()
     if not raw:
-        return raw
+        return None if allow_thinking else raw
 
     visible = strip_thinking_blocks(raw)
     if not visible:
-        # Preserve think-only output so downstream `empty_visible_prose` checks still reject it.
+        if allow_thinking and "</think>" not in raw.lower():
+            return None
+        # Preserve closed think-only output so downstream `empty_visible_prose` checks still reject it.
         return raw
 
     if not allow_thinking:
@@ -1997,7 +2341,7 @@ def _normalize_saved_think_block(
     open_idx = lower.find("<think>")
     close_idx = lower.find("</think>")
     if close_idx == -1:
-        return visible
+        return None
 
     if open_idx != -1 and open_idx < close_idx:
         raw_think = raw[open_idx + len("<think>") : close_idx]
@@ -2006,13 +2350,13 @@ def _normalize_saved_think_block(
 
     original_think_inner = re.sub(r"</?think>", "", raw_think, flags=re.IGNORECASE).strip()
     if not original_think_inner:
-        return visible
+        return None
 
     think_inner = original_think_inner
     if len(think_inner.split()) > max_think_words:
-        think_inner = _compact_think_text(original_think_inner, max_words=TARGET_DRAFT_THINK_WORDS)
+        think_inner = _compact_think_text(original_think_inner, max_words=max_think_words)
         if not think_inner:
-            return visible
+            return None
 
     candidate = f"<think>\n{think_inner}\n</think>\n{visible}"
     if prior_messages is not None and max_seq_tokens > 0:
@@ -2021,18 +2365,13 @@ def _normalize_saved_think_block(
             tokenizer=tokenizer,
         )
         if tok_len > max_seq_tokens:
-            compacted = _compact_think_text(original_think_inner, max_words=min(25, TARGET_DRAFT_THINK_WORDS))
-            if compacted and compacted != think_inner:
-                candidate_compact = f"<think>\n{compacted}\n</think>\n{visible}"
-                if (
-                    _estimate_draft_tokens(
-                        list(prior_messages) + [{"role": "assistant", "content": candidate_compact}],
-                        tokenizer=tokenizer,
-                    )
-                    <= max_seq_tokens
-                ):
-                    return candidate_compact
-            return visible
+            compacted = _compact_think_text(
+                original_think_inner,
+                max_words=min(COMPACT_OVERBUDGET_THINK_WORDS, max_think_words),
+            )
+            if compacted:
+                return f"<think>\n{compacted}\n</think>\n{visible}"
+            return candidate
 
     return candidate
 
@@ -2199,8 +2538,9 @@ def _drafting_system_messages(
         else "Do NOT add an extra quiz question (`requires_check_in_question: false`)."
     )
     think_rule = (
-        f"If emitting `<think>...</think>`, keep internal reasoning strictly <= {TARGET_DRAFT_THINK_WORDS} words "
-        "(1–2 crisp sentences max); never write long `<think>` essays, and never include `<think>` prose on tool-call turns."
+        f"REQUIRED: emit a concise, closed `<think>...</think>` block (strictly <= {TARGET_DRAFT_THINK_WORDS} words, "
+        "1–2 crisp sentences max) BEFORE your final learner-facing reply; never write long `<think>` essays, "
+        "and never include `<think>` prose on tool-call turns."
         if enable_thinking
         else "Do NOT emit `<think>` blocks on this turn; respond directly."
     )
@@ -2326,6 +2666,71 @@ def _has_excessive_consecutive_tool_rounds(
     return False
 
 
+def _draft_anti_forgetting_qa(
+    scenario: ScenarioSpec,
+    client: Any,
+    *,
+    generator_model: str,
+    max_words: int = 150,
+    rejection_stats: Optional[Dict[str, int]] = None,
+) -> Optional[List[Dict[str, Any]]]:
+    """Draft one concise direct STEM/coding Q&A turn (zero tools, enable_thinking=False, ~250-350 tokens)."""
+    question_prompt = ANTI_FORGETTING_QUESTION_PROMPT_TEMPLATE.format(
+        domain=scenario.pillar_or_domain.replace("_", " "),
+        topic=scenario.topic,
+        scenario_id=scenario.scenario_id,
+    )
+    q_kwargs: Dict[str, Any] = {
+        "model": generator_model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Generate one self-contained, concrete STEM/CS question with a unique plain-text answer. "
+                    "Return ONLY the question in 1-2 sentences (<= 45 words)."
+                ),
+            },
+            {"role": "user", "content": question_prompt},
+        ],
+        "temperature": 0.8,
+        "max_tokens": 96,
+    }
+    if getattr(client, "supports_thinking_toggle", False):
+        q_kwargs["enable_thinking"] = False
+    q_reply = client.chat(**q_kwargs)
+    question_text = strip_thinking_blocks(str(q_reply.get("content") or "")).strip()
+    if not question_text:
+        return None
+
+    ans_messages: List[Dict[str, Any]] = [
+        {"role": "system", "content": ANTI_FORGETTING_SYSTEM_PROMPT},
+        {"role": "user", "content": question_text},
+    ]
+    a_kwargs: Dict[str, Any] = {
+        "model": generator_model,
+        "messages": ans_messages,
+        "temperature": 0.25,
+        "max_tokens": 256,
+    }
+    if getattr(client, "supports_thinking_toggle", False):
+        a_kwargs["enable_thinking"] = False
+    a_reply = client.chat(**a_kwargs)
+    if a_reply.get("tool_calls"):
+        if rejection_stats is not None:
+            rejection_stats["unexpected_tool_call_in_anti_forgetting"] = (
+                rejection_stats.get("unexpected_tool_call_in_anti_forgetting", 0) + 1
+            )
+        return None
+    answer_text = strip_thinking_blocks(str(a_reply.get("content") or "")).strip()
+    if not answer_text:
+        return None
+    if count_prose_words(answer_text) > max_words:
+        if rejection_stats is not None:
+            rejection_stats["word_ceiling_exceeded"] = rejection_stats.get("word_ceiling_exceeded", 0) + 1
+        return None
+    return ans_messages + [{"role": "assistant", "content": answer_text}]
+
+
 def draft_roleplay_dialogue(
     scenario: ScenarioSpec,
     client: Any,
@@ -2338,6 +2743,14 @@ def draft_roleplay_dialogue(
     rejection_stats: Optional[Dict[str, int]] = None,
 ) -> Optional[List[Dict[str, Any]]]:
     """Run Master Tutor <-> Simulated Learner roleplay aligned 100% with Swift PromptCompiler."""
+    if scenario.slice_name == "anti_forgetting":
+        return _draft_anti_forgetting_qa(
+            scenario,
+            client,
+            generator_model=generator_model,
+            max_words=min(max_words, 150),
+            rejection_stats=rejection_stats,
+        )
     _ = max_words
     tutor_messages: List[Dict[str, Any]] = [
         {"role": "system", "content": _build_tutor_system_prompt(scenario)},
@@ -2405,6 +2818,7 @@ def draft_roleplay_dialogue(
         tool_rounds_used = 0
         emitted_visual_this_exchange = False
         retried_missing_visual = False
+        retried_missing_or_truncated_think = False
         extra_drafting_reminder: Optional[str] = None
 
         while True:
@@ -2419,6 +2833,8 @@ def draft_roleplay_dialogue(
                 extra_reminder=extra_drafting_reminder,
             )
             thinking_max_tokens = 896 if scenario.requires_code_verification else 768
+            if retried_missing_or_truncated_think and effective_enable_thinking:
+                thinking_max_tokens = max(thinking_max_tokens, 1024)
             tutor_kwargs: Dict[str, Any] = {
                 "model": generator_model,
                 "messages": request_messages,
@@ -2436,13 +2852,14 @@ def draft_roleplay_dialogue(
             raw_tool_calls = tutor_reply.get("tool_calls") if allow_more_tools else None
             tutor_content = str(tutor_reply.get("content") or "")
 
-            # If thinking output was truncated before `</think>`, retry cleanly without thinking.
+            # On disabled-thinking turns only: if accidental `<think>` got truncated before `</think>`,
+            # retry cleanly with thinking off. On `enabled: true` turns we NEVER flip thinking off!
             if (
-                "<think>" in tutor_content
-                and "</think>" not in tutor_content
+                not effective_enable_thinking
+                and "<think>" in tutor_content.lower()
+                and "</think>" not in tutor_content.lower()
                 and getattr(client, "supports_thinking_toggle", False)
             ):
-                effective_enable_thinking = False
                 retry_kwargs = dict(tutor_kwargs)
                 retry_kwargs["enable_thinking"] = False
                 retry_kwargs["max_tokens"] = 640
@@ -2520,6 +2937,30 @@ def draft_roleplay_dialogue(
                     )
                 return None
 
+            # On `enabled: true` turns, EVERY final prose reply MUST carry a closed non-empty `<think>...</think>`
+            # followed by non-empty visible learner-facing prose. If truncated, omitted, or think-only,
+            # nudge ONCE while keeping `enable_thinking=True`; never save a poisoned or empty-prose turn!
+            if effective_enable_thinking and (
+                not has_closed_nonempty_think_block(tutor_content)
+                or not strip_thinking_blocks(tutor_content)
+            ):
+                if not retried_missing_or_truncated_think:
+                    retried_missing_or_truncated_think = True
+                    extra_drafting_reminder = (
+                        "CRITICAL RETRY: `Thinking Budget` has `enabled: true`, so you MUST emit a concise, "
+                        f"closed `<think>...</think>` block (strictly <= {TARGET_DRAFT_THINK_WORDS} words, 1 crisp sentence), "
+                        "close `</think>` immediately, and then write your non-empty learner-facing reply."
+                    )
+                    continue
+                if rejection_stats is not None:
+                    reason_key = (
+                        "empty_visible_prose"
+                        if has_closed_nonempty_think_block(tutor_content)
+                        else "missing_think_block_when_enabled"
+                    )
+                    rejection_stats[reason_key] = rejection_stats.get(reason_key, 0) + 1
+                return None
+
             if not tutor_content.strip():
                 return None
 
@@ -2572,9 +3013,9 @@ def draft_roleplay_dialogue(
                 if tightened_text and count_prose_words(tightened_text) <= effective_turn_max_words:
                     tutor_content = f"{think_prefix}\n{tightened_text}" if think_prefix else tightened_text
 
-            # Compact/strip verbose or over-budget `<think>` blocks so 9B/4B never train on `<think>` essays.
+            # Normalize `<think>` blocks cleanly: strip when disabled, compact (never drop!) when enabled.
             active_tokenizer = getattr(client, "active_tokenizer", None)
-            tutor_content = _normalize_saved_think_block(
+            normalized_content = _normalize_saved_think_block(
                 tutor_content,
                 allow_thinking=effective_enable_thinking,
                 max_think_words=MAX_SAVED_THINK_WORDS,
@@ -2582,6 +3023,19 @@ def draft_roleplay_dialogue(
                 max_seq_tokens=max_seq_tokens,
                 tokenizer=active_tokenizer,
             )
+            if normalized_content is None:
+                if rejection_stats is not None:
+                    rejection_stats["missing_think_block_when_enabled"] = (
+                        rejection_stats.get("missing_think_block_when_enabled", 0) + 1
+                    )
+                return None
+            if not strip_thinking_blocks(normalized_content):
+                if rejection_stats is not None:
+                    rejection_stats["empty_visible_prose"] = (
+                        rejection_stats.get("empty_visible_prose", 0) + 1
+                    )
+                return None
+            tutor_content = normalized_content
 
             tutor_messages.append({"role": "assistant", "content": tutor_content})
             final_tutor_text = tutor_content
@@ -2612,21 +3066,34 @@ def judge_and_finalize_dialogue(
         if rejection_stats is not None:
             rejection_stats[reason] = rejection_stats.get(reason, 0) + 1
 
-    if _has_excessive_consecutive_tool_rounds(
-        tutor_messages,
-        max_rounds=_max_tool_rounds_for_scenario(scenario),
-    ):
-        _bump("excessive_tool_rounds")
-        return None
+    is_anti_forgetting = scenario.slice_name == "anti_forgetting"
+    if is_anti_forgetting:
+        for msg in tutor_messages:
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("tool_calls") or msg.get("role") == "tool":
+                _bump("unexpected_tool_call_in_anti_forgetting")
+                return None
+            if msg.get("role") == "assistant" and contains_think_tags(str(msg.get("content") or "")):
+                _bump("unexpected_think_block_when_disabled")
+                return None
+    else:
+        if _has_excessive_consecutive_tool_rounds(
+            tutor_messages,
+            max_rounds=_max_tool_rounds_for_scenario(scenario),
+        ):
+            _bump("excessive_tool_rounds")
+            return None
 
-    if _missing_required_emit_visual_artifact_tool(tutor_messages):
-        _bump("missing_emit_visual_artifact_tool")
-        return None
+        if _missing_required_emit_visual_artifact_tool(tutor_messages):
+            _bump("missing_emit_visual_artifact_tool")
+            return None
 
     # Fast deterministic pre-validation BEFORE spending 27B GPU time judging invalid drafts!
+    # Also enforces `missing_think_block_when_enabled` and `unexpected_think_block_when_disabled`
+    # on every final prose assistant turn whose `<endymion_turn_context>` declares `### Thinking Budget`.
     preliminary_record: Dict[str, Any] = {
         "messages": tutor_messages,
-        "tools": copy.deepcopy(list(OFFLINE_ENDYMION_TOOL_SCHEMAS)),
         "metadata": {
             "scenario_id": scenario.scenario_id,
             "license": "Apache-2.0",
@@ -2642,10 +3109,15 @@ def judge_and_finalize_dialogue(
             "compiler_verified": bool(verify_code),
         },
     }
+    if is_anti_forgetting:
+        preliminary_record["metadata"]["disable_tools"] = True
+    else:
+        preliminary_record["tools"] = copy.deepcopy(list(OFFLINE_ENDYMION_TOOL_SCHEMAS))
+
     pre_loaded = LoadedRecord(split="synthetic", source_file="<generated>", line_number=1, raw=preliminary_record, is_gold=False)
     pre_issues, _, _, _, pre_code_failed = validate_record(
         pre_loaded,
-        max_words=max_words,
+        max_words=min(max_words, 160) if is_anti_forgetting else max_words,
         strict_provenance=True,
         strict_tools=True,
         verify_code=verify_code,
@@ -2653,19 +3125,44 @@ def judge_and_finalize_dialogue(
     if pre_issues or pre_code_failed > 0:
         if pre_code_failed > 0:
             _bump("code_verify_failed")
+        elif any(i.code == "missing_think_block_when_enabled" for i in pre_issues):
+            _bump("missing_think_block_when_enabled")
+        elif any(i.code == "unexpected_think_block_when_disabled" for i in pre_issues):
+            _bump("unexpected_think_block_when_disabled")
         elif any(i.code == "word_ceiling_exceeded" for i in pre_issues):
             _bump("word_ceiling_exceeded")
         else:
             _bump(f"validation:{pre_issues[0].code}" if pre_issues else "validation_other")
         return None
 
-    judge_prompt = BLIND_JUDGE_PROMPT_TEMPLATE.format(
-        topic=scenario.topic,
-        slice_name=scenario.slice_name,
-        pillar_or_domain=scenario.pillar_or_domain,
-        anchor_domains=", ".join(scenario.anchor_domains) if scenario.anchor_domains else "Everyday Systems",
-        dialogue_json=json.dumps(tutor_messages, ensure_ascii=False, indent=2),
-    )
+    if is_anti_forgetting:
+        judge_prompt = ANTI_FORGETTING_JUDGE_PROMPT_TEMPLATE.format(
+            topic=scenario.topic,
+            pillar_or_domain=scenario.pillar_or_domain,
+            dialogue_json=json.dumps(tutor_messages, ensure_ascii=False, indent=2),
+        )
+        score_keys: Tuple[str, ...] = (
+            "technical_accuracy",
+            "conciseness_and_clarity",
+            "plain_text_final_answer",
+            "no_unrequested_scaffolding",
+        )
+    else:
+        judge_prompt = BLIND_JUDGE_PROMPT_TEMPLATE.format(
+            topic=scenario.topic,
+            slice_name=scenario.slice_name,
+            pillar_or_domain=scenario.pillar_or_domain,
+            anchor_domains=", ".join(scenario.anchor_domains) if scenario.anchor_domains else "Everyday Systems",
+            dialogue_json=json.dumps(tutor_messages, ensure_ascii=False, indent=2),
+        )
+        score_keys = (
+            "technical_accuracy",
+            "cognitive_load_discipline",
+            "dual_coding_quality",
+            "hint_ladder_fidelity",
+            "analogy_and_boundary_quality",
+            "tool_and_grounding_hygiene",
+        )
     judge_kwargs: Dict[str, Any] = {
         "model": judge_model,
         "messages": [{"role": "user", "content": judge_prompt}],
@@ -2681,14 +3178,6 @@ def judge_and_finalize_dialogue(
         _bump("judge_json_parse")
         return None
 
-    score_keys = (
-        "technical_accuracy",
-        "cognitive_load_discipline",
-        "dual_coding_quality",
-        "hint_ladder_fidelity",
-        "analogy_and_boundary_quality",
-        "tool_and_grounding_hygiene",
-    )
     scores = [float(rubric[k]) for k in score_keys if isinstance(rubric.get(k), (int, float))]
     avg_score = (sum(scores) / len(scores)) if scores else 0.0
     if not rubric.get("pass") or avg_score < min_judge_avg:
@@ -2754,7 +3243,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--count",
         type=int,
         default=1350,
-        help="Number of synthetic scenarios to plan/generate (default: 1350 = 800 CS + 400 general + 150 tool/freshness).",
+        help="Number of synthetic scenarios to plan/generate (default: 1350 = ~90%% 10-phase tutoring + ~10%% anti-forgetting Q&A).",
+    )
+    parser.add_argument(
+        "--focus",
+        choices=VALID_FOCUS_MODES,
+        default="balanced",
+        help=(
+            "Scenario distribution focus: 'balanced' (default 10-phase tutoring + ~10%% direct STEM anti-forgetting Q&A), "
+            "'enabled-thinking' (100%% ThinkingBudget enabled:true phases), or "
+            "'anti-forgetting' (100%% direct zero-tool STEM/coding Q&A)."
+        ),
     )
     parser.add_argument(
         "--backend",
@@ -2844,12 +3343,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"Contract Error: {err}", file=sys.stderr)
         return 2
 
-    scenarios = build_scenario_plan(total_count=args.count, seed=args.seed)
+    scenarios = build_scenario_plan(total_count=args.count, seed=args.seed, focus=args.focus)
     plan_summary = summarize_scenario_plan(scenarios)
 
     if args.dry_run:
         payload = {
             "dry_run": True,
+            "focus": args.focus,
             "license": "Apache-2.0",
             "source": "qwen35_selfplay",
             "backend": args.backend,
@@ -2868,6 +3368,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(payload, indent=2, sort_keys=True))
         else:
             print("=== Endymion Synthetic Dataset Generator [DRY RUN] ===")
+            print(f"Focus Mode:          {args.focus}")
             print("License / Source:    Apache-2.0 / qwen35_selfplay")
             print(f"Backend:             {args.backend} ({args.base_url})")
             print(f"Generator Model:     {args.generator_model}")
@@ -2878,6 +3379,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"  Starting Phases:   {plan_summary['starting_phases']}")
             print(f"  Hint Rungs:        {plan_summary['hint_rungs']}")
             print(f"  Cognitive Budgets: {plan_summary['cognitive_budgets']}")
+            print(f"  Thinking Enabled:  {plan_summary['thinking_enabled_scenarios']}/{plan_summary['total_scenarios']}")
+            print(f"  Anti-Forgetting:   {plan_summary['anti_forgetting_scenarios']} scenarios")
             print(f"  Visual/Non-Visual: {plan_summary['visual_vs_non_visual']}")
             print(f"  CS Pillars ({len(plan_summary['cs_pillars'])}):    {plan_summary['cs_pillars']}")
             print(f"  General Domains:   {plan_summary['general_domains']}")

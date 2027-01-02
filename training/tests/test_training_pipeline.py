@@ -201,7 +201,7 @@ class TestTrainingConfigs(unittest.TestCase):
             self.assertTrue(cfg["mask_prompt"], f"{filename}: mask_prompt must be true")
             self.assertTrue(cfg["grad_checkpoint"], f"{filename}: grad_checkpoint must be true")
             self.assertEqual(cfg["num_layers"], -1, f"{filename}: must adapt all layers (-1)")
-            self.assertEqual(cfg["max_seq_length"], 2304, f"{filename}: expected M1 Max safe max_seq_length=2304")
+            self.assertEqual(cfg["max_seq_length"], 2560, f"{filename}: expected M1 Max safe max_seq_length=2560")
             self.assertEqual(cfg["save_every"], 100, f"{filename}: save_every must be 100")
 
             precision = fuse_quantize_verify.detect_base_model_precision(cfg["model"])
@@ -1441,7 +1441,7 @@ class TestValidateDataset(unittest.TestCase):
                 5 * 40 + 500,
             )
 
-    def test_max_seq_length_2304_preserves_aligned_prompt_fails_on_empty_split_and_buckets_with_tokenizer(self) -> None:
+    def test_max_seq_length_2560_preserves_aligned_prompt_fails_on_empty_split_and_buckets_with_tokenizer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             raw = Path(tmp) / "aligned.jsonl"
             out_ok = Path(tmp) / "prepared_ok"
@@ -1484,7 +1484,7 @@ class TestValidateDataset(unittest.TestCase):
                 })
             raw.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
 
-            # 1. Real aligned PromptCompiler + 7 offline tools records survive under max_seq_length=2304
+            # 1. Real aligned PromptCompiler + 7 offline tools records survive under max_seq_length=2560
             #    and emit a stderr warning when --tokenizer-path is omitted.
             out_buf = io.StringIO()
             err_buf = io.StringIO()
@@ -1497,7 +1497,7 @@ class TestValidateDataset(unittest.TestCase):
                     "--prepare-splits",
                     "--always-attach-offline-tools",
                     "--max-seq-length",
-                    "2304",
+                    "2560",
                     "--valid-ratio",
                     "0.20",
                     "--test-ratio",
@@ -1555,7 +1555,7 @@ class TestValidateDataset(unittest.TestCase):
                 out_tok,
                 valid_ratio=0.0,
                 test_ratio=0.0,
-                max_seq_length=2304,
+                max_seq_length=2560,
                 tokenizer=FixedBucketTokenizer(),
             )
             self.assertEqual(manifest_tok["splits"]["train"]["length_buckets"]["512-1024"], len(loaded_valid))
@@ -1728,6 +1728,213 @@ class TestValidateDataset(unittest.TestCase):
             strict_tools=True,
         )
         self.assertIn("undeclared_tool_call", {i.code for i in issues})
+
+    def test_thinking_budget_validation_enforces_enabled_and_disabled_think_blocks(self) -> None:
+        profile = dict(generate_synthetic.LEARNER_PROFILES[1], anchor_domains=["Cooking", "Music/Audio"])
+        sys_prompt = generate_synthetic.compile_static_prefix(profile)
+        meta = {"license": "Apache-2.0", "source": "qwen35_selfplay"}
+
+        user_enabled_visual = generate_synthetic.compile_turn_suffix(
+            "I think TLB misses always hit disk. Confidence: 3.",
+            phase="repairMisconception",
+            concept_id="cs-tlb-think",
+            budget=generate_synthetic.compute_turn_budget("repairMisconception", profile, consecutive_errors=1),
+            thinking=generate_synthetic.compute_thinking_directive("repairMisconception", ceiling="companion16GB"),
+            consecutive_errors=1,
+            last_confidence=3,
+        )
+        user_disabled = generate_synthetic.compile_turn_suffix(
+            "Ready for warm-up review.",
+            phase="warmUpReview",
+            concept_id="cs-tlb-nothink",
+            budget=generate_synthetic.compute_turn_budget("warmUpReview", profile),
+            thinking=generate_synthetic.compute_thinking_directive("warmUpReview", ceiling="companion16GB"),
+        )
+        visual_tool_pair = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_vis_think",
+                    "type": "function",
+                    "function": {
+                        "name": "emit_visual_artifact",
+                        "arguments": {"kind": "comparison_table", "title": "TLB vs Fault", "body": "| Case | Disk? |\n|---|---|\n| TLB miss | No |"},
+                    },
+                }],
+            },
+            {
+                "role": "tool",
+                "name": "emit_visual_artifact",
+                "tool_call_id": "call_vis_think",
+                "content": '{"ok": true, "rendered": true}',
+            },
+        ]
+
+        # 1. enabled: true + missing <think> -> missing_think_block_when_enabled
+        rec_missing = {
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_enabled_visual},
+                *visual_tool_pair,
+                {"role": "assistant", "content": "A TLB miss walks the page table in RAM rather than disk. What triggers disk I/O?"},
+            ],
+            "tools": list(validate_dataset.OFFLINE_ENDYMION_TOOL_SCHEMAS),
+            "metadata": meta,
+        }
+        issues_missing, *_ = validate_dataset.validate_record(
+            validate_dataset.LoadedRecord("train", "mem", 1, rec_missing),
+            strict_provenance=True,
+            strict_tools=True,
+        )
+        self.assertIn("missing_think_block_when_enabled", {i.code for i in issues_missing})
+
+        # 2. enabled: true + empty or malformed `<think>` variants -> missing_think_block_when_enabled
+        malformed_think_replies = (
+            "<think>   </think>\nA TLB miss walks RAM, not disk. What triggers disk I/O?",
+            "</think><think>x</think>\nA TLB miss walks RAM, not disk. What triggers disk I/O?",
+            "<think>a<think>b</think>\nA TLB miss walks RAM, not disk. What triggers disk I/O?",
+            "<THINK>x</THINK>\nA TLB miss walks RAM, not disk. What triggers disk I/O?",
+            "Prose <think>x</think>\nA TLB miss walks RAM, not disk. What triggers disk I/O?",
+        )
+        for offset, bad_reply in enumerate(malformed_think_replies, start=2):
+            self.assertFalse(
+                validate_dataset.has_closed_nonempty_think_block(bad_reply),
+                f"Malformed think block must be rejected: {bad_reply!r}",
+            )
+            rec_bad_think = copy.deepcopy(rec_missing)
+            rec_bad_think["messages"][-1]["content"] = bad_reply
+            issues_bad_think, *_ = validate_dataset.validate_record(
+                validate_dataset.LoadedRecord("train", "mem", offset, rec_bad_think),
+                strict_provenance=True,
+                strict_tools=True,
+            )
+            self.assertIn(
+                "missing_think_block_when_enabled",
+                {i.code for i in issues_bad_think},
+                f"Expected missing_think_block_when_enabled for {bad_reply!r}, got {issues_bad_think}",
+            )
+
+        # 3. enabled: true + tool_calls content:"" + final prose WITH closed non-empty <think>...</think> -> PASS
+        rec_enabled_ok = copy.deepcopy(rec_missing)
+        rec_enabled_ok["messages"][-1]["content"] = (
+            "<think>\nContrast TLB miss RAM walk against major page fault disk I/O.\n</think>\n"
+            "A TLB miss walks the page table in RAM rather than disk. What triggers disk I/O?"
+        )
+        issues_en_ok, *_ = validate_dataset.validate_record(
+            validate_dataset.LoadedRecord("train", "mem", 3, rec_enabled_ok),
+            strict_provenance=True,
+            strict_tools=True,
+        )
+        self.assertEqual(issues_en_ok, [], f"Valid enabled:true turn with tool_calls content:'' should pass: {issues_en_ok}")
+
+        # 4. enabled: false + <think>...</think> -> unexpected_think_block_when_disabled
+        rec_unexpected = {
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_disabled},
+                {"role": "assistant", "content": "<think>Should not think here.</think>\nQuick recall: what does the TLB cache?"},
+            ],
+            "tools": list(validate_dataset.OFFLINE_ENDYMION_TOOL_SCHEMAS),
+            "metadata": meta,
+        }
+        issues_unexp, *_ = validate_dataset.validate_record(
+            validate_dataset.LoadedRecord("train", "mem", 4, rec_unexpected),
+            strict_provenance=True,
+            strict_tools=True,
+        )
+        self.assertIn("unexpected_think_block_when_disabled", {i.code for i in issues_unexp})
+
+        # 5. enabled: false + clean prose without <think> -> PASS
+        rec_dis_ok = copy.deepcopy(rec_unexpected)
+        rec_dis_ok["messages"][-1]["content"] = "Quick recall: what does the TLB cache?"
+        issues_dis_ok, *_ = validate_dataset.validate_record(
+            validate_dataset.LoadedRecord("train", "mem", 5, rec_dis_ok),
+            strict_provenance=True,
+            strict_tools=True,
+        )
+        self.assertEqual(issues_dis_ok, [])
+
+        # 6. Legacy/Gold & anti-forgetting direct Q&A records without `### Thinking Budget` pass cleanly,
+        #    and `strip_for_mlx_lm(..., always_attach_offline_tools=True)` omits `tools` on anti-forgetting records.
+        anti_forgetting_rec = {
+            "messages": [
+                {"role": "system", "content": generate_synthetic.ANTI_FORGETTING_SYSTEM_PROMPT},
+                {"role": "user", "content": "What is 2^10 mod 7? State the final integer."},
+                {"role": "assistant", "content": "Since 2^3 = 8 = 1 (mod 7), 2^10 = (2^3)^3 * 2 = 2 (mod 7). Final answer: 2."},
+            ],
+            "metadata": {
+                "license": "Apache-2.0",
+                "source": "qwen35_selfplay",
+                "slice": "anti_forgetting",
+                "disable_tools": True,
+            },
+        }
+        issues_af, *_ = validate_dataset.validate_record(
+            validate_dataset.LoadedRecord("train", "mem", 6, anti_forgetting_rec),
+            strict_provenance=True,
+            strict_tools=True,
+        )
+        self.assertEqual(issues_af, [], f"Anti-forgetting direct Q&A record must pass strict validation: {issues_af}")
+
+        stripped_af = validate_dataset.strip_for_mlx_lm(anti_forgetting_rec, always_attach_offline_tools=True)
+        self.assertNotIn("tools", stripped_af, "Anti-forgetting record must keep zero tools even with always_attach_offline_tools=True")
+        self.assertNotIn("metadata", stripped_af)
+
+        # Even if `tools` were pre-attached on a record with `metadata.disable_tools: True`, `strip_for_mlx_lm` strips them!
+        preattached_disabled = copy.deepcopy(anti_forgetting_rec)
+        preattached_disabled["tools"] = list(validate_dataset.OFFLINE_ENDYMION_TOOL_SCHEMAS)
+        stripped_preattached = validate_dataset.strip_for_mlx_lm(preattached_disabled, always_attach_offline_tools=True)
+        self.assertNotIn("tools", stripped_preattached, "disable_tools=True must strip pre-attached tools")
+
+        # Also verify multi-turn anti-forgetting prefixes preserve zero tools through `prepare_splits`
+        # alongside tutoring records that keep 7 offline tools, AND pass CLI `--data-dir --strict-tools` re-validation!
+        with tempfile.TemporaryDirectory() as tmp:
+            mixed_dir = Path(tmp) / "prepared_mixed"
+            af_multi = copy.deepcopy(anti_forgetting_rec)
+            af_multi["messages"].extend([
+                {"role": "user", "content": "What about 2^11 mod 7?"},
+                {"role": "assistant", "content": "Multiply 2 by 2 mod 7. Final answer: 4."},
+            ])
+            loaded_mixed = [
+                validate_dataset.LoadedRecord("train", "mem", 1, rec_enabled_ok),
+                validate_dataset.LoadedRecord("train", "mem", 2, af_multi),
+            ]
+            validate_dataset.prepare_splits(
+                loaded_mixed,
+                mixed_dir,
+                valid_ratio=0.0,
+                test_ratio=0.0,
+                expand_prefixes=True,
+                always_attach_offline_tools=True,
+                max_seq_length=2560,
+            )
+            written = [
+                json.loads(line)
+                for line in (mixed_dir / "train.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            af_written = [w for w in written if w["messages"][0]["content"] == generate_synthetic.ANTI_FORGETTING_SYSTEM_PROMPT]
+            tutor_written = [w for w in written if w["messages"][0]["content"] == sys_prompt]
+            self.assertEqual(len(af_written), 2)
+            self.assertTrue(all("tools" not in w and "metadata" not in w for w in af_written))
+            self.assertTrue(all(len(w.get("tools") or []) == 7 and "metadata" not in w for w in tutor_written))
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_mixed = validate_dataset.main(["--data-dir", str(mixed_dir), "--strict-tools"])
+            self.assertEqual(rc_mixed, 0, "Mixed tutoring + anti-forgetting prepared splits must pass --data-dir --strict-tools")
+
+        legacy_gold_no_budget = {
+            "messages": [
+                {"role": "user", "content": "Explain TLB misses briefly."},
+                {"role": "assistant", "content": "A TLB miss walks the page table in RAM. Ready to trace one?"},
+            ],
+        }
+        issues_gold, *_ = validate_dataset.validate_record(
+            validate_dataset.LoadedRecord("gold_0", "mem", 7, legacy_gold_no_budget, is_gold=True),
+            strict_provenance=True,
+            strict_tools=True,
+        )
+        self.assertEqual(issues_gold, [])
 
 
 class TestGenerateSynthetic(unittest.TestCase):
@@ -2307,7 +2514,8 @@ class TestGenerateSynthetic(unittest.TestCase):
         self.assertTrue(msg["content"].startswith("<think>\n"))
         self.assertNotIn("</think>", msg["content"])
 
-        # 2. Truncated `<think>` triggers retry with `enable_thinking=False`, and tightener NEVER sees `<think>`!
+        # 2. Truncated `<think>` on an `enabled: true` turn retries WITH `enable_thinking=True` (never
+        #    flipping thinking off!), tightener strips `<think>` before tightening, and final output keeps `<think>`.
         scenario = generate_synthetic.ScenarioSpec(
             scenario_id="test-think-retry",
             slice_name="deep_cs",
@@ -2325,7 +2533,8 @@ class TestGenerateSynthetic(unittest.TestCase):
 
             def __init__(self) -> None:
                 self.tutor_attempts = 0
-                self.retry_disable_thinking_seen = False
+                self.retry_kept_thinking_enabled = False
+                self.retry_saw_concise_nudge = False
                 self.tightener_inputs: List[str] = []
 
             def chat(
@@ -2347,8 +2556,8 @@ class TestGenerateSynthetic(unittest.TestCase):
                 self.tutor_attempts += 1
                 if self.tutor_attempts == 1:
                     return {"role": "assistant", "content": "<think>\nUnclosed reasoning truncated at max_tokens"}
-                if not enable_thinking:
-                    self.retry_disable_thinking_seen = True
+                self.retry_kept_thinking_enabled = bool(enable_thinking)
+                self.retry_saw_concise_nudge = "CRITICAL RETRY" in sys_text
                 # Return a reply WITH closed `<think>` AND >120 visible prose words to trigger tightening!
                 long_prose = " ".join(["explanation"] * 130) + "?"
                 return {"role": "assistant", "content": f"<think>SECRET_PRIVATE_THOUGHT</think>\n{long_prose}"}
@@ -2361,10 +2570,81 @@ class TestGenerateSynthetic(unittest.TestCase):
             verify_code=False,
         )
         self.assertIsNotNone(drafted)
-        self.assertTrue(mock_client.retry_disable_thinking_seen)
+        assert drafted is not None
+        self.assertTrue(mock_client.retry_kept_thinking_enabled)
+        self.assertTrue(mock_client.retry_saw_concise_nudge)
         self.assertEqual(len(mock_client.tightener_inputs), 1)
         self.assertNotIn("SECRET_PRIVATE_THOUGHT", mock_client.tightener_inputs[0])
         self.assertNotIn("<think>", mock_client.tightener_inputs[0])
+        self.assertTrue(validate_dataset.has_closed_nonempty_think_block(drafted[-1]["content"]))
+
+        # 3. If retry STILL omits a closed `<think>...</think>` on an `enabled: true` turn, reject cleanly!
+        class AlwaysNoThinkClient:
+            supports_thinking_toggle = True
+
+            def chat(self, *, model: str, messages: List[Dict[str, Any]], **kwargs: Any) -> Dict[str, Any]:
+                if "realistic human learner" in messages[0].get("content", ""):
+                    return {"role": "assistant", "content": "I vaguely remember page tables map addresses."}
+                return {"role": "assistant", "content": "Direct reply without any think block. What happens after a TLB miss?"}
+
+        miss_stats: Dict[str, int] = {}
+        rejected_no_think = generate_synthetic.draft_roleplay_dialogue(
+            scenario,
+            AlwaysNoThinkClient(),
+            generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
+            verify_code=False,
+            rejection_stats=miss_stats,
+        )
+        self.assertIsNone(rejected_no_think)
+        self.assertEqual(miss_stats.get("missing_think_block_when_enabled"), 1)
+
+        # 4. Empty visible prose after closed `</think>` triggers retry on `enabled: true` turns;
+        #    recovers when retry adds visible prose, and rejects as `empty_visible_prose` if still think-only!
+        class ThinkOnlyThenRecoverClient:
+            supports_thinking_toggle = True
+
+            def __init__(self, *, recover: bool) -> None:
+                self.recover = recover
+                self.tutor_attempts = 0
+                self.learner_seen: List[str] = []
+
+            def chat(self, *, model: str, messages: List[Dict[str, Any]], **kwargs: Any) -> Dict[str, Any]:
+                if "realistic human learner" in messages[0].get("content", ""):
+                    self.learner_seen.append(messages[-1]["content"])
+                    return {"role": "assistant", "content": "I vaguely remember page tables map addresses."}
+                self.tutor_attempts += 1
+                if self.tutor_attempts == 1 or not self.recover:
+                    return {"role": "assistant", "content": "<think>\nOnly private reasoning, zero visible reply.\n</think>\n   "}
+                return {
+                    "role": "assistant",
+                    "content": "<think>\nProbe TLB vs page-table walk concisely.\n</think>\nWhat does the MMU check right after a TLB miss?",
+                }
+
+        recover_client = ThinkOnlyThenRecoverClient(recover=True)
+        recovered_draft = generate_synthetic.draft_roleplay_dialogue(
+            scenario,
+            recover_client,
+            generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
+            verify_code=False,
+        )
+        self.assertIsNotNone(recovered_draft)
+        self.assertEqual(recover_client.tutor_attempts, 2)
+        assert recovered_draft is not None
+        self.assertTrue(validate_dataset.has_closed_nonempty_think_block(recovered_draft[-1]["content"]))
+        self.assertTrue(bool(validate_dataset.strip_thinking_blocks(recovered_draft[-1]["content"])))
+
+        empty_prose_stats: Dict[str, int] = {}
+        always_think_only = ThinkOnlyThenRecoverClient(recover=False)
+        rejected_think_only = generate_synthetic.draft_roleplay_dialogue(
+            scenario,
+            always_think_only,
+            generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
+            verify_code=False,
+            rejection_stats=empty_prose_stats,
+        )
+        self.assertIsNone(rejected_think_only)
+        self.assertEqual(always_think_only.tutor_attempts, 2)
+        self.assertEqual(empty_prose_stats.get("empty_visible_prose"), 1)
 
     def test_concise_simulated_learner_prompt_max_tokens_and_draft_thinking_policy(self) -> None:
         self.assertEqual(generate_synthetic.SIMULATED_LEARNER_MAX_TOKENS, 75)
@@ -2409,10 +2689,14 @@ class TestGenerateSynthetic(unittest.TestCase):
                             },
                         }],
                     }
-                return {
-                    "role": "assistant",
-                    "content": "A TLB miss walks the page table in RAM; only a major page fault reads disk. Think of checking the kitchen index before walking to the pantry (hardware is far faster). What happens if the page table entry is present?",
-                }
+                prose = (
+                    "A TLB miss walks the page table in RAM; only a major page fault reads disk. "
+                    "Think of checking the kitchen index before walking to the pantry (hardware is far faster). "
+                    "What happens if the page table entry is present?"
+                )
+                if enable_thinking:
+                    prose = f"<think>\nContrast TLB RAM walk against disk page fault concisely.\n</think>\n{prose}"
+                return {"role": "assistant", "content": prose}
 
         # 1. Non-thinking phase (`warmUpReview`) disables thinking in drafting and caps learner at 75 tokens.
         warmup_scenario = generate_synthetic.ScenarioSpec(
@@ -2464,7 +2748,8 @@ class TestGenerateSynthetic(unittest.TestCase):
         )
         self.assertIsNotNone(diag_draft)
         self.assertTrue(diag_client.tutor_calls[0]["enable_thinking"])
-        self.assertIn("<= 40 words", diag_client.tutor_calls[0]["system"])
+        self.assertIn("REQUIRED: emit a concise, closed `<think>...</think>` block", diag_client.tutor_calls[0]["system"])
+        self.assertIn(f"<= {generate_synthetic.TARGET_DRAFT_THINK_WORDS} words", diag_client.tutor_calls[0]["system"])
 
         repair_scenario = generate_synthetic.ScenarioSpec(
             scenario_id="test-repair-think",
@@ -2491,7 +2776,7 @@ class TestGenerateSynthetic(unittest.TestCase):
         )
         self.assertIsNotNone(repair_draft)
         self.assertTrue(repair_client.tutor_calls[0]["enable_thinking"])
-        self.assertIn("<= 40 words", repair_client.tutor_calls[0]["system"])
+        self.assertIn(f"<= {generate_synthetic.TARGET_DRAFT_THINK_WORDS} words", repair_client.tutor_calls[0]["system"])
         self.assertIn("4–7 compact lines, <= 70 words", repair_client.tutor_calls[0]["system"])
 
         # 3. Verify `companion16GB` ceiling covers ~60–75% of the 140-scenario plan.
@@ -2591,26 +2876,50 @@ class TestGenerateSynthetic(unittest.TestCase):
                 f"Expected bloated <think> to be compacted <= {generate_synthetic.MAX_SAVED_THINK_WORDS} words: {think_part}",
             )
 
-        # Direct unit check: non-thinking turns strip <think> completely, and over-budget <think> is stripped cleanly.
+        # Direct unit check: non-thinking turns strip `<think>` completely; enabled-thinking turns NEVER
+        # strip `<think>` to empty (return None when absent, compact <= 20 words and keep balanced `<think>` even over 2560!).
         stripped = generate_synthetic._normalize_saved_think_block(
             "<think>Private reasoning.</think>\nDirect answer?",
             allow_thinking=False,
         )
         self.assertEqual(stripped, "Direct answer?")
+        self.assertIsNone(
+            generate_synthetic._normalize_saved_think_block("No think block at all?", allow_thinking=True)
+        )
+        self.assertIsNone(
+            generate_synthetic._normalize_saved_think_block("<think>   </think>\nEmpty think?", allow_thinking=True)
+        )
 
         class AlwaysOverBudgetTokenizer:
             def apply_chat_template(self, messages: Any, **kwargs: Any) -> List[int]:
                 has_think = any("<think>" in str(m.get("content", "")) for m in messages)
-                return [0] * (2350 if has_think else 2210)
+                return [0] * (2620 if has_think else 2450)
 
-        budget_stripped = generate_synthetic._normalize_saved_think_block(
-            "<think>Short plan sentence that still pushes over 2304.</think>\nConcise final prose?",
+        over_budget_think = (
+            "<think>First isolate the 64-byte cache line ownership ping-pong under MESI coherence, "
+            "contrast it against a real data race, and bridge carefully to two chefs sharing one cutting board "
+            "before asking the check question.</think>\nConcise final prose?"
+        )
+        budget_kept = generate_synthetic._normalize_saved_think_block(
+            over_budget_think,
             allow_thinking=True,
             prior_messages=drafted[:-1],
-            max_seq_tokens=2304,
+            max_seq_tokens=2560,
             tokenizer=AlwaysOverBudgetTokenizer(),
         )
-        self.assertEqual(budget_stripped, "Concise final prose?")
+        self.assertIsNotNone(budget_kept)
+        assert budget_kept is not None
+        self.assertTrue(
+            validate_dataset.has_closed_nonempty_think_block(budget_kept),
+            f"Over-budget allow_thinking=True must NEVER strip <think> to empty: {budget_kept!r}",
+        )
+        kept_think_inner = budget_kept.split("</think>", 1)[0].replace("<think>", "").strip()
+        self.assertLessEqual(
+            len(kept_think_inner.split()),
+            generate_synthetic.COMPACT_OVERBUDGET_THINK_WORDS,
+            f"Expected over-budget <think> compacted <= 20 words, got {len(kept_think_inner.split())}: {kept_think_inner!r}",
+        )
+        self.assertTrue(budget_kept.endswith("\nConcise final prose?"))
 
     def test_requires_visual_artifact_rejects_inline_markdown_table_without_emit_visual_artifact_tool(self) -> None:
         repair_scenario = generate_synthetic.ScenarioSpec(
@@ -2646,6 +2955,7 @@ class TestGenerateSynthetic(unittest.TestCase):
         }
         # Inline markdown table satisfies validate_record's legacy fallback, but MUST be rejected pre-judge!
         inline_table_reply = (
+            "<think>\nContrast old-term vs current-term commit safety in Raft using the kitchen prep analogy.\n</think>\n"
             "Careful: a majority alone is not enough for an earlier-term entry in Raft.\n\n"
             "| Entry Term | Majority Stored? | Directly Committable? |\n"
             "|---|---|---|\n"
@@ -2716,7 +3026,11 @@ class TestGenerateSynthetic(unittest.TestCase):
                     }
                 return {
                     "role": "assistant",
-                    "content": "A leader only directly commits entries from its current term, which indirectly commits earlier entries. What can happen if a higher-term leader is elected before that?",
+                    "content": (
+                        "<think>\nExplain current-term commit rule and ask about higher-term overwrite.\n</think>\n"
+                        "A leader only directly commits entries from its current term, which indirectly commits earlier entries. "
+                        "What can happen if a higher-term leader is elected before that?"
+                    ),
                 }
 
         recover_client = NudgeRecoverClient()
@@ -2894,10 +3208,14 @@ class TestGenerateSynthetic(unittest.TestCase):
         self.assertIn("Part two?", norm_multi)
         self.assertNotIn("Second thought.", norm_multi)
 
-        # 4. Trailing unclosed `<think>` is stripped cleanly (zero unbalanced tags).
+        # 4. Trailing unclosed `<think>` returns None when `allow_thinking=True` (never poisons enabled:true!),
+        #    and strips cleanly when `allow_thinking=False`. Closed leading `<think>` + trailing dangling strips trailing cleanly.
         trailing_unclosed = "Good answer? <think>dangling unclosed thought"
+        self.assertIsNone(
+            generate_synthetic._normalize_saved_think_block(trailing_unclosed, allow_thinking=True)
+        )
         self.assertEqual(
-            generate_synthetic._normalize_saved_think_block(trailing_unclosed, allow_thinking=True),
+            generate_synthetic._normalize_saved_think_block(trailing_unclosed, allow_thinking=False),
             "Good answer?",
         )
         lead_and_trailing = "<think>Concise plan.</think>\nGood answer? <think>dangling"
@@ -2913,19 +3231,34 @@ class TestGenerateSynthetic(unittest.TestCase):
             think_only,
         )
 
-        # 6. `_compact_think_text` preserves common abbreviations (`vs.`, `e.g.`, `i.e.`, `etc.`).
+        # 6. `_compact_think_text` preserves common abbreviations (`vs.`, `e.g.`, `i.e.`, `etc.`)
+        #    and cleanly compacts a single long run-on sentence without ever returning empty!
         abbrev_text = (
             "Contrast mutex vs. semaphore ownership using e.g. cooking keys, i.e. owner-only unlock, etc. cleanly. "
             + " ".join(["padding"] * 50)
             + "."
         )
-        compacted_abbrev = generate_synthetic._compact_think_text(abbrev_text, max_words=40)
+        compacted_abbrev = generate_synthetic._compact_think_text(abbrev_text, max_words=35)
         self.assertEqual(
             compacted_abbrev,
             "Contrast mutex vs. semaphore ownership using e.g. cooking keys, i.e. owner-only unlock, etc. cleanly.",
         )
+        runon_60 = "Contrast " + " ".join(f"word{k}" for k in range(58)) + " cleanly."
+        compacted_runon_35 = generate_synthetic._compact_think_text(runon_60, max_words=35)
+        self.assertTrue(1 <= len(compacted_runon_35.split()) <= 35)
+        compacted_runon_20 = generate_synthetic._compact_think_text(runon_60, max_words=20)
+        self.assertTrue(1 <= len(compacted_runon_20.split()) <= 20)
+        norm_custom_cap = generate_synthetic._normalize_saved_think_block(
+            f"<think>\n{runon_60}\n</think>\nConcise reply?",
+            allow_thinking=True,
+            max_think_words=12,
+        )
+        self.assertIsNotNone(norm_custom_cap)
+        assert norm_custom_cap is not None
+        custom_cap_inner = norm_custom_cap.split("</think>", 1)[0].replace("<think>", "").strip()
+        self.assertTrue(1 <= len(custom_cap_inner.split()) <= 12)
 
-        # 7. Second over-budget `<= 25`-word compaction pass inspects `original_think_inner` (finds short Sentence 2!).
+        # 7. Second over-budget `<= 20`-word compaction pass inspects `original_think_inner` (finds short Sentence 2!).
         s1_32_words = "First sentence deliberately spans thirty two words " + " ".join(["detail"] * 24) + " clearly."
         s2_10_words = "Second crisp sentence isolates the single core cache invariant cleanly."
         s3_40_words = "Third sentence adds overflow " + " ".join(["overflow"] * 35) + "."
@@ -2941,8 +3274,8 @@ class TestGenerateSynthetic(unittest.TestCase):
                             raise TypeError("arguments must be a dict for |items")
                 last_text = str(messages[-1].get("content", ""))
                 if "deliberately spans" in last_text:
-                    return [0] * 2340  # Sentence 1 (32 words) exceeds 2304
-                return [0] * 2260  # Sentence 2 (10 words) fits under 2304!
+                    return [0] * 2610  # Sentence 1 (32 words) exceeds 2560
+                return [0] * 2480  # Sentence 2 (10 words) fits under 2560!
 
         prior_with_stringified_args = [
             {"role": "system", "content": "sys"},
@@ -2965,7 +3298,7 @@ class TestGenerateSynthetic(unittest.TestCase):
             two_pass_think,
             allow_thinking=True,
             prior_messages=prior_with_stringified_args,
-            max_seq_tokens=2304,
+            max_seq_tokens=2560,
             tokenizer=TightBudgetTokenizer(),
         )
         self.assertEqual(norm_two_pass, f"<think>\n{s2_10_words}\n</think>\nConcise final prose?")
@@ -3031,8 +3364,10 @@ class TestGenerateSynthetic(unittest.TestCase):
         scenarios = generate_synthetic.build_scenario_plan(total_count=140, seed=42)
         multi_turn = [s for s in scenarios if s.target_turns > 2]
         single_turn = [s for s in scenarios if s.target_turns == 2]
+        anti_forgetting = [s for s in scenarios if s.slice_name == "anti_forgetting"]
 
-        # Standard visual phases are all 1-exchange (target_turns=2); ~10–20% are compact shortTired 2-exchange follow-ups.
+        # Balanced 140 plan includes ~10% anti-forgetting direct Q&A + standard visual 1-exchange + compact 2-exchange follow-ups.
+        self.assertEqual(len(anti_forgetting), 14)
         self.assertGreaterEqual(len(single_turn), 110)
         self.assertGreaterEqual(len(multi_turn), 14)
         self.assertLessEqual(len(multi_turn), 28)
@@ -3041,17 +3376,21 @@ class TestGenerateSynthetic(unittest.TestCase):
             self.assertIn(s.starting_phase, ("activeCheck", "hintLadder"))
             self.assertEqual(s.learner_profile["cognitive_budget"], "shortTired")
         for s in scenarios:
-            if generate_synthetic.PEDAGOGICAL_PHASES[s.starting_phase]["requires_visual_artifact"]:
+            if s.starting_phase in generate_synthetic.PEDAGOGICAL_PHASES and generate_synthetic.PEDAGOGICAL_PHASES[s.starting_phase]["requires_visual_artifact"]:
                 self.assertEqual(s.target_turns, 2, f"Visual phase {s.starting_phase} ({s.scenario_id}) must use target_turns=2")
 
         # Verify full PromptCompiler static prefix + 7 offline tools + Turn Context + compact emit_visual_artifact
-        # + concise prose fits cleanly inside 2,304 tokens across ALL 4 visual phases AND 2-exchange Exchange 1!
+        # + concise `<think>` (on enabled:true phases) + prose fits cleanly inside 2,560 tokens!
         sample_phases = ("intuitionAndAnchor", "concreteTrace", "repairMisconception", "formalizeAndName", "activeCheck", "hintLadder")
+        enabled_scenarios = generate_synthetic.build_scenario_plan(total_count=30, seed=42, focus="enabled-thinking")
         built_records: List[Dict[str, Any]] = []
         for phase in sample_phases:
-            scen = next(s for s in scenarios if s.starting_phase == phase)
+            scen = (
+                next((s for s in enabled_scenarios if s.starting_phase == phase), None)
+                or next(s for s in scenarios if s.starting_phase == phase)
+            )
             sys_prompt = generate_synthetic._build_tutor_system_prompt(scen)
-            user1, _, budget1, _ = generate_synthetic._build_runtime_turn_state(
+            user1, _, budget1, thinking1 = generate_synthetic._build_runtime_turn_state(
                 scen,
                 0,
                 1,
@@ -3090,6 +3429,11 @@ class TestGenerateSynthetic(unittest.TestCase):
                 "Each step preserves safety while making the tradeoff visible in the state transition above. "
                 "What happens on the very next boundary transition?"
             )
+            if thinking1.get("enabled"):
+                prose_reply = (
+                    f"<think>\nIsolate the single core invariant of {scen.topic} via {scen.anchor_domains[0]}, "
+                    f"state the analogy boundary, and close with one focused prediction check.\n</think>\n{prose_reply}"
+                )
             msgs.append({"role": "assistant", "content": prose_reply})
             rec = {
                 "messages": msgs,
@@ -3101,14 +3445,14 @@ class TestGenerateSynthetic(unittest.TestCase):
             # above exact Qwen 3.5 tokenization so dense code/tables never underestimate).
             self.assertLessEqual(
                 est_tokens,
-                2500,
+                2750,
                 f"Phase '{phase}' exceeded conservative char/3.5 upper bound: {est_tokens} tokens",
             )
             built_records.append(rec)
 
         # If a local cached Qwen 3.5 tokenizer snapshot is available in this environment (zero network),
-        # assert EXACT Qwen 3.5 chat-templated token counts <= 2304, conservative fallback >= exact,
-        # and zero drops in prepare_splits!
+        # assert EXACT Qwen 3.5 chat-templated token counts <= 2560 WITH `<think>` + 7 tools + visual + prose,
+        # conservative fallback >= exact, and zero drops in prepare_splits!
         hf_hub = Path.home() / ".cache" / "huggingface" / "hub"
         qwen_snaps = sorted(hf_hub.glob("models--mlx-community--Qwen3.5-9B-*/snapshots/*"))
         if qwen_snaps:
@@ -3125,8 +3469,8 @@ class TestGenerateSynthetic(unittest.TestCase):
                     )
                     self.assertLessEqual(
                         exact_tokens,
-                        2304,
-                        f"Phase '{phase}' exceeded exact Qwen 3.5 2304-token envelope ({method}): {exact_tokens} tokens",
+                        2560,
+                        f"Phase '{phase}' exceeded exact Qwen 3.5 2560-token envelope ({method}): {exact_tokens} tokens",
                     )
                 with tempfile.TemporaryDirectory() as tmp:
                     raw_path = Path(tmp) / "envelope.jsonl"
@@ -3141,14 +3485,188 @@ class TestGenerateSynthetic(unittest.TestCase):
                         test_ratio=0.0,
                         expand_prefixes=True,
                         always_attach_offline_tools=True,
-                        max_seq_length=2304,
+                        max_seq_length=2560,
                         tokenizer=tok,
                     )
                     self.assertEqual(
                         manifest["dropped_over_max_seq_length"],
                         0,
-                        f"Expected 0 drops under exact Qwen 3.5 2304-token cap: {manifest}",
+                        f"Expected 0 drops under exact Qwen 3.5 2560-token cap: {manifest}",
                     )
+
+    def test_focus_modes_dry_run_anti_forgetting_and_prejudge_think_gates(self) -> None:
+        self.assertEqual(generate_synthetic.validate_prompt_and_tool_contracts(), [])
+
+        # 1. `--focus enabled-thinking` dry-run: 100% enabled:true across required phases!
+        proc_ethink = subprocess.run(
+            [
+                sys.executable,
+                str(TRAINING_DIR / "generate_synthetic.py"),
+                "--dry-run",
+                "--focus",
+                "enabled-thinking",
+                "--count",
+                "33",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_ethink.returncode, 0, f"stderr: {proc_ethink.stderr}")
+        payload_ethink = json.loads(proc_ethink.stdout)
+        self.assertEqual(payload_ethink["focus"], "enabled-thinking")
+        self.assertTrue(payload_ethink["prompt_contracts_valid"])
+        plan_et = payload_ethink["plan"]
+        self.assertEqual(plan_et["total_scenarios"], 33)
+        self.assertEqual(plan_et["thinking_enabled_scenarios"], 33)
+        self.assertEqual(plan_et["anti_forgetting_scenarios"], 0)
+        for req_phase in ("diagnosePrior", "repairMisconception", "concreteTrace", "hintLadder", "transferChallenge"):
+            self.assertIn(req_phase, plan_et["starting_phases"])
+        self.assertIn("3", plan_et["hint_rungs"])
+        self.assertIn("4", plan_et["hint_rungs"])
+
+        # Double-check every planned scenario's compiled Turn Context literally has `enabled: true`
+        ethink_scenarios = generate_synthetic.build_scenario_plan(total_count=33, seed=42, focus="enabled-thinking")
+        for scen in ethink_scenarios:
+            compiled, _, _, thinking = generate_synthetic._build_runtime_turn_state(scen, 0, 1, user_message="Help me.")
+            self.assertTrue(thinking["enabled"], f"{scen.scenario_id} ({scen.starting_phase}) must have thinking enabled")
+            self.assertIn("### Thinking Budget\nenabled: true", compiled)
+
+        # 2. `--focus anti-forgetting` dry-run: 100% direct STEM/coding Q&A, 0 thinking-enabled!
+        proc_af = subprocess.run(
+            [
+                sys.executable,
+                str(TRAINING_DIR / "generate_synthetic.py"),
+                "--dry-run",
+                "--focus",
+                "anti-forgetting",
+                "--count",
+                "20",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_af.returncode, 0, f"stderr: {proc_af.stderr}")
+        payload_af = json.loads(proc_af.stdout)
+        self.assertEqual(payload_af["focus"], "anti-forgetting")
+        self.assertTrue(payload_af["prompt_contracts_valid"])
+        self.assertEqual(payload_af["plan"]["total_scenarios"], 20)
+        self.assertEqual(payload_af["plan"]["anti_forgetting_scenarios"], 20)
+        self.assertEqual(payload_af["plan"]["thinking_enabled_scenarios"], 0)
+        self.assertEqual(payload_af["plan"]["slices"], {"anti_forgetting": 20})
+
+        # 3. End-to-end mock anti-forgetting Q&A run: zero tools, enable_thinking=False, passes strict validate_record!
+        af_scenario = generate_synthetic.build_scenario_plan(total_count=5, seed=42, focus="anti-forgetting")[0]
+
+        class MockAntiForgettingClient:
+            supports_thinking_toggle = True
+
+            def __init__(self) -> None:
+                self.calls: List[Dict[str, Any]] = []
+
+            def chat(
+                self,
+                *,
+                model: str,
+                messages: List[Dict[str, Any]],
+                tools: Any = None,
+                enable_thinking: bool = False,
+                **kwargs: Any,
+            ) -> Dict[str, Any]:
+                self.calls.append({"model": model, "tools": tools, "enable_thinking": enable_thinking})
+                if model == generate_synthetic.DEFAULT_JUDGE_MODEL:
+                    return {
+                        "role": "assistant",
+                        "content": json.dumps({
+                            "technical_accuracy": 5,
+                            "conciseness_and_clarity": 5,
+                            "plain_text_final_answer": 5,
+                            "no_unrequested_scaffolding": 5,
+                            "pass": True,
+                            "fatal_flaws": [],
+                        }),
+                    }
+                if len(self.calls) == 1:
+                    return {"role": "assistant", "content": "Compute 3^12 mod 13 using Fermat's little theorem. State the exact integer."}
+                return {"role": "assistant", "content": "By Fermat's little theorem, since 13 is prime and gcd(3, 13) = 1, 3^12 = 1 (mod 13). Final answer: 1."}
+
+        af_client = MockAntiForgettingClient()
+        af_record = generate_synthetic.run_roleplay_dialogue(
+            af_scenario,
+            af_client,
+            generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
+            judge_model=generate_synthetic.DEFAULT_JUDGE_MODEL,
+            verify_code=False,
+        )
+        self.assertIsNotNone(af_record)
+        assert af_record is not None
+        self.assertNotIn("tools", af_record)
+        self.assertEqual(af_record["metadata"]["slice"], "anti_forgetting")
+        self.assertTrue(all(c["tools"] is None and c["enable_thinking"] is False for c in af_client.calls))
+        self.assertNotIn("<endymion_turn_context>", af_record["messages"][1]["content"])
+        af_issues, *_ = validate_dataset.validate_record(
+            validate_dataset.LoadedRecord("train", "mem", 1, af_record),
+            strict_provenance=True,
+            strict_tools=True,
+        )
+        self.assertEqual(af_issues, [])
+
+        # 4. Pre-judge gate in `judge_and_finalize_dialogue` rejects BOTH `missing_think_block_when_enabled`
+        #    and `unexpected_think_block_when_disabled` BEFORE calling 27B judge!
+        class NeverCalledJudge:
+            def chat(self, **kwargs: Any) -> Dict[str, Any]:
+                raise AssertionError("27B judge must NOT be called when thinking budget contract fails")
+
+        diag_scen = ethink_scenarios[0]  # diagnosePrior -> enabled: true, non-visual
+        diag_sys = {"role": "system", "content": generate_synthetic._build_tutor_system_prompt(diag_scen)}
+        diag_user = {
+            "role": "user",
+            "content": generate_synthetic._build_runtime_turn_state(diag_scen, 0, 1, user_message="I have a rough hunch.")[0],
+        }
+        stats_missing_think: Dict[str, int] = {}
+        res_missing = generate_synthetic.judge_and_finalize_dialogue(
+            diag_scen,
+            [diag_sys, diag_user, {"role": "assistant", "content": "What makes you think that happens first?"}],
+            NeverCalledJudge(),
+            generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
+            judge_model=generate_synthetic.DEFAULT_JUDGE_MODEL,
+            verify_code=False,
+            rejection_stats=stats_missing_think,
+        )
+        self.assertIsNone(res_missing)
+        self.assertEqual(stats_missing_think.get("missing_think_block_when_enabled"), 1)
+
+        warmup_scen = generate_synthetic.ScenarioSpec(
+            scenario_id="prejudge-warmup-nothink",
+            slice_name="deep_cs",
+            pillar_or_domain="os_and_virtual_memory",
+            topic="TLB misses",
+            anchor_domains=["Cooking", "Music/Audio"],
+            learner_profile=dict(generate_synthetic.LEARNER_PROFILES[0], anchor_domains=["Cooking", "Music/Audio"]),
+            target_turns=2,
+            scenario_directive="Warm-up.",
+            starting_phase="warmUpReview",
+        )
+        warmup_sys = {"role": "system", "content": generate_synthetic._build_tutor_system_prompt(warmup_scen)}
+        warmup_user = {
+            "role": "user",
+            "content": generate_synthetic._build_runtime_turn_state(warmup_scen, 0, 1, user_message="Ready.")[0],
+        }
+        stats_unexpected_think: Dict[str, int] = {}
+        res_unexpected = generate_synthetic.judge_and_finalize_dialogue(
+            warmup_scen,
+            [warmup_sys, warmup_user, {"role": "assistant", "content": "<think>Sneaky think.</think>\nWhat does the TLB store?"}],
+            NeverCalledJudge(),
+            generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
+            judge_model=generate_synthetic.DEFAULT_JUDGE_MODEL,
+            verify_code=False,
+            rejection_stats=stats_unexpected_think,
+        )
+        self.assertIsNone(res_unexpected)
+        self.assertEqual(stats_unexpected_think.get("unexpected_think_block_when_disabled"), 1)
 
 
 class TestFuseQuantizeVerify(unittest.TestCase):

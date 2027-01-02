@@ -25,9 +25,9 @@ batch_size: 1
 grad_accumulation_steps: 4
 grad_checkpoint: true
 mask_prompt: true
-# Empirically safe under M1 Max 64 GB (~30-35 GB peak at 2048-2304 with mlx-lm's FP32 Gated DeltaNet graph;
-# fits full PromptCompiler static prefix + 7 offline tools + turn suffix with zero truncation).
-max_seq_length: 2304
+# Empirically safe under M1 Max 64 GB (36.63 GB AdamW / 45.33 GB full 112-step peak at 2560 with mlx-lm's FP32 Gated DeltaNet graph;
+# fits full PromptCompiler static prefix + 7 offline tools + concise <think> + visual tool + prose with zero truncation).
+max_seq_length: 2560
 clear_cache_threshold: 2000000000
 
 iters: 200

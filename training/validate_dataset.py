@@ -428,6 +428,10 @@ INLINE_REQUIRES_CHECK_RE = re.compile(
     r"\brequires_check_in_question\s*[:=]\s*(true|false)\b",
     re.IGNORECASE,
 )
+INLINE_THINKING_BUDGET_ENABLED_RE = re.compile(
+    r"(?:^|\r?\n)[ \t]*###\s*Thinking\s+Budget\b[^\r\n]*\r?\n(?:(?![ \t]*###)[^\r\n]*\r?\n)*?[ \t]*enabled\s*[:=]\s*(true|false)\b",
+    re.IGNORECASE,
+)
 ENDYMION_TURN_CONTEXT_RE = re.compile(
     r"<endymion_turn_context>(.*?)</endymion_turn_context>",
     re.DOTALL | re.IGNORECASE,
@@ -574,6 +578,27 @@ def strip_thinking_blocks(text: str) -> str:
             break
 
     return result.strip()
+
+
+def contains_think_tags(text: str) -> bool:
+    """Return True if `text` contains `<think>` or `</think>` (case-insensitive)."""
+    lower = text.lower()
+    return "<think>" in lower or "</think>" in lower
+
+
+def has_closed_nonempty_think_block(text: str) -> bool:
+    """Return True iff `text` starts with one exact lowercase, closed, non-empty `<think>...</think>` block."""
+    stripped = text.lstrip()
+    if not stripped.startswith("<think>"):
+        return False
+    lower = stripped.lower()
+    if lower.count("<think>") != 1 or lower.count("</think>") != 1:
+        return False
+    close_idx = stripped.find("</think>", len("<think>"))
+    if close_idx == -1:
+        return False
+    inner = stripped[len("<think>") : close_idx].strip()
+    return bool(inner)
 
 
 def _drop_up_to_three_spaces(line: str) -> str:
@@ -1490,8 +1515,8 @@ def _infer_turn_pedagogy(
     record: Dict[str, Any],
     messages: Sequence[Dict[str, Any]],
     turn_idx: int,
-) -> Tuple[Optional[str], Optional[int], Optional[int], bool, Optional[bool], Optional[bool]]:
-    """Infer `(phase, hint_rung, per_turn_max_words, requires_visual_artifact, explicit_requires_visual, explicit_requires_check)`."""
+) -> Tuple[Optional[str], Optional[int], Optional[int], bool, Optional[bool], Optional[bool], Optional[bool]]:
+    """Infer `(phase, hint_rung, per_turn_max_words, requires_visual_artifact, explicit_requires_visual, explicit_requires_check, explicit_thinking_enabled)`."""
     msg = messages[turn_idx]
     meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
 
@@ -1501,6 +1526,7 @@ def _infer_turn_pedagogy(
     requires_visual = False
     explicit_requires_visual: Optional[bool] = None
     explicit_requires_check: Optional[bool] = None
+    explicit_thinking_enabled: Optional[bool] = None
 
     if isinstance(msg.get("phase"), str):
         phase = msg["phase"].strip().lower()
@@ -1573,6 +1599,10 @@ def _infer_turn_pedagogy(
                         m_chk = INLINE_REQUIRES_CHECK_RE.search(metadata_text)
                         if m_chk:
                             explicit_requires_check = m_chk.group(1).lower() == "true"
+                if ctx_match is not None and explicit_thinking_enabled is None:
+                    m_think = INLINE_THINKING_BUDGET_ENABLED_RE.search(metadata_text)
+                    if m_think:
+                        explicit_thinking_enabled = m_think.group(1).lower() == "true"
             break
         if prev_role == "system":
             break
@@ -1580,7 +1610,15 @@ def _infer_turn_pedagogy(
     if explicit_requires_visual is None and phase in CORE_EXPLANATION_PHASES:
         requires_visual = True
 
-    return phase, hint_rung, turn_max_words, requires_visual, explicit_requires_visual, explicit_requires_check
+    return (
+        phase,
+        hint_rung,
+        turn_max_words,
+        requires_visual,
+        explicit_requires_visual,
+        explicit_requires_check,
+        explicit_thinking_enabled,
+    )
 
 
 def validate_record(
@@ -1670,7 +1708,7 @@ def validate_record(
             else:
                 turn_explicit_requires_visual: Optional[bool] = None
                 if role == "assistant":
-                    _, _, _, _, turn_explicit_requires_visual, _ = _infer_turn_pedagogy(record, messages, idx)
+                    _, _, _, _, turn_explicit_requires_visual, _, _ = _infer_turn_pedagogy(record, messages, idx)
                 for call in tool_calls:
                     t_name, t_args, t_err = _extract_tool_call_info(call)
                     if t_err is not None:
@@ -1780,6 +1818,7 @@ def validate_record(
                         requires_visual,
                         _,
                         explicit_requires_check,
+                        explicit_thinking_enabled,
                     ) = _infer_turn_pedagogy(record, messages, idx)
                     effective_cap = turn_max_words if turn_max_words is not None else max_words
                     prose_words = count_prose_words(content)
@@ -1816,6 +1855,18 @@ def validate_record(
 
                     if is_final_prose_turn:
                         assistant_turns_checked += 1
+                        if explicit_thinking_enabled is True and not has_closed_nonempty_think_block(content):
+                            add_issue(
+                                "missing_think_block_when_enabled",
+                                "Turn has `### Thinking Budget` with `enabled: true`, but final assistant prose lacks a non-empty closed `<think>...</think>` block.",
+                                idx,
+                            )
+                        elif explicit_thinking_enabled is False and contains_think_tags(content):
+                            add_issue(
+                                "unexpected_think_block_when_disabled",
+                                "Turn has `### Thinking Budget` with `enabled: false`, but final assistant prose contains `<think>` tags.",
+                                idx,
+                            )
                         if explicit_requires_check is True and not contains_check_in_question(content):
                             add_issue(
                                 "missing_check_in_question",
@@ -2262,10 +2313,19 @@ def strip_for_mlx_lm(
             clean_msg["tool_call_id"] = msg["tool_call_id"]
         clean_messages.append(clean_msg)
 
+    meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+    disable_tools_for_record = (
+        not has_any_tool_calls
+        and (
+            meta.get("disable_tools") is True
+            or str(meta.get("slice") or "").strip().lower() in ("anti_forgetting", "anti_forgetting_direct_qa")
+        )
+    )
+
     out: Dict[str, Any] = {"messages": clean_messages}
-    if isinstance(record.get("tools"), list) and record["tools"]:
+    if isinstance(record.get("tools"), list) and record["tools"] and not disable_tools_for_record:
         out["tools"] = copy.deepcopy(record["tools"])
-    elif always_attach_offline_tools:
+    elif always_attach_offline_tools and not disable_tools_for_record:
         out["tools"] = copy.deepcopy(
             list(ENDYMION_TOOL_SCHEMAS if called_online_tool else OFFLINE_ENDYMION_TOOL_SCHEMAS)
         )
@@ -2298,6 +2358,8 @@ def expand_cumulative_assistant_prefixes(rec: LoadedRecord) -> List[LoadedRecord
         }
         if isinstance(rec.raw.get("tools"), list) and rec.raw["tools"]:
             prefix_raw["tools"] = copy.deepcopy(rec.raw["tools"])
+        if isinstance(rec.raw.get("metadata"), dict) and rec.raw["metadata"]:
+            prefix_raw["metadata"] = copy.deepcopy(rec.raw["metadata"])
         expanded.append(LoadedRecord(
             split=rec.split,
             source_file=rec.source_file,
