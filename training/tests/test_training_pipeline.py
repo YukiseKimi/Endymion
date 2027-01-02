@@ -2366,6 +2366,790 @@ class TestGenerateSynthetic(unittest.TestCase):
         self.assertNotIn("SECRET_PRIVATE_THOUGHT", mock_client.tightener_inputs[0])
         self.assertNotIn("<think>", mock_client.tightener_inputs[0])
 
+    def test_concise_simulated_learner_prompt_max_tokens_and_draft_thinking_policy(self) -> None:
+        self.assertEqual(generate_synthetic.SIMULATED_LEARNER_MAX_TOKENS, 75)
+        self.assertIn("1–2 short, natural sentences (<= 35 words)", generate_synthetic.SIMULATED_LEARNER_PROMPT_TEMPLATE)
+
+        class RecordingClient:
+            supports_thinking_toggle = True
+
+            def __init__(self) -> None:
+                self.learner_calls: List[Dict[str, Any]] = []
+                self.tutor_calls: List[Dict[str, Any]] = []
+
+            def chat(
+                self,
+                *,
+                model: str,
+                messages: List[Dict[str, Any]],
+                temperature: float = 0.7,
+                max_tokens: int = 768,
+                tools: Any = None,
+                enable_thinking: bool = False,
+            ) -> Dict[str, Any]:
+                sys_text = messages[0].get("content", "")
+                if "realistic human learner" in sys_text:
+                    self.learner_calls.append({"max_tokens": max_tokens, "enable_thinking": enable_thinking, "system": sys_text})
+                    return {"role": "assistant", "content": "I think TLB misses always read from disk. Confidence: 3."}
+                self.tutor_calls.append({"max_tokens": max_tokens, "enable_thinking": enable_thinking, "system": sys_text, "tools": tools})
+                if tools and "requires_visual_artifact: true" in messages[-1].get("content", ""):
+                    return {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_v1",
+                            "type": "function",
+                            "function": {
+                                "name": "emit_visual_artifact",
+                                "arguments": {
+                                    "kind": "comparison_table",
+                                    "title": "TLB Miss vs Page Fault",
+                                    "body": "| Event | Hits Disk? |\n|---|---|\n| TLB miss | No (RAM walk) |\n| Major fault | Yes |",
+                                },
+                            },
+                        }],
+                    }
+                return {
+                    "role": "assistant",
+                    "content": "A TLB miss walks the page table in RAM; only a major page fault reads disk. Think of checking the kitchen index before walking to the pantry (hardware is far faster). What happens if the page table entry is present?",
+                }
+
+        # 1. Non-thinking phase (`warmUpReview`) disables thinking in drafting and caps learner at 75 tokens.
+        warmup_scenario = generate_synthetic.ScenarioSpec(
+            scenario_id="test-warmup-concise",
+            slice_name="deep_cs",
+            pillar_or_domain="os_and_virtual_memory",
+            topic="TLB misses",
+            anchor_domains=["Cooking", "Music/Audio"],
+            learner_profile=dict(generate_synthetic.LEARNER_PROFILES[1], anchor_domains=["Cooking", "Music/Audio"]),
+            target_turns=2,
+            scenario_directive="Warm-up review.",
+            starting_phase="warmUpReview",
+        )
+        warmup_client = RecordingClient()
+        warmup_draft = generate_synthetic.draft_roleplay_dialogue(
+            warmup_scenario,
+            warmup_client,
+            generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
+            verify_code=False,
+        )
+        self.assertIsNotNone(warmup_draft)
+        self.assertEqual(len(warmup_client.learner_calls), 1)
+        self.assertEqual(warmup_client.learner_calls[0]["max_tokens"], 75)
+        self.assertFalse(warmup_client.learner_calls[0]["enable_thinking"])
+        self.assertIn("<= 35 words", warmup_client.learner_calls[0]["system"])
+        self.assertEqual(len(warmup_client.tutor_calls), 1)
+        self.assertFalse(warmup_client.tutor_calls[0]["enable_thinking"])
+        self.assertIn("Do NOT emit `<think>` blocks", warmup_client.tutor_calls[0]["system"])
+
+        # 2. Phases with `Thinking Budget: enabled: true` (`diagnosePrior`, `repairMisconception`) enable
+        #    concise drafting `<think>` (<= 40 words) so drafting never contradicts `<endymion_turn_context>`.
+        diag_scenario = generate_synthetic.ScenarioSpec(
+            scenario_id="test-diag-aligned",
+            slice_name="deep_cs",
+            pillar_or_domain="os_and_virtual_memory",
+            topic="TLB misses",
+            anchor_domains=["Cooking", "Music/Audio"],
+            learner_profile=dict(generate_synthetic.LEARNER_PROFILES[1], anchor_domains=["Cooking", "Music/Audio"]),
+            target_turns=2,
+            scenario_directive="Diagnose prior knowledge.",
+            starting_phase="diagnosePrior",
+        )
+        diag_client = RecordingClient()
+        diag_draft = generate_synthetic.draft_roleplay_dialogue(
+            diag_scenario,
+            diag_client,
+            generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
+            verify_code=False,
+        )
+        self.assertIsNotNone(diag_draft)
+        self.assertTrue(diag_client.tutor_calls[0]["enable_thinking"])
+        self.assertIn("<= 40 words", diag_client.tutor_calls[0]["system"])
+
+        repair_scenario = generate_synthetic.ScenarioSpec(
+            scenario_id="test-repair-think",
+            slice_name="deep_cs",
+            pillar_or_domain="os_and_virtual_memory",
+            topic="TLB misses",
+            anchor_domains=["Cooking", "Music/Audio"],
+            learner_profile=dict(generate_synthetic.LEARNER_PROFILES[1], anchor_domains=["Cooking", "Music/Audio"]),
+            target_turns=2,
+            scenario_directive="Repair misconception.",
+            starting_phase="repairMisconception",
+            consecutive_errors=1,
+            last_confidence=3,
+            unresolved_misconceptions=generate_synthetic._build_misconceptions_for_scenario(
+                "test-repair-think", "TLB misses", "os_and_virtual_memory"
+            ),
+        )
+        repair_client = RecordingClient()
+        repair_draft = generate_synthetic.draft_roleplay_dialogue(
+            repair_scenario,
+            repair_client,
+            generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
+            verify_code=False,
+        )
+        self.assertIsNotNone(repair_draft)
+        self.assertTrue(repair_client.tutor_calls[0]["enable_thinking"])
+        self.assertIn("<= 40 words", repair_client.tutor_calls[0]["system"])
+        self.assertIn("4–7 compact lines, <= 70 words", repair_client.tutor_calls[0]["system"])
+
+        # 3. Verify `companion16GB` ceiling covers ~60–75% of the 140-scenario plan.
+        plan_140 = generate_synthetic.build_scenario_plan(total_count=140, seed=42)
+        companion_count = sum(
+            1 for s in plan_140 if generate_synthetic._thinking_ceiling_for_scenario(s) == "companion16GB"
+        )
+        self.assertGreaterEqual(companion_count, 80)
+        self.assertLessEqual(companion_count, 105)
+
+    def test_tool_call_turn_clears_verbose_think_to_empty_content_and_compacts_verbose_prose_think(self) -> None:
+        repair_scenario = generate_synthetic.ScenarioSpec(
+            scenario_id="test-think-cleanup",
+            slice_name="deep_cs",
+            pillar_or_domain="concurrency_and_memory_models",
+            topic="CPU cache false sharing",
+            anchor_domains=["Cooking", "Music/Audio"],
+            learner_profile=dict(generate_synthetic.LEARNER_PROFILES[1], anchor_domains=["Cooking", "Music/Audio"]),
+            target_turns=2,
+            scenario_directive="Repair false sharing misconception.",
+            starting_phase="repairMisconception",
+            consecutive_errors=1,
+            last_confidence=3,
+            unresolved_misconceptions=generate_synthetic._build_misconceptions_for_scenario(
+                "test-think-cleanup", "CPU cache false sharing", "concurrency_and_memory_models"
+            ),
+        )
+        bloated_tool_think = "<think>\n" + " ".join(["deliberating"] * 180) + "\n</think>\nLet me draw a visual first."
+        bloated_prose_think = (
+            "<think>\n"
+            "Contrast false sharing with a data race using a shared kitchen counter analogy. "
+            + " ".join(["padding"] * 130)
+            + ".\n</think>\n"
+            "False sharing does not corrupt values; MESI keeps both counters valid while bouncing the 64-byte cache line between cores. "
+            "It is like two chefs grabbing one shared cutting board (unlike real wood, hardware never scrambles ingredients—only throughput drops). "
+            "How would padding each counter to 64 bytes change coherence traffic?"
+        )
+
+        class BloatedThinkClient:
+            supports_thinking_toggle = True
+
+            def __init__(self) -> None:
+                self.tutor_step = 0
+
+            def chat(
+                self,
+                *,
+                model: str,
+                messages: List[Dict[str, Any]],
+                temperature: float = 0.7,
+                max_tokens: int = 768,
+                tools: Any = None,
+                enable_thinking: bool = False,
+            ) -> Dict[str, Any]:
+                if "realistic human learner" in messages[0].get("content", ""):
+                    return {"role": "assistant", "content": "False sharing corrupts both variables like a data race. Confidence: 3."}
+                self.tutor_step += 1
+                if self.tutor_step == 1:
+                    return {
+                        "role": "assistant",
+                        "content": bloated_tool_think,
+                        "tool_calls": [{
+                            "id": "call_vis_bloated",
+                            "type": "function",
+                            "function": {
+                                "name": "emit_visual_artifact",
+                                "arguments": {
+                                    "kind": "comparison_table",
+                                    "title": "False Sharing vs Data Race",
+                                    "body": "| Issue | Corrupts Data? | Cause |\n|---|---|---|\n| False sharing | No | Same 64B line |\n| Data race | Yes | Same address |",
+                                },
+                            },
+                        }],
+                    }
+                return {"role": "assistant", "content": bloated_prose_think}
+
+        drafted = generate_synthetic.draft_roleplay_dialogue(
+            repair_scenario,
+            BloatedThinkClient(),
+            generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
+            verify_code=False,
+        )
+        self.assertIsNotNone(drafted)
+        assert drafted is not None
+
+        tool_turn = next(m for m in drafted if m.get("role") == "assistant" and m.get("tool_calls"))
+        self.assertEqual(tool_turn["content"], "", "Tool-call assistant turn MUST strip verbose <think>/prose to content=''")
+
+        final_turn = drafted[-1]
+        self.assertEqual(final_turn["role"], "assistant")
+        self.assertIn("MESI keeps both counters valid", final_turn["content"])
+        if "</think>" in final_turn["content"]:
+            think_part = final_turn["content"].split("</think>", 1)[0].replace("<think>", "").strip()
+            self.assertLessEqual(
+                len(think_part.split()),
+                generate_synthetic.MAX_SAVED_THINK_WORDS,
+                f"Expected bloated <think> to be compacted <= {generate_synthetic.MAX_SAVED_THINK_WORDS} words: {think_part}",
+            )
+
+        # Direct unit check: non-thinking turns strip <think> completely, and over-budget <think> is stripped cleanly.
+        stripped = generate_synthetic._normalize_saved_think_block(
+            "<think>Private reasoning.</think>\nDirect answer?",
+            allow_thinking=False,
+        )
+        self.assertEqual(stripped, "Direct answer?")
+
+        class AlwaysOverBudgetTokenizer:
+            def apply_chat_template(self, messages: Any, **kwargs: Any) -> List[int]:
+                has_think = any("<think>" in str(m.get("content", "")) for m in messages)
+                return [0] * (2350 if has_think else 2210)
+
+        budget_stripped = generate_synthetic._normalize_saved_think_block(
+            "<think>Short plan sentence that still pushes over 2304.</think>\nConcise final prose?",
+            allow_thinking=True,
+            prior_messages=drafted[:-1],
+            max_seq_tokens=2304,
+            tokenizer=AlwaysOverBudgetTokenizer(),
+        )
+        self.assertEqual(budget_stripped, "Concise final prose?")
+
+    def test_requires_visual_artifact_rejects_inline_markdown_table_without_emit_visual_artifact_tool(self) -> None:
+        repair_scenario = generate_synthetic.ScenarioSpec(
+            scenario_id="cs-0005-vis-check",
+            slice_name="deep_cs",
+            pillar_or_domain="distributed_systems",
+            topic="Raft log replication and figure-8 safety",
+            anchor_domains=["Cooking", "Music/Audio"],
+            learner_profile=dict(generate_synthetic.LEARNER_PROFILES[4], anchor_domains=["Cooking", "Music/Audio"]),
+            target_turns=2,
+            scenario_directive="Repair Raft commit misconception.",
+            starting_phase="repairMisconception",
+            consecutive_errors=1,
+            last_confidence=3,
+            unresolved_misconceptions=generate_synthetic._build_misconceptions_for_scenario(
+                "cs-0005-vis-check", "Raft log replication and figure-8 safety", "distributed_systems"
+            ),
+        )
+
+        class NeverCalledJudgeClient:
+            def chat(self, **kwargs: Any) -> Dict[str, Any]:
+                raise AssertionError("27B judge must NOT be called when emit_visual_artifact tool is missing")
+
+        sys_msg = {"role": "system", "content": generate_synthetic._build_tutor_system_prompt(repair_scenario)}
+        user_msg = {
+            "role": "user",
+            "content": generate_synthetic._build_runtime_turn_state(
+                repair_scenario,
+                0,
+                1,
+                user_message="A Raft leader can commit an old-term entry as soon as a majority stores it. Confidence: 3.",
+            )[0],
+        }
+        # Inline markdown table satisfies validate_record's legacy fallback, but MUST be rejected pre-judge!
+        inline_table_reply = (
+            "Careful: a majority alone is not enough for an earlier-term entry in Raft.\n\n"
+            "| Entry Term | Majority Stored? | Directly Committable? |\n"
+            "|---|---|---|\n"
+            "| Old term | Yes | No (can be overwritten) |\n"
+            "| Current term | Yes | Yes (commits older indirectly) |\n\n"
+            "Think of confirming today's kitchen prep sheet before locking yesterday's tickets (unlike a real kitchen, a higher-term leader can overwrite uncommitted logs). "
+            "What must the new leader commit first?"
+        )
+        msgs_inline_only = [sys_msg, user_msg, {"role": "assistant", "content": inline_table_reply}]
+
+        # Confirm validate_record alone WOULD accept the legacy inline markdown table...
+        loaded_inline = validate_dataset.LoadedRecord(
+            split="synthetic",
+            source_file="<mem>",
+            line_number=1,
+            raw={
+                "messages": msgs_inline_only,
+                "tools": list(validate_dataset.OFFLINE_ENDYMION_TOOL_SCHEMAS),
+                "metadata": {"license": "Apache-2.0", "source": "qwen35_selfplay"},
+            },
+        )
+        legacy_issues, *_ = validate_dataset.validate_record(loaded_inline, strict_provenance=True, strict_tools=True)
+        self.assertEqual(legacy_issues, [], f"Precondition check: inline table passes legacy validate_record: {legacy_issues}")
+
+        # ...yet judge_and_finalize_dialogue MUST reject pre-judge as `missing_emit_visual_artifact_tool`!
+        pre_stats: Dict[str, int] = {}
+        res_pre = generate_synthetic.judge_and_finalize_dialogue(
+            repair_scenario,
+            msgs_inline_only,
+            NeverCalledJudgeClient(),
+            generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
+            judge_model=generate_synthetic.DEFAULT_JUDGE_MODEL,
+            rejection_stats=pre_stats,
+        )
+        self.assertIsNone(res_pre)
+        self.assertEqual(pre_stats.get("missing_emit_visual_artifact_tool"), 1)
+
+        # Case B1: `draft_roleplay_dialogue` nudges once when tool is skipped and recovers cleanly.
+        class NudgeRecoverClient:
+            def __init__(self) -> None:
+                self.tutor_calls = 0
+                self.saw_retry_reminder = False
+
+            def chat(self, *, model: str, messages: List[Dict[str, Any]], tools: Any = None, **kwargs: Any) -> Dict[str, Any]:
+                sys_text = messages[0].get("content", "")
+                if "realistic human learner" in sys_text:
+                    return {"role": "assistant", "content": "A majority guarantees commit even for an old term. Confidence: 3."}
+                self.tutor_calls += 1
+                if self.tutor_calls == 1:
+                    return {"role": "assistant", "content": inline_table_reply}
+                if self.tutor_calls == 2:
+                    self.saw_retry_reminder = "CRITICAL RETRY" in sys_text
+                    return {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_vis_retry",
+                            "type": "function",
+                            "function": {
+                                "name": "emit_visual_artifact",
+                                "arguments": {
+                                    "kind": "comparison_table",
+                                    "title": "Raft Figure-8 Safety",
+                                    "body": "| Term | Majority | Direct Commit? |\n|---|---|---|\n| Old | Yes | No |\n| Current | Yes | Yes |",
+                                },
+                            },
+                        }],
+                    }
+                return {
+                    "role": "assistant",
+                    "content": "A leader only directly commits entries from its current term, which indirectly commits earlier entries. What can happen if a higher-term leader is elected before that?",
+                }
+
+        recover_client = NudgeRecoverClient()
+        recovered = generate_synthetic.draft_roleplay_dialogue(
+            repair_scenario,
+            recover_client,
+            generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
+            verify_code=False,
+        )
+        self.assertIsNotNone(recovered)
+        self.assertTrue(recover_client.saw_retry_reminder)
+        assert recovered is not None
+        self.assertFalse(generate_synthetic._missing_required_emit_visual_artifact_tool(recovered))
+        # Ensure ephemeral drafting directives and discarded tool-less call-1 prose NEVER leak into saved messages!
+        for msg in recovered:
+            content_str = str(msg.get("content") or "")
+            self.assertNotIn("CRITICAL RETRY", content_str)
+            self.assertNotIn("[Drafting Discipline", content_str)
+            self.assertNotIn("| Entry Term | Majority Stored? |", content_str)
+
+        # Case B2: If generator keeps skipping `emit_visual_artifact` even on retry, `run_roleplay_dialogue`
+        # records `missing_emit_visual_artifact_tool`, NEVER invokes the LLM tightener, and NEVER calls the 27B judge.
+        long_inline_table_reply = inline_table_reply + " " + " ".join(["extra"] * 130) + "?"
+
+        class StubbornNoVisualToolClient:
+            def __init__(self) -> None:
+                self.tightener_called = False
+
+            def chat(self, *, model: str, messages: List[Dict[str, Any]], **kwargs: Any) -> Dict[str, Any]:
+                if model == generate_synthetic.DEFAULT_JUDGE_MODEL:
+                    raise AssertionError("27B judge must NOT be called when draft lacks emit_visual_artifact")
+                sys_text = messages[0].get("content", "")
+                if "Tighten the following Endymion tutor reply" in sys_text:
+                    self.tightener_called = True
+                    raise AssertionError("Tightener must NOT be called when emit_visual_artifact was omitted")
+                if "realistic human learner" in sys_text:
+                    return {"role": "assistant", "content": "Majority means committed, right? Confidence: 3."}
+                return {"role": "assistant", "content": long_inline_table_reply}
+
+        stubborn_client = StubbornNoVisualToolClient()
+        run_stats: Dict[str, int] = {}
+        rejected_run = generate_synthetic.run_roleplay_dialogue(
+            repair_scenario,
+            stubborn_client,
+            generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
+            judge_model=generate_synthetic.DEFAULT_JUDGE_MODEL,
+            verify_code=False,
+            rejection_stats=run_stats,
+        )
+        self.assertIsNone(rejected_run)
+        self.assertFalse(stubborn_client.tightener_called)
+        self.assertEqual(run_stats.get("missing_emit_visual_artifact_tool"), 1)
+        self.assertEqual(run_stats.get("draft_empty", 0), 0)
+
+        # Case C: Failed `emit_visual_artifact` (`ok: false`) MUST NOT satisfy the visual requirement in either
+        # `_missing_required_emit_visual_artifact_tool` or `draft_roleplay_dialogue`!
+        failed_vis_msgs = [
+            sys_msg,
+            user_msg,
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_bad_vis",
+                    "type": "function",
+                    "function": {"name": "emit_visual_artifact", "arguments": {"kind": "invalid_kind", "title": "Bad", "body": "x"}},
+                }],
+            },
+            {
+                "role": "tool",
+                "name": "emit_visual_artifact",
+                "tool_call_id": "call_bad_vis",
+                "content": json.dumps({"ok": False, "error": "invalid kind"}),
+            },
+            {"role": "assistant", "content": "Only current-term entries commit directly. What happens next?"},
+        ]
+        self.assertTrue(generate_synthetic._missing_required_emit_visual_artifact_tool(failed_vis_msgs))
+        fail_stats: Dict[str, int] = {}
+        self.assertIsNone(
+            generate_synthetic.judge_and_finalize_dialogue(
+                repair_scenario,
+                failed_vis_msgs,
+                NeverCalledJudgeClient(),
+                generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
+                judge_model=generate_synthetic.DEFAULT_JUDGE_MODEL,
+                rejection_stats=fail_stats,
+            )
+        )
+        self.assertEqual(fail_stats.get("missing_emit_visual_artifact_tool"), 1)
+
+        # Fallback without `tool_call_id` (matched via `name == "emit_visual_artifact"` and `ok: true`) succeeds.
+        ok_unkeyed_msgs = [
+            sys_msg,
+            user_msg,
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "type": "function",
+                    "function": {"name": "emit_visual_artifact", "arguments": {"kind": "comparison_table", "title": "Raft", "body": "|a|b|\n|---|---|\n|1|2|"}},
+                }],
+            },
+            {
+                "role": "tool",
+                "name": "emit_visual_artifact",
+                "content": json.dumps({"ok": True, "rendered": True}),
+            },
+            {"role": "assistant", "content": "Current-term entries commit directly. What happens next?"},
+        ]
+        self.assertFalse(generate_synthetic._missing_required_emit_visual_artifact_tool(ok_unkeyed_msgs))
+
+        # In `draft_roleplay_dialogue`, an invalid `emit_visual_artifact` call (`ok: false`) followed by prose
+        # (and refusing to emit a valid visual on retry) must reject with `missing_emit_visual_artifact_tool`.
+        class InvalidVisualDraftClient:
+            def __init__(self) -> None:
+                self.tutor_calls = 0
+
+            def chat(self, *, model: str, messages: List[Dict[str, Any]], **kwargs: Any) -> Dict[str, Any]:
+                if "realistic human learner" in messages[0].get("content", ""):
+                    return {"role": "assistant", "content": "Majority commits old entries immediately. Confidence: 3."}
+                self.tutor_calls += 1
+                if self.tutor_calls == 1:
+                    return {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_invalid_vis",
+                            "type": "function",
+                            "function": {
+                                "name": "emit_visual_artifact",
+                                "arguments": {"kind": "not_a_real_kind", "title": "Bad", "body": "|a|b|"},
+                            },
+                        }],
+                    }
+                return {"role": "assistant", "content": "Current-term entries commit directly. What happens next?"}
+
+        invalid_vis_stats: Dict[str, int] = {}
+        invalid_vis_draft = generate_synthetic.draft_roleplay_dialogue(
+            repair_scenario,
+            InvalidVisualDraftClient(),
+            generator_model=generate_synthetic.DEFAULT_GENERATOR_MODEL,
+            verify_code=False,
+            rejection_stats=invalid_vis_stats,
+        )
+        self.assertIsNone(invalid_vis_draft)
+        self.assertEqual(invalid_vis_stats.get("missing_emit_visual_artifact_tool"), 1)
+
+    def test_normalize_saved_think_block_malformed_tags_and_abbreviation_safe_compaction(self) -> None:
+        # 1. Non-leading `<think>` preserves both leading and trailing prose without corrupting tags.
+        non_leading = "Lead prose. <think>Reason clearly here.</think> Tail prose?"
+        norm_nl_allow = generate_synthetic._normalize_saved_think_block(non_leading, allow_thinking=True)
+        self.assertTrue(norm_nl_allow.startswith("<think>\nReason clearly here.\n</think>\n"))
+        self.assertIn("Lead prose.", norm_nl_allow)
+        self.assertIn("Tail prose?", norm_nl_allow)
+        self.assertEqual(norm_nl_allow.count("<think>"), 1)
+        self.assertEqual(norm_nl_allow.count("</think>"), 1)
+
+        norm_nl_disallow = generate_synthetic._normalize_saved_think_block(non_leading, allow_thinking=False)
+        self.assertNotIn("<think>", norm_nl_disallow)
+        self.assertNotIn("</think>", norm_nl_disallow)
+        self.assertIn("Lead prose.", norm_nl_disallow)
+        self.assertIn("Tail prose?", norm_nl_disallow)
+
+        # 2. Duplicate opening `<think>` emits single balanced block with no stray inner tag.
+        dup_open = "<think><think>Inner check.</think>\nClean answer?"
+        norm_dup = generate_synthetic._normalize_saved_think_block(dup_open, allow_thinking=True)
+        self.assertEqual(norm_dup, "<think>\nInner check.\n</think>\nClean answer?")
+
+        # 3. Multiple `<think>` blocks emit one balanced block and strip all `<think>` from visible prose.
+        multi_think = "<think>First thought.</think>\nPart one. <think>Second thought.</think>\nPart two?"
+        norm_multi = generate_synthetic._normalize_saved_think_block(multi_think, allow_thinking=True)
+        self.assertEqual(norm_multi.count("<think>"), 1)
+        self.assertEqual(norm_multi.count("</think>"), 1)
+        self.assertIn("Part one.", norm_multi)
+        self.assertIn("Part two?", norm_multi)
+        self.assertNotIn("Second thought.", norm_multi)
+
+        # 4. Trailing unclosed `<think>` is stripped cleanly (zero unbalanced tags).
+        trailing_unclosed = "Good answer? <think>dangling unclosed thought"
+        self.assertEqual(
+            generate_synthetic._normalize_saved_think_block(trailing_unclosed, allow_thinking=True),
+            "Good answer?",
+        )
+        lead_and_trailing = "<think>Concise plan.</think>\nGood answer? <think>dangling"
+        self.assertEqual(
+            generate_synthetic._normalize_saved_think_block(lead_and_trailing, allow_thinking=True),
+            "<think>\nConcise plan.\n</think>\nGood answer?",
+        )
+
+        # 5. Think-only output is preserved untouched so `empty_visible_prose` validation still catches it.
+        think_only = "<think>Only internal monologue.</think>"
+        self.assertEqual(
+            generate_synthetic._normalize_saved_think_block(think_only, allow_thinking=False),
+            think_only,
+        )
+
+        # 6. `_compact_think_text` preserves common abbreviations (`vs.`, `e.g.`, `i.e.`, `etc.`).
+        abbrev_text = (
+            "Contrast mutex vs. semaphore ownership using e.g. cooking keys, i.e. owner-only unlock, etc. cleanly. "
+            + " ".join(["padding"] * 50)
+            + "."
+        )
+        compacted_abbrev = generate_synthetic._compact_think_text(abbrev_text, max_words=40)
+        self.assertEqual(
+            compacted_abbrev,
+            "Contrast mutex vs. semaphore ownership using e.g. cooking keys, i.e. owner-only unlock, etc. cleanly.",
+        )
+
+        # 7. Second over-budget `<= 25`-word compaction pass inspects `original_think_inner` (finds short Sentence 2!).
+        s1_32_words = "First sentence deliberately spans thirty two words " + " ".join(["detail"] * 24) + " clearly."
+        s2_10_words = "Second crisp sentence isolates the single core cache invariant cleanly."
+        s3_40_words = "Third sentence adds overflow " + " ".join(["overflow"] * 35) + "."
+        two_pass_think = f"<think>\n{s1_32_words} {s2_10_words} {s3_40_words}\n</think>\nConcise final prose?"
+
+        class TightBudgetTokenizer:
+            def apply_chat_template(self, messages: Any, **kwargs: Any) -> List[int]:
+                # Simulate Qwen 3.5 `arguments|items` requirement to verify `strip_for_mlx_lm` normalization!
+                for m in messages:
+                    for tc in m.get("tool_calls") or []:
+                        args = tc["function"]["arguments"]
+                        if not isinstance(args, dict):
+                            raise TypeError("arguments must be a dict for |items")
+                last_text = str(messages[-1].get("content", ""))
+                if "deliberately spans" in last_text:
+                    return [0] * 2340  # Sentence 1 (32 words) exceeds 2304
+                return [0] * 2260  # Sentence 2 (10 words) fits under 2304!
+
+        prior_with_stringified_args = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c_str",
+                    "type": "function",
+                    "function": {
+                        "name": "emit_visual_artifact",
+                        "arguments": json.dumps({"kind": "trace_table", "title": "T", "body": "|a|b|"}),
+                    },
+                }],
+            },
+            {"role": "tool", "name": "emit_visual_artifact", "tool_call_id": "c_str", "content": '{"ok": true}'},
+        ]
+        norm_two_pass = generate_synthetic._normalize_saved_think_block(
+            two_pass_think,
+            allow_thinking=True,
+            prior_messages=prior_with_stringified_args,
+            max_seq_tokens=2304,
+            tokenizer=TightBudgetTokenizer(),
+        )
+        self.assertEqual(norm_two_pass, f"<think>\n{s2_10_words}\n</think>\nConcise final prose?")
+
+    def test_direct_mlx_client_active_tokenizer_lifecycle_and_two_pass_rejection_stats(self) -> None:
+        # 1. `DirectMLXLMClient.active_tokenizer` lifecycle: None -> loaded -> evict() -> None.
+        fake_mlx_lm = types.ModuleType("mlx_lm")
+        fake_sample_utils = types.ModuleType("mlx_lm.sample_utils")
+        fake_tok = object()
+        fake_mlx_lm.load = lambda model_id: ("mock_model", fake_tok)  # type: ignore[attr-defined]
+        fake_mlx_lm.generate = lambda mdl, tok, prompt, max_tokens, sampler: "ok"  # type: ignore[attr-defined]
+        fake_sample_utils.make_sampler = lambda temp=0.7: f"sampler({temp})"  # type: ignore[attr-defined]
+
+        mlx_client = generate_synthetic.DirectMLXLMClient()
+        self.assertIsNone(mlx_client.active_tokenizer)
+        with mock.patch.dict(sys.modules, {"mlx_lm": fake_mlx_lm, "mlx_lm.sample_utils": fake_sample_utils}):
+            mlx_client.chat(model="mock-qwen35", messages=[{"role": "user", "content": "hi"}])
+            self.assertIs(mlx_client.active_tokenizer, fake_tok)
+        mlx_client.evict()
+        self.assertIsNone(mlx_client.active_tokenizer)
+
+        # 2. Two-pass `main(["--two-pass", ...])` preserves `missing_emit_visual_artifact_tool` without
+        #    double-counting `draft_empty`, while genuinely empty drafts still increment `draft_empty`.
+        class TwoPassStatsMockClient:
+            def __init__(self, base_url: str) -> None:
+                self.base_url = base_url
+                self.learner_turn = 0
+
+            def chat(self, *, model: str, messages: List[Dict[str, Any]], **kwargs: Any) -> Dict[str, Any]:
+                sys_text = messages[0].get("content", "")
+                if "realistic human learner" in sys_text:
+                    self.learner_turn += 1
+                    # Scenario 1 (`intuitionAndAnchor`, visual required): non-empty learner -> tutor skips visual!
+                    # Scenario 2 (`warmUpReview`): empty learner -> genuine `draft_empty`!
+                    if self.learner_turn == 1:
+                        return {"role": "assistant", "content": "Explain dynamic array resizing with cooking."}
+                    return {"role": "assistant", "content": ""}
+                return {"role": "assistant", "content": "Here is prose without calling emit_visual_artifact. Ready?"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "two_pass.jsonl"
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with mock.patch.object(generate_synthetic, "LocalOpenAICompatClient", TwoPassStatsMockClient):
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    rc = generate_synthetic.main([
+                        "--output",
+                        str(out_file),
+                        "--count",
+                        "2",
+                        "--two-pass",
+                        "--no-verify-code",
+                        "--json",
+                    ])
+            self.assertEqual(rc, 1)  # 0 accepted out of 2
+            summary = json.loads(out_buf.getvalue())
+            self.assertEqual(summary["accepted"], 0)
+            self.assertEqual(summary["rejected"], 2)
+            self.assertEqual(summary["rejection_stats"].get("missing_emit_visual_artifact_tool"), 1)
+            self.assertEqual(summary["rejection_stats"].get("draft_empty"), 1)
+
+    def test_real_prefix_token_envelope_and_140_scenario_turn_schedule(self) -> None:
+        scenarios = generate_synthetic.build_scenario_plan(total_count=140, seed=42)
+        multi_turn = [s for s in scenarios if s.target_turns > 2]
+        single_turn = [s for s in scenarios if s.target_turns == 2]
+
+        # Standard visual phases are all 1-exchange (target_turns=2); ~10–20% are compact shortTired 2-exchange follow-ups.
+        self.assertGreaterEqual(len(single_turn), 110)
+        self.assertGreaterEqual(len(multi_turn), 14)
+        self.assertLessEqual(len(multi_turn), 28)
+        for s in multi_turn:
+            self.assertEqual(s.target_turns, 4)
+            self.assertIn(s.starting_phase, ("activeCheck", "hintLadder"))
+            self.assertEqual(s.learner_profile["cognitive_budget"], "shortTired")
+        for s in scenarios:
+            if generate_synthetic.PEDAGOGICAL_PHASES[s.starting_phase]["requires_visual_artifact"]:
+                self.assertEqual(s.target_turns, 2, f"Visual phase {s.starting_phase} ({s.scenario_id}) must use target_turns=2")
+
+        # Verify full PromptCompiler static prefix + 7 offline tools + Turn Context + compact emit_visual_artifact
+        # + concise prose fits cleanly inside 2,304 tokens across ALL 4 visual phases AND 2-exchange Exchange 1!
+        sample_phases = ("intuitionAndAnchor", "concreteTrace", "repairMisconception", "formalizeAndName", "activeCheck", "hintLadder")
+        built_records: List[Dict[str, Any]] = []
+        for phase in sample_phases:
+            scen = next(s for s in scenarios if s.starting_phase == phase)
+            sys_prompt = generate_synthetic._build_tutor_system_prompt(scen)
+            user1, _, budget1, _ = generate_synthetic._build_runtime_turn_state(
+                scen,
+                0,
+                1,
+                user_message=f"Can you walk me through {scen.topic} using a concrete example? Confidence: 2.",
+            )
+            msgs: List[Dict[str, Any]] = [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user1},
+            ]
+            if budget1["requires_visual_artifact"]:
+                msgs.append({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": f"call_vis_{phase}",
+                        "type": "function",
+                        "function": {
+                            "name": "emit_visual_artifact",
+                            "arguments": {
+                                "kind": "trace_table",
+                                "title": f"{phase} trace",
+                                "body": "| Step | Input | State | Note |\n|---|---|---|---|\n| 1 | init | ready | start |\n| 2 | next | active | check |\n| 3 | end | done | invariant |",
+                            },
+                        },
+                    }],
+                })
+                msgs.append({
+                    "role": "tool",
+                    "name": "emit_visual_artifact",
+                    "tool_call_id": f"call_vis_{phase}",
+                    "content": json.dumps({"kind": "trace_table", "ok": True, "rendered": True, "title": f"{phase} trace"}, sort_keys=True),
+                })
+            prose_reply = (
+                f"Think of {scen.topic} through {scen.anchor_domains[0]}: isolate the single core invariant first "
+                "while noting where the analogy breaks down at real hardware boundaries. "
+                "Each step preserves safety while making the tradeoff visible in the state transition above. "
+                "What happens on the very next boundary transition?"
+            )
+            msgs.append({"role": "assistant", "content": prose_reply})
+            rec = {
+                "messages": msgs,
+                "tools": list(validate_dataset.OFFLINE_ENDYMION_TOOL_SCHEMAS),
+                "metadata": {"license": "Apache-2.0", "source": "qwen35_selfplay"},
+            }
+            est_tokens = generate_synthetic._estimate_draft_tokens(msgs)
+            # Without a tokenizer, `_estimate_draft_tokens` uses a conservative char/3.5 ceiling (~120–170 tok
+            # above exact Qwen 3.5 tokenization so dense code/tables never underestimate).
+            self.assertLessEqual(
+                est_tokens,
+                2500,
+                f"Phase '{phase}' exceeded conservative char/3.5 upper bound: {est_tokens} tokens",
+            )
+            built_records.append(rec)
+
+        # If a local cached Qwen 3.5 tokenizer snapshot is available in this environment (zero network),
+        # assert EXACT Qwen 3.5 chat-templated token counts <= 2304, conservative fallback >= exact,
+        # and zero drops in prepare_splits!
+        hf_hub = Path.home() / ".cache" / "huggingface" / "hub"
+        qwen_snaps = sorted(hf_hub.glob("models--mlx-community--Qwen3.5-9B-*/snapshots/*"))
+        if qwen_snaps:
+            with contextlib.redirect_stderr(io.StringIO()):
+                tok, method = validate_dataset.load_tokenizer_optional(qwen_snaps[-1])
+            if tok is not None:
+                for phase, rec in zip(sample_phases, built_records):
+                    exact_tokens = validate_dataset.measure_record_token_length(rec, tok)
+                    est_fallback = generate_synthetic._estimate_draft_tokens(rec["messages"])
+                    self.assertGreaterEqual(
+                        est_fallback,
+                        exact_tokens,
+                        f"Conservative char/3.5 fallback ({est_fallback}) underestimated exact Qwen 3.5 ({exact_tokens}) on '{phase}'",
+                    )
+                    self.assertLessEqual(
+                        exact_tokens,
+                        2304,
+                        f"Phase '{phase}' exceeded exact Qwen 3.5 2304-token envelope ({method}): {exact_tokens} tokens",
+                    )
+                with tempfile.TemporaryDirectory() as tmp:
+                    raw_path = Path(tmp) / "envelope.jsonl"
+                    out_dir = Path(tmp) / "prepared"
+                    raw_path.write_text("\n".join(json.dumps(r) for r in built_records) + "\n", encoding="utf-8")
+                    summary, loaded = validate_dataset.validate_dataset([(raw_path, "train", False)], strict_tools=True)
+                    self.assertTrue(summary.passed, f"Envelope records failed validation: {summary.issues}")
+                    manifest = validate_dataset.prepare_splits(
+                        loaded,
+                        out_dir,
+                        valid_ratio=0.0,
+                        test_ratio=0.0,
+                        expand_prefixes=True,
+                        always_attach_offline_tools=True,
+                        max_seq_length=2304,
+                        tokenizer=tok,
+                    )
+                    self.assertEqual(
+                        manifest["dropped_over_max_seq_length"],
+                        0,
+                        f"Expected 0 drops under exact Qwen 3.5 2304-token cap: {manifest}",
+                    )
+
 
 class TestFuseQuantizeVerify(unittest.TestCase):
     """Test high-precision fuse safety guards, --dry-run commands, and Python-vs-Swift parity checks."""

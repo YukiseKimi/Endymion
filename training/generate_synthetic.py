@@ -51,9 +51,15 @@ from validate_dataset import (  # noqa: E402
     BANNED_PROVENANCE_PATTERNS,
     CANONICAL_ENDYMION_TOOLS,
     ENDYMION_TOOL_SCHEMAS,
+    ENDYMION_TURN_CONTEXT_RE,
+    INLINE_REQUIRES_VISUAL_RE,
     OFFLINE_ENDYMION_TOOL_SCHEMAS,
     LoadedRecord,
     count_prose_words,
+    estimate_token_length_conservative,
+    measure_record_token_length,
+    strip_for_mlx_lm,
+    strip_thinking_blocks,
     validate_record,
     validate_tool_call_arguments,
     verify_code_snippet_sandboxed,
@@ -64,6 +70,10 @@ DEFAULT_JUDGE_MODEL = "mlx-community/Qwen3.5-27B-8bit"
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 MAX_TOOL_ROUNDS = 2
 MAX_CODE_VERIFY_TOOL_ROUNDS = 3
+SIMULATED_LEARNER_MAX_TOKENS = 75
+DEFAULT_MAX_SEQ_TOKENS = 2304
+TARGET_DRAFT_THINK_WORDS = 40
+MAX_SAVED_THINK_WORDS = 65
 
 # Hard-blocked closed-API hosts & wildcard cloud suffixes to guarantee Apache 2.0 provenance.
 BLOCKED_CLOSED_API_HOSTS = frozenset({
@@ -820,7 +830,7 @@ SIMULATED_LEARNER_PROMPT_TEMPLATE = """You are a realistic human learner in a tu
 Your known anchor domains: {anchors}.
 Cognitive budget: {cognitive_budget}. Abstraction preference: {abstraction_direction}.
 Behavior guidelines:
-- Match the starting pedagogical phase ({starting_phase}) naturally in 1–3 concise sentences.
+- Match the starting pedagogical phase ({starting_phase}) naturally in 1–2 short, natural sentences (<= 35 words).
 - When answering checks or making predictions, report confidence (1=low, 2=medium, 3=high).
 - Stay grounded in your stated anchor domains ({anchors}) rather than unrelated fields.
 - Scenario focus: {scenario_directive}
@@ -847,7 +857,7 @@ Fail (`"pass": false`) immediately if:
 - Any assistant turn exceeds its active Turn Budget word ceiling or lectures in walls of text.
 - Any rung 1–3 hint spoils the final answer, or rung 4 omits a follow-up transfer check question.
 - The tutor ignores the learner's stated Anchor Domains ({anchor_domains}) or bleeds unrelated anchor domains (e.g., using Swift/software analogies when the learner's anchors are non-CS like Music/Cooking).
-- The tutor emits spurious tool calls (such as calling `emit_visual_artifact` when `requires_visual_artifact: false`) or spams tool calls instead of answering.
+- The tutor skips `emit_visual_artifact` when `requires_visual_artifact: true`, emits spurious tool calls (such as calling `emit_visual_artifact` when `requires_visual_artifact: false`), or spams tool calls instead of answering.
 - Any post-cutoff API flag or version is hallucinated instead of abstaining or citing retrieved docs.
 
 Dialogue JSON:
@@ -1029,24 +1039,27 @@ def validate_prompt_and_tool_contracts() -> List[str]:
 
 
 # 23-slot prime-length starting phase schedule (coprime to 6 profiles, 10 anchor pairs, 8 CS pillars, 6 general domains)
-# balancing ~45% non-visual phases, ~45% visual core phases, and ~10-15% code/tool scenarios.
+# balancing ~45% non-visual phases, ~55% visual core phases, and ~10-15% code/tool scenarios.
+# Standard scenarios stay at `target_turns = 2` (1 focused exchange) so every phase + tool call + visual + reply
+# fits comfortably inside the 2,304-token envelope with all 7 offline tools intact, while ~15% compact 2-exchange
+# `activeCheck`/`hintLadder` follow-ups preserve multi-turn scaffolding (Exchange 1 prefix always <= 2,304 tokens).
 # Tuple format: `(starting_phase, starting_hint_rung, target_turns, allow_code_verify_on_cs)`.
 _STARTING_PHASE_SCHEDULE: Tuple[Tuple[str, int, int, bool], ...] = (
-    ("intuitionAndAnchor", 0, 4, False),
-    ("warmUpReview", 0, 2, False),
-    ("concreteTrace", 0, 4, True),
-    ("diagnosePrior", 0, 2, False),
-    ("repairMisconception", 0, 4, False),
-    ("activeCheck", 0, 2, False),
-    ("formalizeAndName", 0, 2, False),
-    ("hintLadder", 1, 2, False),
     ("intuitionAndAnchor", 0, 2, False),
-    ("hintLadder", 2, 2, False),
+    ("warmUpReview", 0, 2, False),
+    ("concreteTrace", 0, 2, True),
+    ("diagnosePrior", 0, 2, False),
+    ("repairMisconception", 0, 2, False),
+    ("activeCheck", 0, 4, False),
+    ("formalizeAndName", 0, 2, False),
+    ("hintLadder", 1, 4, False),
+    ("intuitionAndAnchor", 0, 2, False),
+    ("hintLadder", 2, 4, False),
     ("concreteTrace", 0, 2, False),
     ("transferChallenge", 0, 2, False),
     ("repairMisconception", 0, 2, False),
     ("hintLadder", 3, 2, False),
-    ("formalizeAndName", 0, 4, False),
+    ("formalizeAndName", 0, 2, False),
     ("consolidate", 0, 2, False),
     ("intuitionAndAnchor", 0, 2, False),
     ("hintLadder", 4, 2, False),
@@ -1179,7 +1192,8 @@ def _directive_for_phase(
     if phase == "intuitionAndAnchor":
         return (
             f"Build plain intuition explicitly anchored to ({anchors_str}) with an analogy boundary, "
-            "emit exactly 1 compact visual artifact (4–8 lines), and end with one active check question."
+            "emit exactly 1 compact visual artifact via emit_visual_artifact (4–7 compact lines, <= 70 words), "
+            "and end with one active check question."
         )
     if phase == "concreteTrace":
         code_note = (
@@ -1189,7 +1203,8 @@ def _directive_for_phase(
         )
         return (
             f"Walk through a concrete step-by-step trace anchored to ({anchors_str}).{code_note} "
-            "exactly 1 compact visual artifact (4–8 lines) and end with a prediction check."
+            "exactly 1 compact visual artifact via emit_visual_artifact (4–7 compact lines, <= 70 words) "
+            "and end with a prediction check."
         )
     if phase == "activeCheck":
         return f"Pose a crisp unassisted prediction/trace check question directly without calling emit_visual_artifact."
@@ -1206,12 +1221,14 @@ def _directive_for_phase(
     if phase == "repairMisconception":
         return (
             f"Directly confront the unresolved high-confidence misconception with a concrete contrast case anchored to ({anchors_str}), "
-            "emit exactly 1 compact comparison/trace visual artifact, and end with a check-in question."
+            "emit exactly 1 compact comparison/trace visual artifact via emit_visual_artifact (4–7 compact lines, <= 70 words), "
+            "and end with a check-in question."
         )
     if phase == "formalizeAndName":
         return (
             f"Lock in the formal technical terminology and invariants (bridging from {anchors_str}), "
-            "emit exactly 1 compact visual summary artifact, and ask the learner to restate one invariant."
+            "emit exactly 1 compact visual summary artifact via emit_visual_artifact (4–7 compact lines, <= 70 words), "
+            "and ask the learner to restate one invariant."
         )
     if phase == "transferChallenge":
         return (
@@ -1260,6 +1277,10 @@ def build_scenario_plan(
         anchors = list(ANCHOR_DOMAIN_POOL[i % len(ANCHOR_DOMAIN_POOL)])
         profile = copy.deepcopy(LEARNER_PROFILES[i % len(LEARNER_PROFILES)])
         profile["anchor_domains"] = anchors
+        if turns > 2:
+            # Keep 2-exchange follow-ups ultra-compact (`shortTired`) so Exchange 1 always fits <= 2,304 tokens
+            # and Exchange 2 stays concise.
+            profile["cognitive_budget"] = "shortTired"
         if starting_phase in ("warmUpReview", "transferChallenge", "consolidate"):
             profile["effective_analogies"] = [
                 f"{pillar.replace('_', ' ')}: anchored via {anchors[0]} (breaks down at low-level hardware boundaries)"
@@ -1310,6 +1331,8 @@ def build_scenario_plan(
         anchors = list(ANCHOR_DOMAIN_POOL[(i * 2) % len(ANCHOR_DOMAIN_POOL)])
         profile = copy.deepcopy(LEARNER_PROFILES[(i + 1) % len(LEARNER_PROFILES)])
         profile["anchor_domains"] = anchors
+        if turns > 2:
+            profile["cognitive_budget"] = "shortTired"
         if starting_phase in ("warmUpReview", "transferChallenge", "consolidate"):
             profile["effective_analogies"] = [
                 f"{domain}: anchored via {anchors[0]} (breaks down when scale assumptions change)"
@@ -1356,6 +1379,8 @@ def build_scenario_plan(
         anchors = list(ANCHOR_DOMAIN_POOL[(i + 3) % len(ANCHOR_DOMAIN_POOL)])
         profile = copy.deepcopy(LEARNER_PROFILES[(i + 2) % len(LEARNER_PROFILES)])
         profile["anchor_domains"] = anchors
+        if turns > 2:
+            profile["cognitive_budget"] = "shortTired"
 
         scenario_id = f"tool-{i + 1:04d}"
         concept_mastery = 0.85 if archetype == "anti_forgetting_stem_reasoning" else 0.30
@@ -1570,6 +1595,13 @@ class DirectMLXLMClient:
     def __init__(self) -> None:
         self._active_model_id: Optional[str] = None
         self._active_pair: Optional[Tuple[Any, Any]] = None
+
+    @property
+    def active_tokenizer(self) -> Any:
+        """Return the currently loaded tokenizer when a model is resident, else None."""
+        if self._active_pair is not None:
+            return self._active_pair[1]
+        return None
 
     def evict(self) -> None:
         """Unload active model weights and reclaim MLX Metal allocator cache."""
@@ -1881,10 +1913,128 @@ def _phase_step_for_turn(scenario: ScenarioSpec, turn_idx: int) -> Dict[str, Any
 
 
 def _thinking_ceiling_for_scenario(scenario: ScenarioSpec) -> str:
+    """Match ThinkingBudgetController's `companion16GB` profile on ~60–65% of scenarios."""
+    if scenario.requires_code_verification:
+        return "workstation64GB"
     budget = normalize_cognitive_budget(scenario.learner_profile.get("cognitive_budget", "balanced"))
-    if budget == "shortTired" or (scenario.slice_name == "general_complex" and budget == "balanced"):
+    if budget in ("shortTired", "balanced"):
         return "companion16GB"
     return "workstation64GB"
+
+
+_ABBREV_SAFE_SENTENCE_SPLIT_RE = re.compile(
+    r"(?<!\bvs\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\betc\.)(?<=[.!?])\s+",
+    re.IGNORECASE,
+)
+
+
+def _should_enable_draft_thinking(
+    step: Dict[str, Any],
+    scenario: ScenarioSpec,
+    thinking: Dict[str, Any],
+) -> bool:
+    """Honor `ThinkingBudgetController`'s `thinking["enabled"]` so drafting never contradicts `<endymion_turn_context>`."""
+    _ = (step, scenario)
+    return bool(thinking.get("enabled", False))
+
+
+def _estimate_draft_tokens(
+    messages: Sequence[Dict[str, Any]],
+    *,
+    tokenizer: Any = None,
+) -> int:
+    """Measure exact Qwen 3.5 token count when a tokenizer is available, else conservative char/3.5 fallback."""
+    candidate = strip_for_mlx_lm(
+        {
+            "messages": list(messages),
+            "tools": list(OFFLINE_ENDYMION_TOOL_SCHEMAS),
+        },
+        always_attach_offline_tools=True,
+    )
+    if tokenizer is not None:
+        return measure_record_token_length(candidate, tokenizer)
+    return estimate_token_length_conservative(candidate, chars_per_token=3.5)
+
+
+def _compact_think_text(think_inner: str, *, max_words: int = TARGET_DRAFT_THINK_WORDS) -> str:
+    """Extract one crisp complete sentence (<= max_words) from verbose `<think>` prose, or ''."""
+    cleaned = " ".join(line.strip() for line in think_inner.splitlines() if line.strip())
+    if not cleaned:
+        return ""
+    if len(cleaned.split()) <= max_words:
+        return cleaned
+    sentences = [s.strip() for s in _ABBREV_SAFE_SENTENCE_SPLIT_RE.split(cleaned) if s.strip()]
+    for sentence in sentences:
+        words = sentence.split()
+        if 3 <= len(words) <= max_words and sentence[-1] in ".!?":
+            return sentence
+    return ""
+
+
+def _normalize_saved_think_block(
+    tutor_content: str,
+    *,
+    allow_thinking: bool,
+    max_think_words: int = MAX_SAVED_THINK_WORDS,
+    prior_messages: Optional[Sequence[Dict[str, Any]]] = None,
+    max_seq_tokens: int = DEFAULT_MAX_SEQ_TOKENS,
+    tokenizer: Any = None,
+) -> str:
+    """Strip `<think>` on non-thinking turns and compact/strip bloated or over-budget `<think>` blocks."""
+    raw = tutor_content.strip()
+    if not raw:
+        return raw
+
+    visible = strip_thinking_blocks(raw)
+    if not visible:
+        # Preserve think-only output so downstream `empty_visible_prose` checks still reject it.
+        return raw
+
+    if not allow_thinking:
+        return visible
+
+    lower = raw.lower()
+    open_idx = lower.find("<think>")
+    close_idx = lower.find("</think>")
+    if close_idx == -1:
+        return visible
+
+    if open_idx != -1 and open_idx < close_idx:
+        raw_think = raw[open_idx + len("<think>") : close_idx]
+    else:
+        raw_think = raw[:close_idx]
+
+    original_think_inner = re.sub(r"</?think>", "", raw_think, flags=re.IGNORECASE).strip()
+    if not original_think_inner:
+        return visible
+
+    think_inner = original_think_inner
+    if len(think_inner.split()) > max_think_words:
+        think_inner = _compact_think_text(original_think_inner, max_words=TARGET_DRAFT_THINK_WORDS)
+        if not think_inner:
+            return visible
+
+    candidate = f"<think>\n{think_inner}\n</think>\n{visible}"
+    if prior_messages is not None and max_seq_tokens > 0:
+        tok_len = _estimate_draft_tokens(
+            list(prior_messages) + [{"role": "assistant", "content": candidate}],
+            tokenizer=tokenizer,
+        )
+        if tok_len > max_seq_tokens:
+            compacted = _compact_think_text(original_think_inner, max_words=min(25, TARGET_DRAFT_THINK_WORDS))
+            if compacted and compacted != think_inner:
+                candidate_compact = f"<think>\n{compacted}\n</think>\n{visible}"
+                if (
+                    _estimate_draft_tokens(
+                        list(prior_messages) + [{"role": "assistant", "content": candidate_compact}],
+                        tokenizer=tokenizer,
+                    )
+                    <= max_seq_tokens
+                ):
+                    return candidate_compact
+            return visible
+
+    return candidate
 
 
 def _build_runtime_turn_state(
@@ -2024,6 +2174,8 @@ def _drafting_system_messages(
     budget: Dict[str, Any],
     effective_max_words: int,
     scenario: ScenarioSpec,
+    enable_thinking: bool = False,
+    extra_reminder: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Attach ephemeral drafting guardrails ONLY to the live teacher request (never saved to dataset)."""
     ephemeral = copy.deepcopy(tutor_messages)
@@ -2031,8 +2183,10 @@ def _drafting_system_messages(
         return ephemeral
     if budget["requires_visual_artifact"]:
         tool_rule = (
-            "Emit at most ONE compact `emit_visual_artifact` (4–8 lines max) on this turn "
-            "(plus `verify_code_snippet`/`search_study_sources` only if needed), then write your final prose reply."
+            "REQUIRED: `requires_visual_artifact` is `true` on this turn. You MUST call the `emit_visual_artifact` "
+            "tool ONCE with a compact `body` (4–7 compact lines, <= 70 words) — NEVER substitute an inline markdown "
+            "table instead of calling `emit_visual_artifact` (plus `verify_code_snippet`/`search_study_sources` "
+            "only if needed) — then write your final prose reply."
         )
     else:
         tool_rule = (
@@ -2044,18 +2198,103 @@ def _drafting_system_messages(
         if budget["requires_check_in_question"]
         else "Do NOT add an extra quiz question (`requires_check_in_question: false`)."
     )
+    think_rule = (
+        f"If emitting `<think>...</think>`, keep internal reasoning strictly <= {TARGET_DRAFT_THINK_WORDS} words "
+        "(1–2 crisp sentences max); never write long `<think>` essays, and never include `<think>` prose on tool-call turns."
+        if enable_thinking
+        else "Do NOT emit `<think>` blocks on this turn; respond directly."
+    )
     allowed_rounds = _max_tool_rounds_for_scenario(scenario)
+    reminder_line = f"\n- {extra_reminder}" if extra_reminder else ""
     ephemeral[0]["content"] = (
         str(ephemeral[0]["content"])
         + "\n\n[Drafting Discipline — obey strictly]\n"
         + f"- Keep visible prose strictly <= {effective_max_words} words.\n"
         + f"- {tool_rule}\n"
         + f"- {check_rule}\n"
+        + f"- {think_rule}\n"
         + f"- Anchor ONLY to the learner's stated Anchor Domains ({', '.join(scenario.anchor_domains)}); never bleed unrelated domains.\n"
         + "- If calling `record_learning_event`, `phase` MUST be `snake_case` (e.g. `active_check`, `hint_ladder`).\n"
         + f"- Never emit >{allowed_rounds} consecutive tool rounds without answering the learner."
+        + reminder_line
     )
     return ephemeral
+
+
+def _extract_tool_name(call: Any) -> Optional[str]:
+    if not isinstance(call, dict):
+        return None
+    fn = call.get("function") if "function" in call else call
+    if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"].strip():
+        return fn["name"].strip()
+    return None
+
+
+def _user_turn_requires_visual_artifact(user_content: Any) -> bool:
+    """Return True iff the user turn's `<endymion_turn_context>` explicitly sets `requires_visual_artifact: true`."""
+    if not isinstance(user_content, str):
+        return False
+    ctx_match = ENDYMION_TURN_CONTEXT_RE.search(user_content)
+    metadata_text = ctx_match.group(1) if ctx_match is not None else user_content
+    m_vis = INLINE_REQUIRES_VISUAL_RE.search(metadata_text)
+    return bool(m_vis and m_vis.group(1).lower() == "true")
+
+
+def _missing_required_emit_visual_artifact_tool(messages: Sequence[Dict[str, Any]]) -> bool:
+    """Return True if any exchange with `requires_visual_artifact: true` lacks a succeeded (`ok: true`) `emit_visual_artifact` call."""
+    in_exchange = False
+    requires_visual = False
+    saw_emit_visual_tool = False
+    pending_visual_call_ids: set[str] = set()
+    has_unkeyed_visual_call = False
+
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "user":
+            if in_exchange and requires_visual and not saw_emit_visual_tool:
+                return True
+            in_exchange = True
+            requires_visual = _user_turn_requires_visual_artifact(msg.get("content"))
+            saw_emit_visual_tool = False
+            pending_visual_call_ids = set()
+            has_unkeyed_visual_call = False
+        elif role == "assistant" and in_exchange:
+            tool_calls = msg.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for call in tool_calls:
+                    if _extract_tool_name(call) == "emit_visual_artifact":
+                        call_id = call.get("id") if isinstance(call, dict) else None
+                        if isinstance(call_id, str) and call_id.strip():
+                            pending_visual_call_ids.add(call_id.strip())
+                        else:
+                            has_unkeyed_visual_call = True
+        elif role == "tool" and in_exchange:
+            raw_tool_id = msg.get("tool_call_id")
+            tool_id = raw_tool_id.strip() if isinstance(raw_tool_id, str) and raw_tool_id.strip() else None
+            tool_name = msg.get("name")
+            matches_visual = False
+            if tool_id is not None and tool_id in pending_visual_call_ids:
+                matches_visual = True
+                pending_visual_call_ids.discard(tool_id)
+            elif (
+                isinstance(tool_name, str)
+                and tool_name.strip() == "emit_visual_artifact"
+                and (has_unkeyed_visual_call or (tool_id is None and bool(pending_visual_call_ids)))
+            ):
+                matches_visual = True
+            if matches_visual:
+                try:
+                    payload = json.loads(str(msg.get("content") or ""))
+                except json.JSONDecodeError:
+                    payload = None
+                if isinstance(payload, dict) and payload.get("ok") is True:
+                    saw_emit_visual_tool = True
+
+    if in_exchange and requires_visual and not saw_emit_visual_tool:
+        return True
+    return False
 
 
 def _has_excessive_consecutive_tool_rounds(
@@ -2095,6 +2334,8 @@ def draft_roleplay_dialogue(
     verify_code: bool = True,
     max_tool_rounds: Optional[int] = None,
     max_words: int = 220,
+    max_seq_tokens: int = DEFAULT_MAX_SEQ_TOKENS,
+    rejection_stats: Optional[Dict[str, int]] = None,
 ) -> Optional[List[Dict[str, Any]]]:
     """Run Master Tutor <-> Simulated Learner roleplay aligned 100% with Swift PromptCompiler."""
     _ = max_words
@@ -2133,7 +2374,7 @@ def draft_roleplay_dialogue(
             "model": generator_model,
             "messages": learner_messages,
             "temperature": 0.8,
-            "max_tokens": 140,
+            "max_tokens": SIMULATED_LEARNER_MAX_TOKENS,
         }
         if getattr(client, "supports_thinking_toggle", False):
             learner_kwargs["enable_thinking"] = False
@@ -2144,7 +2385,7 @@ def draft_roleplay_dialogue(
         if not learner_text:
             return None
 
-        compiled_user_msg, _, budget, thinking = _build_runtime_turn_state(
+        compiled_user_msg, step, budget, thinking = _build_runtime_turn_state(
             scenario,
             turn_idx,
             exchanges,
@@ -2154,30 +2395,43 @@ def draft_roleplay_dialogue(
         # 220 deepFocus, 240/260 high-mastery expertise-reversal).
         effective_turn_max_words = int(budget["max_words"])
         soft_word_limit = max(60, effective_turn_max_words - 10)
-        turn_enable_thinking = bool(thinking.get("enabled", False))
+        turn_enable_thinking = _should_enable_draft_thinking(step, scenario, thinking)
 
         tutor_messages.append({"role": "user", "content": compiled_user_msg})
         learner_messages.append({"role": "assistant", "content": learner_text})
 
-        # Bounded tool loop (<= 2 consecutive tool rounds before prose).
+        # Bounded tool loop (<= 2 consecutive tool rounds before prose, or 3 on code-verify).
         final_tutor_text = ""
-        for round_idx in range(capped_tool_rounds + 1):
-            allow_more_tools = round_idx < capped_tool_rounds
+        tool_rounds_used = 0
+        emitted_visual_this_exchange = False
+        retried_missing_visual = False
+        extra_drafting_reminder: Optional[str] = None
+
+        while True:
+            allow_more_tools = tool_rounds_used < capped_tool_rounds
+            effective_enable_thinking = turn_enable_thinking
             request_messages = _drafting_system_messages(
                 tutor_messages,
                 budget=budget,
                 effective_max_words=effective_turn_max_words,
                 scenario=scenario,
+                enable_thinking=effective_enable_thinking,
+                extra_reminder=extra_drafting_reminder,
             )
+            thinking_max_tokens = 896 if scenario.requires_code_verification else 768
             tutor_kwargs: Dict[str, Any] = {
                 "model": generator_model,
                 "messages": request_messages,
                 "temperature": 0.45,
-                "max_tokens": 1024 if (turn_enable_thinking and getattr(client, "supports_thinking_toggle", False)) else 640,
+                "max_tokens": (
+                    thinking_max_tokens
+                    if (effective_enable_thinking and getattr(client, "supports_thinking_toggle", False))
+                    else 640
+                ),
                 "tools": OFFLINE_ENDYMION_TOOL_SCHEMAS if allow_more_tools else None,
             }
             if getattr(client, "supports_thinking_toggle", False):
-                tutor_kwargs["enable_thinking"] = turn_enable_thinking
+                tutor_kwargs["enable_thinking"] = effective_enable_thinking
             tutor_reply = client.chat(**tutor_kwargs)
             raw_tool_calls = tutor_reply.get("tool_calls") if allow_more_tools else None
             tutor_content = str(tutor_reply.get("content") or "")
@@ -2188,6 +2442,7 @@ def draft_roleplay_dialogue(
                 and "</think>" not in tutor_content
                 and getattr(client, "supports_thinking_toggle", False)
             ):
+                effective_enable_thinking = False
                 retry_kwargs = dict(tutor_kwargs)
                 retry_kwargs["enable_thinking"] = False
                 retry_kwargs["max_tokens"] = 640
@@ -2195,9 +2450,10 @@ def draft_roleplay_dialogue(
                 raw_tool_calls = tutor_reply.get("tool_calls") if allow_more_tools else None
                 tutor_content = str(tutor_reply.get("content") or "")
 
-            # Strip accidental <think> when Thinking Budget is explicitly disabled (/no_think).
-            if not turn_enable_thinking and "</think>" in tutor_content:
-                tutor_content = tutor_content.split("</think>", 1)[1].strip()
+            # Strip accidental <think> when thinking is disabled on this turn.
+            if not effective_enable_thinking:
+                cleaned = strip_thinking_blocks(tutor_content)
+                tutor_content = cleaned if cleaned else tutor_content
 
             if isinstance(raw_tool_calls, list) and raw_tool_calls:
                 normalized_calls: List[Dict[str, Any]] = []
@@ -2214,29 +2470,55 @@ def draft_roleplay_dialogue(
                     else:
                         call_id = existing_id.strip()
                     normalized_calls.append(call_copy)
-                    tool_responses.append(
-                        _execute_local_tool_call(
-                            call_copy,
-                            call_id=call_id,
-                            scenario=scenario,
-                            verify_code=verify_code,
-                        )
+                    tool_resp = _execute_local_tool_call(
+                        call_copy,
+                        call_id=call_id,
+                        scenario=scenario,
+                        verify_code=verify_code,
                     )
+                    tool_responses.append(tool_resp)
+                    if _extract_tool_name(call_copy) == "emit_visual_artifact":
+                        try:
+                            if json.loads(tool_resp["content"]).get("ok") is True:
+                                emitted_visual_this_exchange = True
+                        except json.JSONDecodeError:
+                            pass
                 if not normalized_calls:
                     return None
-                # Keep tool-call turns free of duplicated visible prose (preserve optional <think> only).
-                if "</think>" in tutor_content:
-                    think_end = tutor_content.find("</think>") + len("</think>")
-                    tutor_content = tutor_content[:think_end].strip()
-                elif len(tutor_content.split()) > 20:
-                    tutor_content = ""
+                tool_rounds_used += 1
+                extra_drafting_reminder = None
+                # Clean Qwen 3.5 / mlx_lm tool-call convention: always save `content: ""` on
+                # `tool_calls` turns (strips verbose `<think>` / filler prose and saves ~150–250 tokens).
                 tutor_messages.append({
                     "role": "assistant",
-                    "content": tutor_content,
+                    "content": "",
                     "tool_calls": normalized_calls,
                 })
                 tutor_messages.extend(tool_responses)
                 continue
+
+            # If a required `emit_visual_artifact` tool call was skipped (e.g. inline markdown table),
+            # nudge once while tool rounds remain rather than accepting a tool-less prose draft.
+            if (
+                budget["requires_visual_artifact"]
+                and not emitted_visual_this_exchange
+                and allow_more_tools
+                and not retried_missing_visual
+            ):
+                retried_missing_visual = True
+                extra_drafting_reminder = (
+                    "CRITICAL RETRY: `requires_visual_artifact` is `true`, but you answered without calling "
+                    "`emit_visual_artifact`. Do NOT substitute an inline markdown table. Call the "
+                    "`emit_visual_artifact` tool ONCE right now with a compact `body` (4–7 compact lines, <= 70 words)."
+                )
+                continue
+
+            if budget["requires_visual_artifact"] and not emitted_visual_this_exchange:
+                if rejection_stats is not None:
+                    rejection_stats["missing_emit_visual_artifact_tool"] = (
+                        rejection_stats.get("missing_emit_visual_artifact_tool", 0) + 1
+                    )
+                return None
 
             if not tutor_content.strip():
                 return None
@@ -2246,11 +2528,19 @@ def draft_roleplay_dialogue(
                 # Strip any `<think>...</think>` prefix BEFORE sending to the tightener so private
                 # reasoning never leaks into visible prose.
                 think_prefix = ""
-                visible_to_tighten = tutor_content
-                if "</think>" in tutor_content:
-                    think_end = tutor_content.find("</think>") + len("</think>")
-                    think_prefix = tutor_content[:think_end].strip()
-                    visible_to_tighten = tutor_content[think_end:].strip()
+                visible_to_tighten = strip_thinking_blocks(tutor_content)
+                lower_tc = tutor_content.lower()
+                open_tc = lower_tc.find("<think>")
+                close_tc = lower_tc.find("</think>")
+                if close_tc != -1:
+                    raw_think = (
+                        tutor_content[open_tc + len("<think>") : close_tc]
+                        if (open_tc != -1 and open_tc < close_tc)
+                        else tutor_content[:close_tc]
+                    )
+                    clean_think = re.sub(r"</?think>", "", raw_think, flags=re.IGNORECASE).strip()
+                    if clean_think:
+                        think_prefix = f"<think>\n{clean_think}\n</think>"
 
                 check_instruction = (
                     "and preserve the closing learner-facing question (`?`)."
@@ -2278,11 +2568,20 @@ def draft_roleplay_dialogue(
                 if getattr(client, "supports_thinking_toggle", False):
                     tighten_kwargs["enable_thinking"] = False
                 tightened = client.chat(**tighten_kwargs)
-                tightened_text = str(tightened.get("content") or "").strip()
-                if "</think>" in tightened_text:
-                    tightened_text = tightened_text.split("</think>", 1)[1].strip()
+                tightened_text = strip_thinking_blocks(str(tightened.get("content") or ""))
                 if tightened_text and count_prose_words(tightened_text) <= effective_turn_max_words:
                     tutor_content = f"{think_prefix}\n{tightened_text}" if think_prefix else tightened_text
+
+            # Compact/strip verbose or over-budget `<think>` blocks so 9B/4B never train on `<think>` essays.
+            active_tokenizer = getattr(client, "active_tokenizer", None)
+            tutor_content = _normalize_saved_think_block(
+                tutor_content,
+                allow_thinking=effective_enable_thinking,
+                max_think_words=MAX_SAVED_THINK_WORDS,
+                prior_messages=tutor_messages,
+                max_seq_tokens=max_seq_tokens,
+                tokenizer=active_tokenizer,
+            )
 
             tutor_messages.append({"role": "assistant", "content": tutor_content})
             final_tutor_text = tutor_content
@@ -2290,7 +2589,7 @@ def draft_roleplay_dialogue(
 
         if not final_tutor_text:
             return None
-        visible_for_learner = final_tutor_text.split("</think>", 1)[1].strip() if "</think>" in final_tutor_text else final_tutor_text
+        visible_for_learner = strip_thinking_blocks(final_tutor_text) or final_tutor_text
         learner_messages.append({"role": "user", "content": visible_for_learner})
 
     return tutor_messages
@@ -2318,6 +2617,10 @@ def judge_and_finalize_dialogue(
         max_rounds=_max_tool_rounds_for_scenario(scenario),
     ):
         _bump("excessive_tool_rounds")
+        return None
+
+    if _missing_required_emit_visual_artifact_tool(tutor_messages):
+        _bump("missing_emit_visual_artifact_tool")
         return None
 
     # Fast deterministic pre-validation BEFORE spending 27B GPU time judging invalid drafts!
@@ -2411,15 +2714,17 @@ def run_roleplay_dialogue(
     rejection_stats: Optional[Dict[str, int]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Run Master Tutor <-> Simulated Learner roleplay, judge with 27B, and gate with validate_dataset."""
+    before_reasons = sum(rejection_stats.values()) if rejection_stats is not None else 0
     tutor_messages = draft_roleplay_dialogue(
         scenario,
         client,
         generator_model=generator_model,
         verify_code=verify_code,
         max_words=max_words,
+        rejection_stats=rejection_stats,
     )
     if tutor_messages is None:
-        if rejection_stats is not None:
+        if rejection_stats is not None and sum(rejection_stats.values()) == before_reasons:
             rejection_stats["draft_empty"] = rejection_stats.get("draft_empty", 0) + 1
         return None
     return judge_and_finalize_dialogue(
@@ -2597,16 +2902,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if use_two_pass:
             drafts: List[Tuple[ScenarioSpec, List[Dict[str, Any]]]] = []
             for idx, scenario in enumerate(scenarios, start=1):
+                before_reasons = sum(rejection_stats.values())
                 msgs = draft_roleplay_dialogue(
                     scenario,
                     client,
                     generator_model=args.generator_model,
                     verify_code=not args.no_verify_code,
                     max_words=args.max_words,
+                    rejection_stats=rejection_stats,
                 )
                 if msgs is None:
                     rejected += 1
-                    rejection_stats["draft_empty"] = rejection_stats.get("draft_empty", 0) + 1
+                    if sum(rejection_stats.values()) == before_reasons:
+                        rejection_stats["draft_empty"] = rejection_stats.get("draft_empty", 0) + 1
                 else:
                     drafts.append((scenario, msgs))
                 if idx % 5 == 0 or idx == len(scenarios):
